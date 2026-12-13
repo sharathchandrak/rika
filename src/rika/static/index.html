@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Rika Discussion Room</title>
+    <link rel="stylesheet" href="/static/styles.css" />
+    <script src="/static/app.js" defer></script>
+  </head>
+  <body>
+    <header class="topbar">
+      <div class="topbar-brand">
+        <h1 class="topbar-title">Rika</h1>
+        <span id="room-name-badge" class="badge badge-neutral">Room</span>
+      </div>
+      <div class="topbar-meta">
+        <span id="sse-badge" class="badge badge-warn">SSE: Connecting</span>
+        <span id="heartbeat-meta" class="meta-text">No heartbeat yet</span>
+        <button id="refresh-state-btn" type="button" class="btn btn-secondary">
+          Refresh
+        </button>
+      </div>
+    </header>
+
+    <div
+      id="action-feedback"
+      class="feedback-banner hidden"
+      role="status"
+      aria-live="polite"
+    ></div>
+
+    <main class="workspace-grid">
+      <!-- Left Column: Room status, Agent roster, Phase actions, Lock form -->
+      <section class="column col-left" aria-label="Room Controls and Agents">
+        <article class="card">
+          <h2 class="card-title">Room State</h2>
+          <dl class="kv-grid">
+            <dt>Phase</dt>
+            <dd id="room-phase">-</dd>
+            <dt>Status</dt>
+            <dd id="room-status">-</dd>
+            <dt>Round</dt>
+            <dd id="room-round">0</dd>
+            <dt>Decisions Rev</dt>
+            <dd id="room-decisions-rev">0</dd>
+            <dt>Quorum</dt>
+            <dd id="room-quorum">0 / 0</dd>
+          </dl>
+        </article>
+
+        <article class="card">
+          <h2 class="card-title">Agent Roster</h2>
+          <ul id="agent-list" class="stack-list"></ul>
+        </article>
+
+        <article class="card">
+          <h2 class="card-title">Phase Actions</h2>
+
+          <form id="council-form" class="action-block">
+            <div class="action-header">
+              <span class="action-label">Council</span>
+              <button
+                type="submit"
+                class="btn btn-primary"
+                data-action="council"
+              >
+                Run Council
+              </button>
+            </div>
+            <label class="field-label" for="council-task">
+              Task (optional)
+            </label>
+            <input
+              id="council-task"
+              type="text"
+              class="input-text"
+              placeholder="Optional task prompt override"
+            />
+            <label class="checkbox-row">
+              <input id="council-allow-partial" type="checkbox" />
+              <span>--allow-partial</span>
+            </label>
+          </form>
+
+          <form id="critique-form" class="action-block">
+            <div class="action-header">
+              <span class="action-label">Critique</span>
+              <button
+                type="submit"
+                class="btn btn-primary"
+                data-action="critique"
+              >
+                Run Critique
+              </button>
+            </div>
+            <div class="checkbox-group">
+              <label class="checkbox-row">
+                <input id="critique-fresh" type="checkbox" />
+                <span>--fresh</span>
+              </label>
+              <label class="checkbox-row">
+                <input id="critique-allow-partial" type="checkbox" />
+                <span>--allow-partial</span>
+              </label>
+            </div>
+          </form>
+
+          <form id="retry-form" class="action-block">
+            <div class="action-header">
+              <span class="action-label">Retry</span>
+              <button
+                type="submit"
+                class="btn btn-secondary"
+                data-action="retry"
+              >
+                Retry Round
+              </button>
+            </div>
+            <label class="checkbox-row">
+              <input id="retry-force" type="checkbox" />
+              <span>--force</span>
+            </label>
+          </form>
+
+          <form id="bakeoff-form" class="action-block">
+            <div class="action-header">
+              <span class="action-label">Bake-Off</span>
+              <button
+                type="submit"
+                class="btn btn-primary"
+                data-action="bakeoff"
+              >
+                Run Bakeoff
+              </button>
+            </div>
+            <label class="field-label" for="bakeoff-spec">
+              Spec (optional)
+            </label>
+            <input
+              id="bakeoff-spec"
+              type="text"
+              class="input-text"
+              placeholder="Optional implementation spec"
+            />
+            <label class="checkbox-row">
+              <input id="bakeoff-allow-dirty" type="checkbox" />
+              <span>--allow-dirty</span>
+            </label>
+          </form>
+
+          <form id="clean-form" class="action-block">
+            <div class="action-header">
+              <span class="action-label">Cleanup</span>
+              <button
+                type="submit"
+                class="btn btn-danger"
+                data-action="clean"
+              >
+                Clean Worktrees
+              </button>
+            </div>
+            <label class="checkbox-row">
+              <input id="clean-all" type="checkbox" />
+              <span>--all</span>
+            </label>
+          </form>
+        </article>
+
+        <article class="card">
+          <h2 class="card-title">Lock Decision</h2>
+          <form id="lock-form" class="lock-form">
+            <label class="field-label" for="lock-title">Title</label>
+            <input
+              id="lock-title"
+              type="text"
+              class="input-text"
+              placeholder="Short decision title"
+              required
+            />
+            <label class="field-label" for="lock-body">Body</label>
+            <textarea
+              id="lock-body"
+              class="input-textarea"
+              rows="4"
+              placeholder="Decision rationale and scope"
+              required
+            ></textarea>
+            <label class="field-label" for="lock-supersedes">
+              Supersedes (optional, e.g. D-1 or 1)
+            </label>
+            <input
+              id="lock-supersedes"
+              type="text"
+              class="input-text"
+              placeholder="D-1"
+            />
+            <button
+              id="lock-submit-btn"
+              type="submit"
+              class="btn btn-primary"
+              data-action="lock"
+            >
+              Lock Decision
+            </button>
+          </form>
+        </article>
+      </section>
+
+      <!-- Center Column: Task Brief, Locked Decisions, Live SSE Stream & Events -->
+      <section class="column col-center" aria-label="Blackboard and Live Stream">
+        <article class="card">
+          <h2 class="card-title">Task Brief</h2>
+          <pre id="brief-content" class="code-block">No brief loaded.</pre>
+        </article>
+
+        <article class="card">
+          <div class="card-header-row">
+            <h2 class="card-title">Locked Decisions</h2>
+            <button
+              id="toggle-decisions-view-btn"
+              type="button"
+              class="btn btn-small btn-secondary"
+            >
+              Show Markdown
+            </button>
+          </div>
+          <ul id="decisions-list" class="stack-list"></ul>
+          <pre id="decisions-md-view" class="code-block hidden"></pre>
+        </article>
+
+        <article class="card">
+          <div class="card-header-row">
+            <h2 class="card-title">Live SSE Stream</h2>
+            <button
+              id="clear-stream-btn"
+              type="button"
+              class="btn btn-small btn-secondary"
+            >
+              Clear
+            </button>
+          </div>
+          <div id="sse-stream-feed" class="stream-feed"></div>
+        </article>
+
+        <article class="card">
+          <h2 class="card-title">Rounds &amp; Event History</h2>
+          <div class="sub-section">
+            <h3 class="sub-title">Rounds</h3>
+            <ul id="rounds-list" class="stack-list"></ul>
+          </div>
+          <div class="sub-section">
+            <h3 class="sub-title">Recent Events</h3>
+            <ul id="events-list" class="stack-list"></ul>
+          </div>
+        </article>
+      </section>
+
+      <!-- Right Column: Artifact & Worktree Diff Inspector -->
+      <section class="column col-right" aria-label="Artifact and Diff Inspector">
+        <article class="card">
+          <h2 class="card-title">Artifacts</h2>
+          <ul id="artifacts-list" class="stack-list"></ul>
+        </article>
+
+        <article class="card">
+          <h2 class="card-title">Bake-Off Worktrees</h2>
+          <ul id="worktrees-list" class="stack-list"></ul>
+        </article>
+
+        <article class="card inspector-card">
+          <div class="card-header-row">
+            <h2 id="inspector-title" class="card-title">Inspector</h2>
+            <button
+              id="inspector-clear-btn"
+              type="button"
+              class="btn btn-small btn-secondary"
+            >
+              Clear
+            </button>
+          </div>
+          <pre id="inspector-output" class="code-block inspector-pre">Select an artifact or worktree diff to inspect.</pre>
+        </article>
+      </section>
+    </main>
+  </body>
+</html>
