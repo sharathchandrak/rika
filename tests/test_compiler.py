@@ -122,6 +122,43 @@ def test_extract_brief_malformed_json_triggers_zero_llm_fallback_and_closes_fenc
     assert entry.formatted_md.count("```") % 2 == 0
 
 
+def test_extract_brief_closed_invalid_json_recovers_following_heading_and_bullets() -> None:
+    md = (
+        "```rika-brief\n"
+        '{"position": "Broken JSON",}\n'
+        "```\n\n"
+        "## Recovery Plan\n"
+        "- Keep SQLite WAL enabled\n"
+        "- Isolate bakeoff worktrees\n"
+    )
+    entry = extract_brief("codex", md, max_chars=1200)
+    assert entry.used_fallback
+    assert entry.warning == "SCHEMA_WARNING: missing or invalid rika-brief block"
+    assert "[UNVALIDATED FALLBACK]" in entry.formatted_md
+    assert "## Recovery Plan" in entry.formatted_md
+    assert "- Keep SQLite WAL enabled" in entry.formatted_md
+    assert "- Isolate bakeoff worktrees" in entry.formatted_md
+    assert "Broken JSON" not in entry.formatted_md
+    assert entry.formatted_md.count("```") % 2 == 0
+
+
+def test_extract_brief_closed_empty_json_recovers_following_prose_without_spurious_fence() -> None:
+    md = (
+        "```rika-brief\n"
+        "{}\n"
+        "```\n\n"
+        "## Prose Plan\n\n"
+        "First sentence describes the architecture. "
+        "Second sentence describes fallback safety.\n"
+    )
+    entry = extract_brief("agy", md, max_chars=1200)
+    assert entry.used_fallback
+    assert entry.warning == "SCHEMA_WARNING: missing or invalid rika-brief block"
+    assert "## Prose Plan" in entry.formatted_md
+    assert "First sentence describes the architecture." in entry.formatted_md
+    assert "```" not in entry.formatted_md
+
+
 def test_extract_brief_truncated_fence_triggers_fallback() -> None:
     md = (
         "```rika-brief\n"

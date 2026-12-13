@@ -191,22 +191,25 @@ def _join_within_budget(
     return sep.join(kept) if kept else empty
 
 
-def _extract_first_rika_brief_block(raw_md: str) -> tuple[bool, str | None]:
-    """Return `(found_opener, block_body)` for the first top-level `rika-brief` fence."""
+def _extract_first_rika_brief_block(
+    raw_md: str,
+) -> tuple[bool, str | None, tuple[int, int] | None]:
+    """Return `(found_opener, block_body, closed_span)` for the first top-level `rika-brief` fence."""
     lines = _normalize_newlines(raw_md).split("\n")
     outer_fence: tuple[str, int] | None = None
     brief_fence_len: int | None = None
+    brief_start_idx: int | None = None
     brief_lines: list[str] = []
 
-    for line in lines:
-        if brief_fence_len is not None:
+    for idx, line in enumerate(lines):
+        if brief_fence_len is not None and brief_start_idx is not None:
             close_m = _FENCE_CLOSE_RE.match(line)
             if (
                 close_m
                 and close_m.group(1)[0] == "`"
                 and len(close_m.group(1)) >= brief_fence_len
             ):
-                return True, "\n".join(brief_lines)
+                return True, "\n".join(brief_lines), (brief_start_idx, idx)
             brief_lines.append(line)
             continue
 
@@ -226,6 +229,7 @@ def _extract_first_rika_brief_block(raw_md: str) -> tuple[bool, str | None]:
         brief_m = _OPEN_RIKA_BRIEF_RE.match(line)
         if brief_m:
             brief_fence_len = len(brief_m.group(1))
+            brief_start_idx = idx
             continue
 
         fence_m = _ANY_FENCE_OPEN_RE.match(line)
@@ -236,8 +240,8 @@ def _extract_first_rika_brief_block(raw_md: str) -> tuple[bool, str | None]:
                 outer_fence = (fence_token[0], len(fence_token))
 
     if brief_fence_len is not None:
-        return True, None
-    return False, None
+        return True, None, None
+    return False, None, None
 
 
 def _format_brief_data(data: BriefData, max_chars: int) -> str:
@@ -293,6 +297,29 @@ def _extract_leading_sentences(text: str, budget: int) -> str:
     return _truncate_unicode_safe(collapsed, budget)
 
 
+def _has_matching_backtick_closer(
+    lines: list[str],
+    start_idx: int,
+    fence_len: int,
+) -> bool:
+    for line in lines[start_idx + 1 :]:
+        close_m = _FENCE_CLOSE_RE.match(line)
+        if (
+            close_m
+            and close_m.group(1)[0] == "`"
+            and len(close_m.group(1)) >= fence_len
+        ):
+            return True
+    return False
+
+
+def _strip_line_span(raw_md: str, span: tuple[int, int]) -> str:
+    start_idx, end_idx = span
+    lines = _normalize_newlines(raw_md).split("\n")
+    kept = [line for idx, line in enumerate(lines) if not (start_idx <= idx <= end_idx)]
+    return "\n".join(kept)
+
+
 def _build_fallback_markdown(raw_md: str, max_chars: int) -> str:
     sanitized = _sanitize_payload(raw_md)
     lines = sanitized.split("\n")
@@ -305,7 +332,7 @@ def _build_fallback_markdown(raw_md: str, max_chars: int) -> str:
 
     for idx, line in enumerate(lines):
         stripped = line.lstrip()
-        if stripped.startswith(">") or _OPEN_RIKA_BRIEF_RE.match(line):
+        if stripped.startswith(">"):
             continue
         if in_fence is not None:
             close_m = _FENCE_CLOSE_RE.match(line)
@@ -315,6 +342,12 @@ def _build_fallback_markdown(raw_md: str, max_chars: int) -> str:
                 and len(close_m.group(1)) >= in_fence[1]
             ):
                 in_fence = None
+            continue
+        brief_m = _OPEN_RIKA_BRIEF_RE.match(line)
+        if brief_m:
+            fence_len = len(brief_m.group(1))
+            if _has_matching_backtick_closer(lines, idx, fence_len):
+                in_fence = ("`", fence_len)
             continue
         fence_m = _ANY_FENCE_OPEN_RE.match(line)
         if fence_m:
@@ -368,7 +401,7 @@ def extract_brief(
     max_chars: int = _DEFAULT_MAX_CHARS,
 ) -> CompiledEntry:
     """Deterministically parse a `rika-brief` JSON block or fall back cleanly."""
-    found_opener, block_body = _extract_first_rika_brief_block(raw_md)
+    found_opener, block_body, closed_span = _extract_first_rika_brief_block(raw_md)
     if found_opener and block_body is not None:
         try:
             parsed = json.loads(block_body)
@@ -394,9 +427,12 @@ def extract_brief(
                     warning=None,
                 )
 
+    fallback_source = (
+        _strip_line_span(raw_md, closed_span) if closed_span is not None else raw_md
+    )
     return CompiledEntry(
         agent_name=agent_name,
-        formatted_md=_build_fallback_markdown(raw_md, max_chars),
+        formatted_md=_build_fallback_markdown(fallback_source, max_chars),
         used_fallback=True,
         warning=SCHEMA_WARNING,
     )
