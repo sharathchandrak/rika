@@ -31,6 +31,11 @@
 - [ ] `chrome-devtools-plugin` (`browser` subagent) E2E verification on `rika ui` *(BLOCKED by host Chrome DevTools MCP: `rika ui` started cleanly on `127.0.0.1:50595` and `127.0.0.1:57579`, but `mcp_chrome_devtools_list_pages` failed with `Network.enable timed out` awaiting host Chrome remote debugging approval at `chrome://inspect/#remote-debugging`)*
 - [x] Final `/egm:egm-drift-report docs/designs/`, code review, and `superpowers:verification-before-completion` *(`docs/designs/2026-12-13_WAVE3_DRIFT_REPORT.md` 0 Blockers, 0 Majors; whole-branch `pro` review + consolidated fix wave `d30bb86` + scoped re-review clean; SonarQube MCP `search_my_sonarqube_projects` confirmed `rika` not yet onboarded — fallback recorded per `AGENTS.md`; fresh full suite `162 passed in 162.35s`, `-W error`, 0 warnings)*
 
+### Post-Wave 3 Full Live v1 CLI Dogfood (`init` → `doctor` → `council` → `critique` → `lock` → `bakeoff` → `status` → `clean --all`)
+- [x] Live end-to-end v1 dogfood verified against `agy` (`1.5.30`) + `codex` (`0.177.4`) (`claude` unauthenticated degraded gracefully with `status=ERROR`, `check_exit_code=none`):
+  - Initial live `rika bakeoff` caught `agy` attempting a verification shell command (`jetski: no output produced`, `EXIT=0`) and `bakeoff.py` recording `check_exit_code=0` on skipped-check errored turns; resolved via Red-Green TDD in `76632ce` (`_BAKEOFF_PROTOCOL` forbids verification shell commands + `check_exit_code=None` on turn error; `164 passed in 148.43s`, `-W error`).
+  - Re-verified live `rika bakeoff` -> both `agy` and `codex` finished `status=PASSED` (`check_exit_code=0`, real `pytest -q` `3 passed`, clean `.diff` artifacts), followed by `rika clean --all` (`removed_worktrees=3 removed_branches=3 pruned_logs=4`, `Active worktrees: none`, clean git working tree).
+
 ---
 
 ## Drift Report Ledger
