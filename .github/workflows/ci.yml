@@ -1,0 +1,47 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.14"
+          enable-cache: auto
+      - run: uv lock --check
+      - run: uv run --frozen pytest -v -W error
+      - run: uv build --wheel
+      - name: Verify built wheel contents and metadata
+        shell: bash
+        run: |
+          uv run --frozen python - <<'PY'
+          import glob, zipfile
+          wheels = glob.glob("dist/rika-*.whl")
+          assert len(wheels) == 1, f"Expected 1 wheel, found {wheels}"
+          with zipfile.ZipFile(wheels[0]) as zf:
+              names = set(zf.namelist())
+              for required in (
+                  "rika/static/index.html",
+                  "rika/static/styles.css",
+                  "rika/static/app.js",
+                  "rika-0.1.0.dist-info/licenses/LICENSE",
+              ):
+                  assert required in names, f"Missing {required} in wheel"
+              meta = zf.read("rika-0.1.0.dist-info/METADATA").decode("utf-8")
+              assert "License-Expression: MIT" in meta, "Missing License-Expression: MIT"
+              assert "Requires-Dist: anyio>=4.16.0" in meta, "Missing Requires-Dist: anyio>=4.16.0"
+          PY
