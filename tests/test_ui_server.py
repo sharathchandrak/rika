@@ -838,3 +838,99 @@ def test_ui_sse_stream_and_ephemeral_port_bind(
         handle.stop()
         thread.join(timeout=5.0)
         assert not thread.is_alive(), "serve_ui thread did not exit cleanly after handle.stop()"
+
+
+def _raw_asgi_get(
+    app: Starlette,
+    path: str,
+    *,
+    headers: list[tuple[bytes, bytes]],
+    query_string: bytes = b"",
+) -> tuple[int, httpx.Headers]:
+    async def _run() -> tuple[int, httpx.Headers]:
+        scope = {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": path,
+            "raw_path": path.encode("ascii"),
+            "query_string": query_string,
+            "headers": headers,
+            "server": ("127.0.0.1", 43213),
+            "client": ("127.0.0.1", 50000),
+            "root_path": "",
+        }
+        status_code = 0
+        raw_resp_headers: list[tuple[bytes, bytes]] = []
+
+        async def _receive() -> dict[str, Any]:
+            return {"type": "http.request", "body": b"", "more_body": False}
+
+        async def _send(message: dict[str, Any]) -> None:
+            nonlocal status_code, raw_resp_headers
+            if message["type"] == "http.response.start":
+                status_code = int(message["status"])
+                raw_resp_headers = list(message.get("headers", []))
+
+        await app(scope, _receive, _send)
+        decoded = [(k.decode("latin-1"), v.decode("latin-1")) for k, v in raw_resp_headers]
+        return status_code, httpx.Headers(decoded)
+
+    return anyio.run(_run)
+
+
+def test_ui_non_ascii_auth_tokens_return_401_with_security_headers(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_cache_env(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    _init_council_room(repo)
+
+    from rika.ui_server import create_ui_app
+
+    app, launch_token, _ = create_ui_app(repo, bound_port=43213)
+
+    # 1) Non-ASCII query param in /auth?token=%C3%A4
+    bad_launch_resp = _asgi_request(
+        app,
+        "GET",
+        "/auth?token=%C3%A4",
+        base_url="http://127.0.0.1:43213",
+    )
+    assert bad_launch_resp.status_code == 401
+    _assert_security_headers(bad_launch_resp.headers)
+
+    # 2) Raw non-ASCII byte in Authorization: Bearer \xe4
+    bearer_status, bearer_headers = _raw_asgi_get(
+        app,
+        "/api/state",
+        headers=[
+            (b"host", b"127.0.0.1:43213"),
+            (b"authorization", b"Bearer \xe4"),
+        ],
+    )
+    assert bearer_status == 401
+    _assert_security_headers(bearer_headers)
+
+    # Authenticate once so _session_token is active and compare_digest runs in is_valid_session.
+    auth_resp = _asgi_request(
+        app,
+        "GET",
+        f"/auth?token={launch_token}",
+        base_url="http://127.0.0.1:43213",
+    )
+    assert auth_resp.status_code == 303
+
+    # 3) Raw non-ASCII byte in Cookie: rika_session=\xe4
+    cookie_status, cookie_headers = _raw_asgi_get(
+        app,
+        "/api/state",
+        headers=[
+            (b"host", b"127.0.0.1:43213"),
+            (b"cookie", b"rika_session=\xe4"),
+        ],
+    )
+    assert cookie_status == 401
+    _assert_security_headers(cookie_headers)

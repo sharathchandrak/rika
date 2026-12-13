@@ -114,11 +114,15 @@ class _AuthState:
         self._launch_consumed = False
         self._lock = threading.Lock()
 
+    @staticmethod
+    def _constant_time_eq(a: str, b: str) -> bool:
+        return secrets.compare_digest(a.encode("utf-8"), b.encode("utf-8"))
+
     def consume_launch_token(self, candidate: str | None) -> str | None:
         """Validate `candidate` in constant time and issue a single session token."""
         provided = candidate if candidate is not None else ""
         with self._lock:
-            matches = secrets.compare_digest(provided, self.launch_token)
+            matches = self._constant_time_eq(provided, self.launch_token)
             if self._launch_consumed or not candidate or not matches:
                 return None
             self._launch_consumed = True
@@ -126,7 +130,7 @@ class _AuthState:
             return self._session_token
 
     def is_valid_bearer(self, token: str) -> bool:
-        return bool(token) and secrets.compare_digest(token, self.bearer_token)
+        return bool(token) and self._constant_time_eq(token, self.bearer_token)
 
     def is_valid_session(self, cookie_val: str | None) -> bool:
         if not cookie_val:
@@ -135,7 +139,7 @@ class _AuthState:
             active = self._session_token
         if not active:
             return False
-        return secrets.compare_digest(cookie_val, active)
+        return self._constant_time_eq(cookie_val, active)
 
 
 class _SecurityMiddleware:
