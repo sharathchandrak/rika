@@ -10,10 +10,11 @@
 - [x] `docs/superpowers/plans/2026-12-13-wave1-core-engine.md` passes `egm-implementation-readiness` (0 🔴 Blockers) and approved by user (`Subagent-driven`, fresh conversation per wave)
 
 ### Wave 1 — Core Engine, Adapters & Diagnostics
-- [ ] `config.py`, `db.py`, `blackboard.py`, `compiler.py`, `proc.py`, `adapters/{agy,codex,claude}.py`, `cli.py` (`init`, `doctor`, `status`) implemented via strict TDD
-- [ ] Full unit + mock-CLI contract test suite passing
-- [ ] `/egm:egm-drift-report docs/designs/` run and logged in ledger below
-- [ ] `superpowers:requesting-code-review` + `sonarqube` check completed
+- [x] `config.py`, `db.py`, `blackboard.py`, `compiler.py`, `proc.py`, `adapters/{agy,codex,claude}.py`, `cli.py` (`init`, `doctor`, `status`) implemented via strict TDD
+- [x] Full unit + mock-CLI contract test suite passing (`74 passed in 15.68s`, `-W error`, 0 warnings)
+- [x] `/egm:egm-drift-report docs/designs/` run and logged in ledger below (`docs/designs/2026-12-13_WAVE1_DRIFT_REPORT.md`)
+- [x] `superpowers:requesting-code-review` + `sonarqube` check completed *(whole-branch `pro` review + fix wave clean; local `sonar` CLI hit Windows sandbox `Access is denied`, `sonarqube` MCP `search_my_sonarqube_projects` confirmed `rika` is not yet onboarded to SonarQube Cloud — fallback recorded per `AGENTS.md`)*
+- [x] `docs/superpowers/plans/2026-12-13-wave2-blind-council.md` drafted and audited via `egm-implementation-readiness` (0 🔴 Blockers)
 
 ### Wave 2 — Blind Council Loop (`council`, `critique`, `lock`, `retry`)
 - [ ] Parallel read-only `council` + out-of-tree staging barrier + atomic publish
@@ -38,3 +39,4 @@
 | :--- | :--- | :--- | :--- | :--- |
 | 2026-12-13 | Wave 0 (Spec Audit) | In-session EGM Review | 6 🔴 Blockers in initial v1 spec; follow-up audit caught `agent_health`, `active_processes`, `round_deltas` retry, `rika ui` XSS/CSP | Revised to Rev 1.1 in `docs/designs/RIKA_ARCHITECTURE_SPEC.md`; verified 0 🔴 Blockers |
 | 2026-12-13 | Wave 0 (CLI Spike & Plan) | `ADAPTER_NOTES.md` & Readiness Audit | `claude` currently `loggedIn: false`; `agy --disable-slash-commands` disables `--mode plan` | Documented in `ADAPTER_NOTES.md`; Wave 1 plan passed `egm-implementation-readiness` (0 🔴 Blockers) |
+| 2026-12-13 | Wave 1 (Core Engine & Adapters) | `docs/designs/2026-12-13_WAVE1_DRIFT_REPORT.md` | 4 Major drift items resolved in `e96199f` (`status` turn counts, Codex `_raw.md` cleanup, `.ps1` shims, `clear_cooldown` lease fencing); additive `AdapterHealth.smoke_ok: bool \| None = None` kept for `--smoke` safety | Keep `AdapterHealth.smoke_ok` (backwards-compatible) or reflect in Spec Rev 1.2 if desired; Wave 1 verified 74/74 passing (`-W error`) |
