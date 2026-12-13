@@ -1091,3 +1091,151 @@ def test_ui_stream_trailing_slash_csrf_handle_exit_and_sqlite_errors(
         handle.stop()
         thread.join(timeout=5.0)
 
+
+def test_ui_favicon_returns_204_when_authenticated_and_enforces_security(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_cache_env(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    _init_council_room(repo)
+
+    from rika.ui_server import create_ui_app
+
+    app, launch_token, bearer_token = create_ui_app(repo, bound_port=43215)
+
+    forged = _asgi_request(
+        app,
+        "GET",
+        "/favicon.ico",
+        base_url="http://127.0.0.1:43215",
+        headers={"Host": "evil.example:43215"},
+    )
+    assert forged.status_code == 403
+    _assert_security_headers(forged.headers)
+
+    unauth = _asgi_request(
+        app,
+        "GET",
+        "/favicon.ico",
+        base_url="http://127.0.0.1:43215",
+    )
+    assert unauth.status_code == 401
+    _assert_security_headers(unauth.headers)
+
+    auth_resp = _asgi_request(
+        app,
+        "GET",
+        f"/auth?token={launch_token}",
+        base_url="http://127.0.0.1:43215",
+    )
+    assert auth_resp.status_code == 303
+    session_cookie = auth_resp.cookies.get("rika_session")
+    assert session_cookie
+
+    cookie_resp = _asgi_request(
+        app,
+        "GET",
+        "/favicon.ico",
+        base_url="http://127.0.0.1:43215",
+        cookies={"rika_session": session_cookie},
+    )
+    assert cookie_resp.status_code == 204
+    assert cookie_resp.content == b""
+    _assert_security_headers(cookie_resp.headers)
+
+    bearer_resp = _asgi_request(
+        app,
+        "GET",
+        "/favicon.ico",
+        base_url="http://127.0.0.1:43215",
+        headers={"Authorization": f"Bearer {bearer_token}"},
+    )
+    assert bearer_resp.status_code == 204
+    assert bearer_resp.content == b""
+    _assert_security_headers(bearer_resp.headers)
+
+
+def test_ui_artifact_endpoint_requires_registered_round_and_agent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_cache_env(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    db, _, _ = _init_council_room(repo)
+    artifacts_dir = repo / ".rika" / "artifacts"
+
+    atomic_write_text(artifacts_dir / "r1_rogue.md", "Rogue proposal.\n")
+    atomic_write_text(artifacts_dir / "r1_rika.md", "System artifact.\n")
+    atomic_write_text(artifacts_dir / "r99_agy.md", "Unregistered round.\n")
+    atomic_write_text(artifacts_dir / "r1_legacy_bot.md", "Legacy bot proposal.\n")
+
+    lease = db.acquire_lease("test", os.getpid(), get_process_create_time(os.getpid()))
+    try:
+        db.log_event(1, "legacy_bot", "TURN_OK", "Legacy bot ok", lease_token=lease)
+    finally:
+        db.release_lease(lease)
+
+    symlink_created = False
+    try:
+        os.symlink(repo / ".rika" / "config.toml", artifacts_dir / "r1_codex.md")
+        symlink_created = True
+    except (OSError, NotImplementedError):
+        pass
+
+    from rika.ui_server import create_ui_app
+
+    app, _, bearer_token = create_ui_app(repo, bound_port=43216)
+    bearer_hdr = {"Authorization": f"Bearer {bearer_token}"}
+
+    for unregistered in (
+        "/api/artifacts/1/rogue",
+        "/api/artifacts/1/rika",
+        "/api/artifacts/99/agy",
+    ):
+        resp = _asgi_request(
+            app,
+            "GET",
+            unregistered,
+            base_url="http://127.0.0.1:43216",
+            headers=bearer_hdr,
+        )
+        assert resp.status_code == 404, f"Expected 404 for {unregistered}, got {resp.status_code}"
+        _assert_security_headers(resp.headers)
+
+    legacy_resp = _asgi_request(
+        app,
+        "GET",
+        "/api/artifacts/1/legacy_bot",
+        base_url="http://127.0.0.1:43216",
+        headers=bearer_hdr,
+    )
+    assert legacy_resp.status_code == 200
+    assert "Legacy bot proposal." in legacy_resp.text
+    _assert_security_headers(legacy_resp.headers)
+
+    state_resp = _asgi_request(
+        app,
+        "GET",
+        "/api/state",
+        base_url="http://127.0.0.1:43216",
+        headers=bearer_hdr,
+    )
+    assert state_resp.status_code == 200
+    artifact_paths = {a["path"] for a in state_resp.json()["artifacts"]}
+    assert ".rika/artifacts/r1_agy.md" in artifact_paths
+    assert ".rika/artifacts/r1_legacy_bot.md" in artifact_paths
+    assert ".rika/artifacts/r1_rogue.md" not in artifact_paths
+    assert ".rika/artifacts/r1_rika.md" not in artifact_paths
+    assert ".rika/artifacts/r99_agy.md" not in artifact_paths
+
+    if symlink_created:
+        sym_resp = _asgi_request(
+            app,
+            "GET",
+            "/api/artifacts/1/codex",
+            base_url="http://127.0.0.1:43216",
+            headers=bearer_hdr,
+        )
+        assert sym_resp.status_code == 403
+        _assert_security_headers(sym_resp.headers)
+
+

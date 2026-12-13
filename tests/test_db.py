@@ -713,3 +713,26 @@ def test_worktree_crud_events_list_and_room_state(tmp_path: Path) -> None:
     assert [e["summary_md"] for e in latest_two] == ["first", "second"]
     assert len(db.list_rounds()) == 1
 
+
+def test_get_round_and_has_round_agent(tmp_path: Path) -> None:
+    db = _setup_db(tmp_path)
+    tok = db.acquire_lease("council", os.getpid(), None)
+    try:
+        db.create_round(1, 1, "COUNCIL", 2, tok)
+        db.log_event(1, "agy", "TURN_OK", "Proposal ok", lease_token=tok)
+        db.log_event(1, "rika", "ROUND_COMPILED", "Compiled", lease_token=tok)
+    finally:
+        db.release_lease(tok)
+
+    round_row = db.get_round(1)
+    assert round_row is not None
+    assert round_row["round_no"] == 1
+    assert round_row["mode"] == "COUNCIL"
+    assert db.get_round(99) is None
+
+    assert db.has_round_agent(1, "agy") is True
+    assert db.has_round_agent(1, "rika") is False
+    assert db.has_round_agent(1, "rogue") is False
+    assert db.has_round_agent(99, "agy") is False
+
+

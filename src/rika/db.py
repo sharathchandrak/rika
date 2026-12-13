@@ -1075,6 +1075,39 @@ class Database:
             ).fetchone()
         return _row_to_dict(row) if row is not None else None
 
+    def get_round(
+        self,
+        round_no: int,
+        room_id: str = "default",
+    ) -> dict[str, Any] | None:
+        """Return the round row for `(room_id, round_no)`, or `None`."""
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM rounds WHERE room_id = ? AND round_no = ?",
+                (room_id, round_no),
+            ).fetchone()
+        return _row_to_dict(row) if row is not None else None
+
+    def has_round_agent(
+        self,
+        round_no: int,
+        agent_name: str,
+        room_id: str = "default",
+    ) -> bool:
+        """Return True if `agent_name` (non-system) has an event recorded for `round_no`."""
+        if not agent_name or agent_name == "rika":
+            return False
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM events
+                WHERE room_id = ? AND round_no = ? AND author = ?
+                LIMIT 1
+                """,
+                (room_id, round_no, agent_name),
+            ).fetchone()
+        return row is not None
+
     def list_worktrees(self, room_id: str = "default") -> list[dict[str, Any]]:
         """List all worktree records for `room_id` ordered by ID."""
         with self.connect() as conn:

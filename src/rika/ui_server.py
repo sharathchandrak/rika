@@ -345,6 +345,17 @@ def _read_optional_text(path: Path) -> str:
     return path.read_text(encoding="utf-8", errors="replace")
 
 
+def _is_registered_artifact(repo_root: Path, round_no: int, agent_name: str) -> bool:
+    if not agent_name or agent_name == "rika":
+        return False
+    rika_dir = repo_root / ".rika"
+    db = Database(rika_dir / "state.sqlite")
+    if db.get_round(round_no) is None:
+        return False
+    cfg = _load_optional_config(rika_dir)
+    return agent_name in cfg.agents or db.has_round_agent(round_no, agent_name)
+
+
 def _collect_room_state(repo_root: Path) -> dict[str, Any]:
     """Assemble the full room state JSON payload for `/api/state` and SSE snapshots."""
     rika_dir = repo_root / ".rika"
@@ -397,6 +408,12 @@ def _collect_room_state(repo_root: Path) -> dict[str, Any]:
 
     artifacts_dir = rika_dir / "artifacts"
     real_artifacts_dir = Path(os.path.realpath(artifacts_dir))
+    registered_rounds = {int(r["round_no"]) for r in rounds}
+    round_event_authors = {
+        (int(ev["round_no"]), str(ev["author"]))
+        for ev in events
+        if ev.get("round_no") is not None and str(ev.get("author") or "") != "rika"
+    }
     artifacts: list[dict[str, Any]] = []
     if artifacts_dir.is_dir():
         for rel_entry in collect_round_manifest_entries(rika_dir, max_round=sys.maxsize):
@@ -406,7 +423,12 @@ def _collect_room_state(repo_root: Path) -> dict[str, Any]:
                 continue
             round_no = int(match.group(1))
             agent_name = match.group(2)
-            if round_no < 1:
+            if round_no < 1 or round_no not in registered_rounds:
+                continue
+            if agent_name == "rika" or (
+                agent_name not in cfg.agents
+                and (round_no, agent_name) not in round_event_authors
+            ):
                 continue
             candidate = artifacts_dir / filename
             real_candidate = Path(os.path.realpath(candidate))
@@ -743,6 +765,21 @@ def create_ui_app(
         if _ARTIFACT_FILE_RE.fullmatch(filename) is None:
             return PlainTextResponse("Invalid artifact identifier", status_code=400)
 
+        db_path = resolved_repo / ".rika" / "state.sqlite"
+        if not db_path.is_file():
+            return PlainTextResponse("Room not initialized", status_code=404)
+
+        try:
+            registered = await anyio.to_thread.run_sync(
+                _is_registered_artifact, resolved_repo, round_no, raw_agent
+            )
+        except (ValueError, tomllib.TOMLDecodeError) as exc:
+            return PlainTextResponse(f"Invalid configuration: {exc}", status_code=400)
+        except (sqlite3.Error, OSError) as exc:
+            return PlainTextResponse(f"Database error: {exc}", status_code=500)
+        if not registered:
+            return PlainTextResponse("Artifact not found", status_code=404)
+
         artifacts_dir = resolved_repo / ".rika" / "artifacts"
         if not artifacts_dir.is_dir():
             return PlainTextResponse("Artifact not found", status_code=404)
@@ -949,8 +986,13 @@ def create_ui_app(
 
         return await _run_post_action(request, _exec)
 
+    async def favicon_endpoint(request: Request) -> Response:
+        del request
+        return Response(status_code=204)
+
     routes = [
         Route("/auth", auth_endpoint, methods=["GET"]),
+        Route("/favicon.ico", favicon_endpoint, methods=["GET"]),
         Route("/", index_endpoint, methods=["GET"]),
         Route("/api/state", state_endpoint, methods=["GET"]),
         Route(
