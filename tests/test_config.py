@@ -143,6 +143,53 @@ def test_resolve_windows_cmd_shim_extracts_node_entrypoint(
     assert resolved == [str(node_exe), str(cli_js)]
 
 
+def test_resolve_windows_ps1_shim_extracts_node_entrypoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    npm_dir = tmp_path / "npm"
+    npm_dir.mkdir()
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+
+    node_exe = npm_dir / "node.exe"
+    node_exe.write_text("node", encoding="utf-8")
+    other_node = other_dir / "node.exe"
+    other_node.write_text("other-node", encoding="utf-8")
+
+    cli_js = npm_dir / "node_modules" / "@anthropic-ai" / "claude-code" / "cli.js"
+    cli_js.parent.mkdir(parents=True)
+    cli_js.write_text("console.log('claude');", encoding="utf-8")
+
+    claude_ps1 = npm_dir / "claude.ps1"
+    claude_ps1.write_text(
+        '$basedir=Split-Path $MyInvocation.MyCommand.Definition -Parent\n'
+        '& "$basedir/node$exe" "$basedir/node_modules/@anthropic-ai/claude-code/cli.js" $args\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("PATH", f"{other_dir};{npm_dir}")
+    monkeypatch.setenv("PATHEXT", ".PS1;.EXE")
+
+    profile = AgentProfileConfig(
+        adapter="claude",
+        enabled=True,
+        binary=str(claude_ps1) if sys.platform != "win32" else "",
+    )
+    resolved = resolve_binary(profile)
+    assert resolved == [str(node_exe), str(cli_js)]
+
+    # Also support $PSScriptRoot references in .ps1 shims
+    ps_script_root_shim = npm_dir / "claude_root.ps1"
+    ps_script_root_shim.write_text(
+        '& "$PSScriptRoot\\node_modules\\@anthropic-ai\\claude-code\\cli.js" $args\n',
+        encoding="utf-8",
+    )
+    resolved_root = resolve_binary(
+        AgentProfileConfig(adapter="claude", enabled=True, binary=str(ps_script_root_shim))
+    )
+    assert resolved_root == [str(node_exe), str(cli_js)]
+
+
 def test_resolve_agy_platform_fallback(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

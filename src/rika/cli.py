@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import subprocess
 import tomllib
 from pathlib import Path
@@ -12,8 +13,8 @@ import typer
 from rika.adapters import AdapterHealth, get_adapter
 from rika.blackboard import init_blackboard
 from rika.config import AgentProfileConfig, RikaConfig, load_config
-from rika.db import Database
-from rika.proc import reap_process_tree
+from rika.db import Database, LeaseError
+from rika.proc import get_process_create_time, reap_process_tree
 
 app = typer.Typer(
     name="rika",
@@ -224,7 +225,31 @@ def status(
             )
             raise typer.Exit(code=1)
 
-        cleared_count = db.clear_cooldown(clear_cooldown)
+        try:
+            lease_token = db.acquire_lease(
+                "status",
+                os.getpid(),
+                get_process_create_time(os.getpid()),
+                ttl_sec=30,
+            )
+        except LeaseError as exc:
+            typer.echo(
+                f"Cannot clear cooldown while another command holds the room lease: {exc}",
+                err=True,
+            )
+            raise typer.Exit(code=1) from exc
+
+        try:
+            cleared_count = db.clear_cooldown(clear_cooldown, lease_token=lease_token)
+        except LeaseError as exc:
+            typer.echo(f"Failed to clear cooldown: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+        finally:
+            try:
+                db.release_lease(lease_token)
+            except LeaseError:
+                pass
+
         typer.echo(
             f"Cleared cooldown for '{clear_cooldown}' ({cleared_count} record(s) updated)."
         )
@@ -269,7 +294,9 @@ def status(
     for name in ordered_agents:
         row = health_by_name.get(name)
         agent_status = row["status"] if row is not None else "READY"
-        parts = [f"  {name}: {agent_status}"]
+        session = db.get_active_session(name)
+        turns = session["turn_count"] if session is not None else 0
+        parts = [f"  {name}: {agent_status}", f"turns={turns}"]
         profile = cfg.agents.get(name)
         if profile is not None and not profile.enabled:
             parts.append("(disabled)")

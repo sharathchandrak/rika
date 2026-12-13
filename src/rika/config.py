@@ -16,10 +16,11 @@ import tomli_w
 from pydantic import BaseModel, Field, field_validator
 
 _CODEX_EXT_RE = re.compile(r"^openai\.chatgpt-(\d+(?:\.\d+)*)(?:-|$)")
-_CMD_JS_RE = re.compile(
-    r'(?i)(?:"([^"]*%~?dp0%?[^"]*\.(?:[cm]?js))"|([^\s"]*%~?dp0%?[^\s"]*\.(?:[cm]?js)))'
+_SHIM_VAR_PAT = r"(?:%~?dp0%?|\$\{?(?:basedir|psscriptroot)\}?)"
+_SHIM_JS_RE = re.compile(
+    rf'(?i)(?:"([^"]*{_SHIM_VAR_PAT}[^"]*\.(?:[cm]?js))"|([^\s"\']*{_SHIM_VAR_PAT}[^\s"\']*\.(?:[cm]?js)))'
 )
-_DP0_PREFIX_RE = re.compile(r"(?i)%~?dp0%?[\\/]*")
+_SHIM_PREFIX_RE = re.compile(rf"(?i){_SHIM_VAR_PAT}[\\/]*")
 
 
 class RoomConfig(BaseModel):
@@ -157,28 +158,28 @@ def _home_dir() -> Path:
     return Path.home()
 
 
-def _resolve_cmd_shim(cmd_path: Path) -> list[str] | None:
-    """Extract `[node_exe, cli_js]` from a Windows npm `.cmd` shim."""
+def _resolve_cmd_shim(shim_path: Path) -> list[str] | None:
+    """Extract `[node_exe, cli_js]` from a Windows npm `.cmd` or `.ps1` shim."""
     try:
-        text = cmd_path.read_text(encoding="utf-8", errors="replace")
+        text = shim_path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return None
 
-    match = _CMD_JS_RE.search(text)
+    match = _SHIM_JS_RE.search(text)
     if not match:
         return None
 
     raw_entry = match.group(1) or match.group(2)
-    rel_entry = _DP0_PREFIX_RE.sub("", raw_entry)
+    rel_entry = _SHIM_PREFIX_RE.sub("", raw_entry)
     parts = [part for part in rel_entry.replace("\\", "/").split("/") if part]
     if not parts:
         return None
 
-    cli_js = Path(os.path.normpath(cmd_path.parent.joinpath(*parts)))
+    cli_js = Path(os.path.normpath(shim_path.parent.joinpath(*parts)))
     if not cli_js.is_file():
         return None
 
-    local_node = cmd_path.parent / "node.exe"
+    local_node = shim_path.parent / "node.exe"
     if local_node.is_file():
         node_exe = str(local_node)
     else:
@@ -191,7 +192,7 @@ def _resolve_cmd_shim(cmd_path: Path) -> list[str] | None:
 
 
 def _finalize_binary_path(candidate: Path) -> list[str] | None:
-    if candidate.suffix.lower() == ".cmd":
+    if candidate.suffix.lower() in {".cmd", ".ps1"}:
         return _resolve_cmd_shim(candidate)
     return [str(candidate)]
 
@@ -247,7 +248,7 @@ def _resolve_codex_fallback() -> Path | None:
 
 
 def resolve_binary(profile: AgentProfileConfig) -> list[str] | None:
-    """Resolve an agent executable argv prefix, bypassing Windows `.cmd` shims."""
+    """Resolve an agent executable argv prefix, bypassing Windows `.cmd`/`.ps1` shims."""
     explicit = profile.binary.strip()
     if explicit:
         expanded = Path(os.path.expanduser(explicit))

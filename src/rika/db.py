@@ -207,6 +207,12 @@ def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     return {key: row[key] for key in row.keys()}
 
 
+def _is_lease_row_live(row: sqlite3.Row, now: datetime) -> bool:
+    is_unexpired = _parse_utc(row["expires_at"]) > now
+    is_alive = _is_process_alive(int(row["owner_pid"]), row["owner_create_time"])
+    return is_unexpired and is_alive
+
+
 class Database:
     """SQLite WAL state engine for a Rika orchestration room."""
 
@@ -295,6 +301,21 @@ class Database:
         if _parse_utc(row["expires_at"]) <= _utc_now():
             raise LeaseError(f"Lease expired for room '{room_id}'")
 
+    def _is_lease_live(
+        self,
+        conn: sqlite3.Connection,
+        room_id: str = "default",
+        now: datetime | None = None,
+    ) -> bool:
+        """Return whether `room_id` currently has an unexpired lease with a live owner."""
+        row = conn.execute(
+            "SELECT owner_pid, owner_create_time, expires_at FROM leases WHERE room_id = ?",
+            (room_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        return _is_lease_row_live(row, _normalize_utc(now))
+
     def acquire_lease(
         self,
         command: str,
@@ -314,16 +335,11 @@ class Database:
                 "SELECT owner_pid, owner_create_time, command, expires_at FROM leases WHERE room_id = ?",
                 (room_id,),
             ).fetchone()
-            if existing is not None:
-                is_unexpired = _parse_utc(existing["expires_at"]) > now
-                is_alive = _is_process_alive(
-                    int(existing["owner_pid"]), existing["owner_create_time"]
+            if existing is not None and _is_lease_row_live(existing, now):
+                raise LeaseError(
+                    f"Room '{room_id}' is already leased by PID {existing['owner_pid']} "
+                    f"({existing['command']}) until {existing['expires_at']}"
                 )
-                if is_unexpired and is_alive:
-                    raise LeaseError(
-                        f"Room '{room_id}' is already leased by PID {existing['owner_pid']} "
-                        f"({existing['command']}) until {existing['expires_at']}"
-                    )
 
             conn.execute(
                 """
@@ -554,10 +570,17 @@ class Database:
                 ).fetchall()
         return [_row_to_dict(row) for row in rows]
 
-    def clear_cooldown(self, agent_name: str, room_id: str = "default") -> int:
+    def clear_cooldown(
+        self,
+        agent_name: str,
+        lease_token: str | None = None,
+        room_id: str = "default",
+    ) -> int:
         """Reset cooldown/error state for `agent_name` or `'all'`, returning rows cleared."""
         now_str = _format_utc(_utc_now())
-        with self._write_tx() as conn:
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            if lease_token is None and self._is_lease_live(conn, room_id=room_id):
+                raise LeaseError("Cannot clear cooldown without holding active room lease")
             if agent_name == "all":
                 cur = conn.execute(
                     """
@@ -803,11 +826,7 @@ class Database:
                 (room_id,),
             ).fetchone()
             if lease is not None:
-                is_unexpired = _parse_utc(lease["expires_at"]) > now
-                is_alive = _is_process_alive(
-                    int(lease["owner_pid"]), lease["owner_create_time"]
-                )
-                if is_unexpired and is_alive:
+                if _is_lease_row_live(lease, now):
                     return []
 
             modified = False

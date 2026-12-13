@@ -211,6 +211,44 @@ def test_list_agent_health_and_clear_cooldown(tmp_path: Path) -> None:
     assert all(r["status"] == "READY" and r["last_error"] is None for r in db.list_agent_health())
 
 
+def test_clear_cooldown_lease_fencing(tmp_path: Path) -> None:
+    db = _setup_db(tmp_path)
+    db.set_agent_health(
+        "codex",
+        "RATE_LIMITED",
+        cooldown_until="2099-01-01T00:00:00Z",
+        last_error="429",
+    )
+
+    create_time = psutil.Process(os.getpid()).create_time()
+    live_tok = db.acquire_lease(
+        "council",
+        owner_pid=os.getpid(),
+        owner_create_time=create_time,
+        ttl_sec=60,
+    )
+
+    with pytest.raises(LeaseError):
+        db.clear_cooldown("codex")
+    with pytest.raises(LeaseError):
+        db.clear_cooldown("codex", lease_token="wrong-token")
+    assert db.get_agent_health("codex")["status"] == "RATE_LIMITED"
+
+    assert db.clear_cooldown("codex", lease_token=live_tok) == 1
+    assert db.get_agent_health("codex")["status"] == "READY"
+
+    # Once lease is released, clear_cooldown without token succeeds again.
+    db.release_lease(live_tok)
+    db.set_agent_health(
+        "codex",
+        "RATE_LIMITED",
+        cooldown_until="2099-01-01T00:00:00Z",
+        last_error="429",
+    )
+    assert db.clear_cooldown("codex") == 1
+    assert db.get_agent_health("codex")["status"] == "READY"
+
+
 def test_session_upsert_and_reopen_after_archive(tmp_path: Path) -> None:
     db = _setup_db(tmp_path)
     sid1 = db.upsert_session(

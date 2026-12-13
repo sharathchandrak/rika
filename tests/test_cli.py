@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -13,6 +14,7 @@ from rika.adapters.base import AdapterHealth
 from rika.cli import app
 from rika.config import AgentProfileConfig
 from rika.db import Database
+from rika.proc import get_process_create_time
 
 
 def _patch_fake_health(
@@ -337,6 +339,16 @@ def test_init_idempotent_and_status_and_clear_cooldown(
         cooldown_until=None,
         last_error="auth failed",
     )
+    db.upsert_session(
+        agent_name="codex",
+        cli_session_id="codex-sess-1",
+        last_seen_seq=3,
+        turn_count=3,
+        decisions_rev=0,
+        cwd=str(tmp_path),
+        last_turn_status="RATE_LIMITED",
+        last_turn_at="2026-01-01T00:00:00Z",
+    )
     assert runner.invoke(app, ["init"]).exit_code == 0
 
     with db._write_tx() as conn:
@@ -364,6 +376,12 @@ def test_init_idempotent_and_status_and_clear_cooldown(
     assert "429 too many requests" in res.output
     assert "COUNCIL" in res.output
     assert "rika/run-1/agy" in res.output
+    assert "turns=3" in res.output
+    assert "turns=0" in res.output
+    agent_lines = [line.strip() for line in res.output.splitlines() if line.startswith("  ")]
+    assert any(line.startswith("codex:") and "turns=3" in line for line in agent_lines)
+    assert any(line.startswith("agy:") and "turns=0" in line for line in agent_lines)
+    assert any(line.startswith("claude:") and "turns=0" in line for line in agent_lines)
 
     res_clear_one = runner.invoke(app, ["status", "--clear-cooldown", "codex"])
     assert res_clear_one.exit_code == 0
@@ -437,3 +455,38 @@ def test_status_runs_reconcile_startup_recovery(
     with db.connect() as conn:
         lease = conn.execute("SELECT * FROM leases WHERE room_id = 'default'").fetchone()
         assert lease is None
+
+
+def test_status_clear_cooldown_respects_live_lease_and_releases_lease(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    assert runner.invoke(app, ["init"]).exit_code == 0
+
+    db = Database(tmp_path / ".rika" / "state.sqlite")
+    db.set_agent_health(
+        "codex",
+        "RATE_LIMITED",
+        cooldown_until="2099-01-01T00:00:00Z",
+        last_error="429 too many requests",
+    )
+
+    live_token = db.acquire_lease(
+        "council",
+        os.getpid(),
+        get_process_create_time(os.getpid()),
+        ttl_sec=60,
+    )
+    res_blocked = runner.invoke(app, ["status", "--clear-cooldown", "codex"])
+    assert res_blocked.exit_code == 1
+    assert "lease" in res_blocked.output.lower()
+    assert db.get_agent_health("codex")["status"] == "RATE_LIMITED"
+
+    db.release_lease(live_token)
+    res_ok = runner.invoke(app, ["status", "--clear-cooldown", "codex"])
+    assert res_ok.exit_code == 0
+    assert db.get_agent_health("codex")["status"] == "READY"
+    with db.connect() as conn:
+        assert conn.execute("SELECT * FROM leases WHERE room_id = 'default'").fetchone() is None

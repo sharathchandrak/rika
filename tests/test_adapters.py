@@ -181,7 +181,7 @@ def test_codex_adapter_turn_and_resume_with_config_flags(
         tmp_path,
         "codex",
         f"""
-import json, os, sys
+import json, os, sys, time
 from pathlib import Path
 
 args = sys.argv[1:]
@@ -198,9 +198,15 @@ prompt_text = sys.stdin.buffer.read().decode("utf-8")
 
 if "FAIL_WRITE" in prompt_text:
     out_idx = args.index("-o") + 1
-    Path(args[out_idx]).write_text("partial tainted output", encoding="utf-8")
+    Path(args[out_idx]).write_text("partial tainted output sk-tainted123", encoding="utf-8")
     print("fatal error", file=sys.stderr)
     sys.exit(2)
+
+if "TIMEOUT_WRITE" in prompt_text:
+    out_idx = args.index("-o") + 1
+    Path(args[out_idx]).write_text("timeout secret sk-timeout123", encoding="utf-8")
+    time.sleep(10)
+    sys.exit(0)
 
 out_idx = args.index("-o") + 1
 Path(args[out_idx]).write_text(f"Final answer {{idx}} Authorization: Bearer topsecret999", encoding="utf-8")
@@ -267,6 +273,12 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 100, "ou
         "-",
     ]
     assert turn1["prompt"] == "Review architecture"
+    assert not raw_out.exists()
+    assert all(
+        "topsecret999" not in p.read_text(encoding="utf-8")
+        for p in staging_dir.iterdir()
+        if p.is_file()
+    )
     turn_md = (staging_dir / "codex_turn.md").read_text(encoding="utf-8")
     assert "topsecret999" not in turn_md
     assert "[REDACTED]" in turn_md
@@ -284,6 +296,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 100, "ou
         )
     )
     assert res2.status == "OK"
+    assert not raw_out.exists()
     turn2 = json.loads((capture_dir / "turn_2.json").read_text(encoding="utf-8"))
     assert Path(turn2["cwd"]).resolve() == work_dir.resolve()
     assert turn2["args"] == [
@@ -301,7 +314,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 100, "ou
         "-",
     ]
 
-    # Non-OK READ_ONLY turn must NOT publish codex_turn.md even if codex wrote codex_raw.md
+    # Non-OK READ_ONLY turn must NOT publish codex_turn.md and must clean up codex_raw.md
     (staging_dir / "codex_turn.md").unlink()
     res_fail = asyncio.run(
         adapter.run_turn(
@@ -315,9 +328,26 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 100, "ou
     )
     assert res_fail.status == "ERROR"
     assert res_fail.artifact_path is None
+    assert not raw_out.exists()
     assert not (staging_dir / "codex_turn.md").exists()
 
-    # WORKTREE_WRITE uses workspace-write and returns artifact_path=None
+    # Timed-out turn must also clean up codex_raw.md
+    res_timeout = asyncio.run(
+        adapter.run_turn(
+            "TIMEOUT_WRITE",
+            cwd=work_dir,
+            staging_dir=staging_dir,
+            stream_log_path=tmp_path / "streams" / "to_codex.ndjson",
+            mode="READ_ONLY",
+            timeout_sec=1,
+        )
+    )
+    assert res_timeout.status == "TIMEOUT"
+    assert res_timeout.artifact_path is None
+    assert not raw_out.exists()
+    assert not (staging_dir / "codex_turn.md").exists()
+
+    # WORKTREE_WRITE uses workspace-write, returns artifact_path=None, and removes codex_raw.md
     res_wt = asyncio.run(
         adapter.run_turn(
             "Write code",
@@ -330,6 +360,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 100, "ou
     )
     assert res_wt.status == "OK"
     assert res_wt.artifact_path is None
+    assert not raw_out.exists()
     assert not (staging_dir / "codex_turn.md").exists()
     turn_wt = json.loads((capture_dir / "turn_1.json").read_text(encoding="utf-8"))
     assert "workspace-write" in turn_wt["args"]

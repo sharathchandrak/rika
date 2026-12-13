@@ -76,13 +76,16 @@ class _CodexTurnParser:
 
     def finalize(self, output: RunOutput) -> ParsedTurnOutcome:
         raw_text = ""
-        if (
-            not output.timed_out
-            and output.exit_code == 0
-            and not self.has_error
-            and self.raw_out_path.is_file()
-        ):
-            raw_text = self.raw_out_path.read_text(encoding="utf-8", errors="replace")
+        try:
+            if (
+                not output.timed_out
+                and output.exit_code == 0
+                and not self.has_error
+                and self.raw_out_path.is_file()
+            ):
+                raw_text = self.raw_out_path.read_text(encoding="utf-8", errors="replace")
+        finally:
+            self.raw_out_path.unlink(missing_ok=True)
 
         response_text = raw_text if raw_text.strip() else "\n".join(self.agent_messages)
         return ParsedTurnOutcome(
