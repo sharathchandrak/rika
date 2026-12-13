@@ -246,7 +246,7 @@ class _SecurityMiddleware:
                 if origin != self.expected_origin or sec_fetch_site != "same-origin":
                     await reject(403, "Cross-origin mutation rejected")
                     return
-            elif path == "/api/stream":
+            elif path.rstrip("/") == "/api/stream":
                 if sec_fetch_site != "same-origin":
                     await reject(403, "Cross-site SSE stream rejected")
                     return
@@ -313,6 +313,10 @@ class _ReadyNotifyingServer(uvicorn.Server):
         await super().startup(sockets=sockets)
         if self._on_ready is not None:
             self._on_ready(self._handle)
+
+    def handle_exit(self, sig: int, frame: Any) -> None:
+        self._handle.stop_event.set()
+        super().handle_exit(sig, frame)
 
 
 def _close_leaked_bind_socket(exc: BaseException) -> None:
@@ -720,6 +724,8 @@ def create_ui_app(
             return JSONResponse({"error": str(exc)}, status_code=404)
         except (ValueError, tomllib.TOMLDecodeError) as exc:
             return JSONResponse({"error": str(exc)}, status_code=400)
+        except sqlite3.Error as exc:
+            return JSONResponse({"error": str(exc)}, status_code=500)
         return JSONResponse(state, status_code=200, headers={"Cache-Control": "no-store"})
 
     async def artifact_endpoint(request: Request) -> Response:
@@ -770,7 +776,10 @@ def create_ui_app(
         if not db_path.is_file():
             return PlainTextResponse("Room not initialized", status_code=404)
 
-        wt = await anyio.to_thread.run_sync(lambda: Database(db_path).get_worktree(wt_id))
+        try:
+            wt = await anyio.to_thread.run_sync(lambda: Database(db_path).get_worktree(wt_id))
+        except sqlite3.Error as exc:
+            return PlainTextResponse(f"Database error: {exc}", status_code=500)
         if wt is None or wt.get("status") == "CLEANED":
             return PlainTextResponse("Worktree diff not found", status_code=404)
 
@@ -1032,6 +1041,7 @@ def serve_ui(
         port=target_port,
         log_level="warning",
         access_log=False,
+        proxy_headers=False,
     )
     try:
         sock = probe_cfg.bind_socket()
@@ -1040,6 +1050,7 @@ def serve_ui(
         raise UiServerError(f"Failed to bind 127.0.0.1:{target_port}: {exc}") from exc
 
     try:
+        sock.set_inheritable(False)
         bound_port = int(sock.getsockname()[1])
         app, launch_token, bearer_token = create_ui_app(
             resolved_repo,
@@ -1062,6 +1073,7 @@ def serve_ui(
             port=bound_port,
             log_level="warning",
             access_log=False,
+            proxy_headers=False,
             timeout_graceful_shutdown=2,
         )
         server = _ReadyNotifyingServer(

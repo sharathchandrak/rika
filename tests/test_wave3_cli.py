@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import subprocess
 import sys
-import tomllib
 from pathlib import Path
 
 import pytest
@@ -352,3 +351,54 @@ def test_wave3_cli_uninitialized_room_exits_with_code_1(
         res = runner.invoke(app, args)
         assert res.exit_code == 1
         assert "not initialized" in res.output.lower()
+
+
+def test_wave3_cli_echo_bakeoff_prints_none_for_cooled_down_empty_worktree_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    wt_path = tmp_path / "wt" / "agy"
+
+    def _fake_bakeoff(
+        repo_root: Path,
+        spec: str | None = None,
+        *,
+        allow_dirty: bool = False,
+    ) -> BakeoffRunSummary:
+        del repo_root, spec, allow_dirty
+        return BakeoffRunSummary(
+            run_id="20261213T120000Z-cd9999",
+            base_commit="deadbeefcafebabe",
+            results=[
+                BakeoffCandidateResult(
+                    agent_name="agy",
+                    worktree_id=1,
+                    branch_name="rika/20261213T120000Z-cd9999/agy",
+                    worktree_path=wt_path,
+                    status="PASSED",
+                    check_exit_code=0,
+                    diff_path=tmp_path / ".rika" / "artifacts" / "bakeoff_1_agy.diff",
+                    check_summary="test_cmd: PASS",
+                ),
+                BakeoffCandidateResult(
+                    agent_name="codex",
+                    worktree_id=2,
+                    branch_name="",
+                    worktree_path=Path(""),
+                    status="ERROR",
+                    check_exit_code=None,
+                    diff_path=None,
+                    check_summary="COOLDOWN_SKIPPED",
+                ),
+            ],
+            warnings=[],
+        )
+
+    monkeypatch.setattr(rika_cli, "run_bakeoff", _fake_bakeoff)
+    res = CliRunner().invoke(app, ["bakeoff"])
+    assert res.exit_code == 0, res.output
+    assert f"path={wt_path}" in res.output
+    assert "codex: status=ERROR worktree_id=2 branch=none path=none " in res.output
+    assert "path=." not in res.output
+

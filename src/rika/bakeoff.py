@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import secrets
 import shutil
 import sqlite3
@@ -41,6 +42,25 @@ _HEARTBEAT_INTERVAL_SEC = 15.0
 _LEASE_TTL_SEC = 60
 _SNIPPET_MAX_CHARS = 500
 _CHECK_SUMMARY_MAX_CHARS = 2000
+_AGENT_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+
+
+def _validate_agent_name(agent_name: str) -> None:
+    if not _AGENT_NAME_RE.fullmatch(agent_name):
+        raise BakeoffError(
+            f"Invalid agent name '{agent_name}' in .rika/config.toml: "
+            "must match ^[A-Za-z0-9_-]+$."
+        )
+
+
+def _ensure_within_root(target: Path, root: Path, label: str) -> Path:
+    real_root = Path(os.path.realpath(root))
+    real_target = Path(os.path.realpath(target))
+    if real_target == real_root or not real_target.is_relative_to(real_root):
+        raise BakeoffError(
+            f"{label} escapes root directory '{real_root}': {target}"
+        )
+    return target
 
 
 class BakeoffError(RuntimeError):
@@ -293,9 +313,22 @@ def _create_candidate_worktrees(
     prepared: list[_PreparedCandidate] = []
 
     try:
-        for slot, agent_name in enumerate(ready_agents):
+        planned_paths: list[tuple[str, str, Path, Path]] = []
+        for agent_name in ready_agents:
             branch_name = f"rika/{run_id}/{agent_name}"
-            wt_path = run_dir / agent_name
+            wt_path = _ensure_within_root(
+                run_dir / agent_name,
+                run_dir,
+                f"Worktree path for '{agent_name}'",
+            )
+            stream_log_path = _ensure_within_root(
+                streams_dir / f"bakeoff_{run_id}_{agent_name}.ndjson",
+                streams_dir,
+                f"Stream log path for '{agent_name}'",
+            )
+            planned_paths.append((agent_name, branch_name, wt_path, stream_log_path))
+
+        for agent_name, branch_name, wt_path, _ in planned_paths:
             try:
                 proc = _run_git(
                     repo_root,
@@ -314,8 +347,9 @@ def _create_candidate_worktrees(
 
             created_git.append((branch_name, wt_path))
 
-        for slot, agent_name in enumerate(ready_agents):
-            branch_name, wt_path = created_git[slot]
+        for slot, (agent_name, branch_name, wt_path, stream_log_path) in enumerate(
+            planned_paths
+        ):
             wt_id = db.create_worktree(
                 run_id=run_id,
                 agent_name=agent_name,
@@ -335,7 +369,7 @@ def _create_candidate_worktrees(
                     worktree_path=wt_path,
                     adapter=adapter,
                     executable=executable,
-                    stream_log_path=streams_dir / f"bakeoff_{run_id}_{agent_name}.ndjson",
+                    stream_log_path=stream_log_path,
                 )
             )
     except BaseException:
@@ -574,7 +608,11 @@ def _capture_git_diff_sync(wt_path: Path, base_commit: str) -> tuple[bool, str]:
             except OSError as exc:
                 return (False, redact_secrets(f"{label} failed: {exc}"))
             if proc.returncode != 0:
-                detail = _truncate_snippet(proc.stderr or proc.stdout or f"exit={proc.returncode}")
+                detail = _truncate_snippet(
+                    (proc.stderr or "").strip()
+                    or (proc.stdout or "").strip()
+                    or f"exit={proc.returncode}"
+                )
                 return (
                     False,
                     redact_secrets(f"{label} failed (exit={proc.returncode}): {detail}"),
@@ -612,7 +650,7 @@ def _format_cmd_failure(
     if exc is not None:
         return (None, redact_secrets(f"{label} failed: {exc}"))
     assert out is not None
-    snippet = _truncate_snippet(out.stderr or out.stdout)
+    snippet = _truncate_snippet(out.stderr.strip() or out.stdout.strip())
     if out.timed_out:
         msg = f"{label} timed out after {timeout_sec}s"
         if snippet:
@@ -660,7 +698,7 @@ async def _run_single_check_step(
         code, msg = _format_cmd_failure(label, out=out, timeout_sec=timeout_sec)
         return (False, code, msg, out.duration_ms)
 
-    snippet = _truncate_snippet(out.stdout or out.stderr)
+    snippet = _truncate_snippet(out.stdout.strip() or out.stderr.strip())
     msg = f"{label}: PASS" + (f" ({snippet})" if snippet else "")
     return (True, 0, redact_secrets(msg), out.duration_ms)
 
@@ -853,8 +891,14 @@ async def _run_candidate(
             check_summary=summary,
         )
 
-    diff_rel = f".rika/artifacts/bakeoff_{run_id}_{candidate.agent_name}.diff"
-    diff_abs = rika_dir / "artifacts" / f"bakeoff_{run_id}_{candidate.agent_name}.diff"
+    artifacts_dir = rika_dir / "artifacts"
+    diff_filename = f"bakeoff_{run_id}_{candidate.agent_name}.diff"
+    diff_rel = f".rika/artifacts/{diff_filename}"
+    diff_abs = _ensure_within_root(
+        artifacts_dir / diff_filename,
+        artifacts_dir,
+        f"Diff artifact path for '{candidate.agent_name}'",
+    )
     diff_ok, diff_err = await _capture_and_publish_diff(
         wt_path=candidate.worktree_path,
         base_commit=base_commit,
@@ -1018,12 +1062,20 @@ def _rebuild_manifest(
     room = db.get_room()
     active_diff_paths: list[str] = []
     if include_active_diffs:
+        artifacts_dir = rika_dir / "artifacts"
+        real_artifacts = Path(os.path.realpath(artifacts_dir))
         for wt in db.list_worktrees():
             if wt["status"] == "CLEANED":
                 continue
-            rel = f".rika/artifacts/bakeoff_{wt['run_id']}_{wt['agent_name']}.diff"
-            if (rika_dir.parent / rel).is_file():
-                active_diff_paths.append(rel)
+            run_id = str(wt.get("run_id") or "")
+            agent_name = str(wt.get("agent_name") or "")
+            if not run_id or not _AGENT_NAME_RE.fullmatch(agent_name):
+                continue
+            diff_filename = f"bakeoff_{run_id}_{agent_name}.diff"
+            diff_abs = artifacts_dir / diff_filename
+            real_diff = Path(os.path.realpath(diff_abs))
+            if real_diff.is_relative_to(real_artifacts) and real_diff.is_file():
+                active_diff_paths.append(f".rika/artifacts/{diff_filename}")
 
     entries = build_manifest_entries(
         rika_dir,
@@ -1093,6 +1145,8 @@ def run_bakeoff(
         enabled_agents = [name for name, prof in cfg.agents.items() if prof.enabled]
         if not enabled_agents:
             raise BakeoffError("No enabled agents configured in .rika/config.toml.")
+        for name in enabled_agents:
+            _validate_agent_name(name)
 
         try:
             wt_base = get_worktree_root(repo_root, cfg.bakeoff.worktree_root)
@@ -1387,9 +1441,14 @@ def run_clean(
         removed_branches = _cleanup_rika_branches(repo_root, db_branches, warnings)
 
         for wt in non_cleaned:
+            raw_path = str(wt.get("path") or "").strip()
+            if raw_path:
+                wt_path = Path(raw_path)
+                if wt_path.exists() or wt_path.is_symlink():
+                    continue
             db.mark_worktree_cleaned(int(wt["id"]), lease_token=lease_token)
 
-        _rebuild_manifest(rika_dir, db, cfg, lease_token, include_active_diffs=False)
+        _rebuild_manifest(rika_dir, db, cfg, lease_token, include_active_diffs=True)
 
         pruned_logs = _prune_staging_logs(repo_root, warnings) if clean_all else 0
 

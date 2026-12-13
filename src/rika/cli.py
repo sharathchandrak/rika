@@ -397,7 +397,7 @@ def _echo_bakeoff_summary(summary: BakeoffRunSummary) -> None:
                 else "none"
             )
             branch_str = res.branch_name or "none"
-            path_str = str(res.worktree_path) if str(res.worktree_path) else "none"
+            path_str = str(res.worktree_path) if res.worktree_path.parts else "none"
             typer.echo(
                 f"  {res.agent_name}: status={res.status} worktree_id={res.worktree_id} "
                 f"branch={branch_str} path={path_str} check_exit_code={code_str} "

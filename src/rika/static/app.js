@@ -7,6 +7,7 @@
   let showDecisionsMarkdown = false;
   let lastSnapshot = null;
   let eventSource = null;
+  let inspectorSeq = 0;
 
   function byId(id) {
     return document.getElementById(id);
@@ -521,6 +522,7 @@
   }
 
   async function fetchInspectorText(url, title) {
+    const seq = ++inspectorSeq;
     const titleEl = byId("inspector-title");
     const outputEl = byId("inspector-output");
     titleEl.textContent = title;
@@ -532,12 +534,18 @@
         credentials: "same-origin",
       });
       const text = await resp.text();
+      if (seq !== inspectorSeq) {
+        return;
+      }
       if (!resp.ok) {
         outputEl.textContent = "Error (" + String(resp.status) + "): " + text;
         return;
       }
       outputEl.textContent = text || "(empty)";
     } catch (err) {
+      if (seq !== inspectorSeq) {
+        return;
+      }
       outputEl.textContent = "Failed to load: " + String(err);
     }
   }
@@ -706,6 +714,7 @@
     });
 
     byId("inspector-clear-btn").addEventListener("click", function () {
+      inspectorSeq += 1;
       byId("inspector-title").textContent = "Inspector";
       byId("inspector-output").textContent =
         "Select an artifact or worktree diff to inspect.";

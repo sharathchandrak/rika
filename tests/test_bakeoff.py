@@ -893,3 +893,255 @@ print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "response
     assert db.get_room()["status"] == "IDLE"
     assert all(w["status"] == "CLEANED" for w in db.list_worktrees())
 
+
+@pytest.mark.parametrize(
+    "bad_agent_name",
+    ["../../escape", "bad/name", "bad.name"],
+)
+def test_bakeoff_rejects_invalid_agent_name_before_mutating_state_and_enforces_path_boundaries(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    bad_agent_name: str,
+) -> None:
+    repo, cache_dir = _prepare_locked_git_repo(tmp_path, monkeypatch)
+    invoked_marker = tmp_path / "should_not_invoke.txt"
+    guard_script = _write_script(
+        tmp_path,
+        "guard_cli",
+        f"import sys; from pathlib import Path; Path({repr(str(invoked_marker))}).write_text('ran', encoding='utf-8'); sys.exit(1)\n",
+    )
+    _patch_fake_binaries(
+        monkeypatch,
+        {"agy": guard_script, "codex": guard_script, "claude": guard_script},
+    )
+    db = Database(repo / ".rika" / "state.sqlite")
+    cfg_path = repo / ".rika" / "config.toml"
+    cfg_text = cfg_path.read_text(encoding="utf-8")
+    cfg_text += (
+        f'\n[agents."{bad_agent_name}"]\n'
+        'adapter = "agy"\n'
+        "enabled = true\n"
+    )
+    cfg_path.write_text(cfg_text, encoding="utf-8", newline="\n")
+
+    with pytest.raises(BakeoffError, match="Invalid agent name"):
+        run_bakeoff(repo)
+
+    # Pre-mutation: room phase/status, worktrees, and external/intended directories untouched
+    assert not invoked_marker.exists()
+    room = db.get_room()
+    assert room["phase"] == "LOCKED"
+    assert room["status"] == "IDLE"
+    assert db.list_worktrees() == []
+    assert not (repo.parent / "escape").exists()
+    assert not (cache_dir / "rika" / "worktrees").exists()
+
+
+def test_bakeoff_path_boundary_helpers_block_traversal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import rika.bakeoff as bakeoff_mod
+    from rika.adapters import get_adapter
+
+    repo, cache_dir = _prepare_locked_git_repo(tmp_path, monkeypatch)
+    db = Database(repo / ".rika" / "state.sqlite")
+    base_commit = _git(repo, "rev-parse", "--verify", "HEAD").strip()
+    wt_base = cache_dir / "rika" / "worktrees" / compute_repo_hash(repo)
+    wt_base.mkdir(parents=True, exist_ok=True)
+    staging_root = get_staging_root(repo)
+
+    tok = db.acquire_lease("test", os.getpid(), None)
+    try:
+        adapter = get_adapter("agy", AgentProfileConfig(adapter="agy", enabled=True))
+        with pytest.raises(BakeoffError, match="escapes"):
+            bakeoff_mod._create_candidate_worktrees(
+                repo_root=repo,
+                wt_base=wt_base,
+                staging_root=staging_root,
+                run_id="20261213T120000Z-abc123",
+                base_commit=base_commit,
+                ready_agents=["../../escape"],
+                adapters={"../../escape": (adapter, "agy")},
+                db=db,
+                lease_token=tok,
+            )
+        assert not (wt_base.parent / "escape").exists()
+        assert db.list_worktrees() == []
+    finally:
+        db.release_lease(tok)
+
+
+def test_clean_keeps_worktree_uncleaned_when_directory_removal_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import shutil
+
+    import rika.bakeoff as bakeoff_mod
+
+    repo, _ = _prepare_locked_git_repo(tmp_path, monkeypatch)
+    db = Database(repo / ".rika" / "state.sqlite")
+
+    fake_agy = _write_script(
+        tmp_path,
+        "fake_agy",
+        """
+import json
+from pathlib import Path
+Path("app.py").write_text("def greet():\\n    return 'agy clean fail'\\n", encoding="utf-8")
+print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "ok"}}), flush=True)
+""",
+    )
+    fake_codex = _write_script(
+        tmp_path,
+        "fake_codex",
+        """
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+out_path = Path(args[args.index("-o") + 1])
+Path("app.py").write_text("def greet():\\n    return 'codex clean ok'\\n", encoding="utf-8")
+out_path.write_text("ok", encoding="utf-8")
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}}), flush=True)
+print(json.dumps({"type": "turn.completed"}), flush=True)
+""",
+    )
+    _patch_fake_binaries(monkeypatch, {"agy": fake_agy, "codex": fake_codex})
+    _update_config(
+        repo,
+        {
+            '[agents.claude]\nadapter = "claude"\nenabled = true': '[agents.claude]\nadapter = "claude"\nenabled = false',
+        },
+    )
+
+    summary = run_bakeoff(repo)
+    by_agent = {r.agent_name: r for r in summary.results}
+    agy_wt = by_agent["agy"].worktree_path
+    codex_wt = by_agent["codex"].worktree_path
+    assert agy_wt.is_dir() and codex_wt.is_dir()
+
+    orig_run_git = bakeoff_mod._run_git
+    orig_rmtree = shutil.rmtree
+
+    def _fail_agy_wt_remove(cwd: Path, args: list[str], *, env=None):
+        if (
+            len(args) >= 4
+            and args[0] == "worktree"
+            and args[1] == "remove"
+            and os.path.normcase(os.path.realpath(args[3]))
+            == os.path.normcase(os.path.realpath(agy_wt))
+        ):
+            return subprocess.CompletedProcess(
+                args=["git", *args],
+                returncode=1,
+                stdout="",
+                stderr="simulated locked worktree",
+            )
+        return orig_run_git(cwd, args, env=env)
+
+    def _fail_agy_rmtree(path: object, *args: object, **kwargs: object) -> None:
+        if os.path.normcase(os.path.realpath(str(path))) == os.path.normcase(
+            os.path.realpath(agy_wt)
+        ):
+            if not kwargs.get("ignore_errors", False):
+                raise PermissionError("simulated locked directory")
+            return
+        orig_rmtree(path, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(bakeoff_mod, "_run_git", _fail_agy_wt_remove)
+    monkeypatch.setattr(shutil, "rmtree", _fail_agy_rmtree)
+
+    clean_res = run_clean(repo)
+
+    assert clean_res.removed_worktrees == 1
+    assert any(str(agy_wt) in w for w in clean_res.warnings)
+    assert agy_wt.exists()
+    assert not codex_wt.exists()
+
+    rows_by_agent = {row["agent_name"]: row for row in db.list_worktrees()}
+    assert rows_by_agent["agy"]["status"] != "CLEANED"
+    assert rows_by_agent["agy"]["cleaned_at"] is None
+    assert rows_by_agent["codex"]["status"] == "CLEANED"
+    assert rows_by_agent["codex"]["cleaned_at"] is not None
+
+    manifest_text = (repo / ".rika" / "MANIFEST.md").read_text(encoding="utf-8")
+    assert f".rika/artifacts/bakeoff_{summary.run_id}_agy.diff" in manifest_text
+    assert f".rika/artifacts/bakeoff_{summary.run_id}_codex.diff" not in manifest_text
+
+
+def test_bakeoff_whitespace_only_stream_falls_back_to_real_diagnostic(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import rika.bakeoff as bakeoff_mod
+
+    repo, _ = _prepare_locked_git_repo(tmp_path, monkeypatch)
+
+    lint_pass_stderr = _write_script(
+        tmp_path,
+        "lint_pass_stderr",
+        """
+import sys
+sys.stdout.write("\\n  \\n")
+sys.stderr.write("REAL_STDERR_PASS\\n")
+""",
+    )
+    test_fail_stdout = _write_script(
+        tmp_path,
+        "test_fail_stdout",
+        """
+import sys
+sys.stderr.write("\\n  \\n")
+sys.stdout.write("REAL_DIAGNOSTIC\\n")
+sys.exit(1)
+""",
+    )
+    fake_agy = _write_script(
+        tmp_path,
+        "fake_agy",
+        """
+import json
+from pathlib import Path
+Path("app.py").write_text("def greet():\\n    return 'agy diag'\\n", encoding="utf-8")
+print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "ok"}}), flush=True)
+""",
+    )
+    _patch_fake_binaries(monkeypatch, {"agy": fake_agy})
+    _update_config(
+        repo,
+        {
+            '[agents.codex]\nadapter = "codex"\nenabled = true': '[agents.codex]\nadapter = "codex"\nenabled = false',
+            '[agents.claude]\nadapter = "claude"\nenabled = true': '[agents.claude]\nadapter = "claude"\nenabled = false',
+            "lint_cmd = []": f"lint_cmd = [{json.dumps(sys.executable)}, {json.dumps(str(lint_pass_stderr))}]",
+            "test_cmd = []": f"test_cmd = [{json.dumps(sys.executable)}, {json.dumps(str(test_fail_stdout))}]",
+        },
+    )
+
+    summary = run_bakeoff(repo)
+    assert len(summary.results) == 1
+    res = summary.results[0]
+    assert res.status == "FAILED"
+    assert "REAL_STDERR_PASS" in res.check_summary
+    assert "REAL_DIAGNOSTIC" in res.check_summary
+
+    # Also verify _capture_git_diff_sync strips stderr before falling back to stdout
+    orig_run_git = bakeoff_mod._run_git
+    monkeypatch.setattr(
+        bakeoff_mod,
+        "_run_git",
+        lambda cwd, args, *, env=None: subprocess.CompletedProcess(
+            args=["git", *args],
+            returncode=128,
+            stdout="REAL_GIT_DIAGNOSTIC\n",
+            stderr="\n  \n",
+        ),
+    )
+    try:
+        ok, detail = bakeoff_mod._capture_git_diff_sync(repo, "HEAD")
+    finally:
+        monkeypatch.setattr(bakeoff_mod, "_run_git", orig_run_git)
+    assert not ok
+    assert "REAL_GIT_DIAGNOSTIC" in detail
+
+

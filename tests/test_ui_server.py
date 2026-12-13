@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import socket
+import sqlite3
 import threading
 import time
 from pathlib import Path
@@ -934,3 +936,158 @@ def test_ui_non_ascii_auth_tokens_return_401_with_security_headers(
     )
     assert cookie_status == 401
     _assert_security_headers(cookie_headers)
+
+
+def test_ui_stream_trailing_slash_csrf_handle_exit_and_sqlite_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_cache_env(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    _, wt_passed, _ = _init_council_room(repo)
+
+    import rika.ui_server as ui_server
+
+    app, launch_token, bearer_token = ui_server.create_ui_app(repo, bound_port=43214)
+
+    auth_resp = _asgi_request(
+        app,
+        "GET",
+        f"/auth?token={launch_token}",
+        base_url="http://127.0.0.1:43214",
+    )
+    assert auth_resp.status_code == 303
+    session_cookie = auth_resp.cookies.get("rika_session")
+    assert session_cookie
+
+    # 1) Trailing-slash /api/stream/ must still enforce cross-site Sec-Fetch-Site/Origin rejection (403)
+    for bad_sse_headers in (
+        {},
+        {"Sec-Fetch-Site": "cross-site"},
+        {"Sec-Fetch-Site": "none"},
+        {"Sec-Fetch-Site": "same-origin", "Origin": "http://evil.example:43214"},
+    ):
+        resp = _asgi_request(
+            app,
+            "GET",
+            "/api/stream/",
+            base_url="http://127.0.0.1:43214",
+            headers=bad_sse_headers,
+            cookies={"rika_session": session_cookie},
+        )
+        assert resp.status_code == 403
+        _assert_security_headers(resp.headers)
+
+    # 2) sqlite3.Error in state_endpoint and worktree_diff_endpoint returns 500 with security headers
+    bearer_hdr = {"Authorization": f"Bearer {bearer_token}"}
+    orig_get_room = Database.get_room
+    orig_get_worktree = Database.get_worktree
+
+    def _raise_room_sqlite(self: Database, room_id: str = "default") -> dict[str, Any]:
+        del self, room_id
+        raise sqlite3.OperationalError("simulated state sqlite error")
+
+    def _raise_wt_sqlite(
+        self: Database, worktree_id: int, room_id: str = "default"
+    ) -> dict[str, Any] | None:
+        del self, worktree_id, room_id
+        raise sqlite3.OperationalError("simulated worktree sqlite error")
+
+    monkeypatch.setattr(Database, "get_room", _raise_room_sqlite)
+    try:
+        state_err = _asgi_request(
+            app,
+            "GET",
+            "/api/state",
+            base_url="http://127.0.0.1:43214",
+            headers=bearer_hdr,
+        )
+        assert state_err.status_code == 500
+        assert "simulated state sqlite error" in state_err.json()["error"]
+        _assert_security_headers(state_err.headers)
+    finally:
+        monkeypatch.setattr(Database, "get_room", orig_get_room)
+
+    monkeypatch.setattr(Database, "get_worktree", _raise_wt_sqlite)
+    try:
+        diff_err = _asgi_request(
+            app,
+            "GET",
+            f"/api/worktrees/{wt_passed}/diff",
+            base_url="http://127.0.0.1:43214",
+            headers=bearer_hdr,
+        )
+        assert diff_err.status_code == 500
+        _assert_security_headers(diff_err.headers)
+    finally:
+        monkeypatch.setattr(Database, "get_worktree", orig_get_worktree)
+
+    # 3) _ReadyNotifyingServer.handle_exit sets handle.stop_event immediately, proxy_headers=False, non-inheritable socket
+    ready_event = threading.Event()
+    handles: list[ui_server.UiServerHandle] = []
+    server_errors: list[BaseException] = []
+
+    def _on_ready(handle: ui_server.UiServerHandle) -> None:
+        handles.append(handle)
+        ready_event.set()
+
+    def _run_server() -> None:
+        try:
+            ui_server.serve_ui(repo, port=0, on_ready=_on_ready)
+        except BaseException as exc:
+            server_errors.append(exc)
+            ready_event.set()
+
+    thread = threading.Thread(target=_run_server, daemon=True)
+    thread.start()
+    assert ready_event.wait(timeout=10.0)
+    assert not server_errors, f"serve_ui failed: {server_errors}"
+    handle = handles[0]
+    try:
+        assert handle.server is not None
+        assert handle.server.config.proxy_headers is False
+        for srv in getattr(handle.server, "servers", ()):
+            for sock in getattr(srv, "sockets", ()):
+                assert sock.get_inheritable() is False
+
+        # Open an SSE stream and verify handle_exit(SIGINT, None) unblocks SSE + exits promptly
+        stream_started = threading.Event()
+        stream_errors: list[BaseException] = []
+
+        def _hold_sse() -> None:
+            try:
+                with httpx.Client(
+                    base_url=f"http://127.0.0.1:{handle.port}",
+                    timeout=5.0,
+                    trust_env=False,
+                ) as client:
+                    with client.stream(
+                        "GET",
+                        "/api/stream",
+                        headers={"Authorization": f"Bearer {handle.bearer_token}"},
+                    ) as resp:
+                        assert resp.status_code == 200
+                        for line in resp.iter_lines():
+                            if line == "event: snapshot":
+                                stream_started.set()
+            except BaseException as exc:
+                stream_errors.append(exc)
+
+        reader = threading.Thread(target=_hold_sse, daemon=True)
+        reader.start()
+        assert stream_started.wait(timeout=3.0)
+
+        t0 = time.monotonic()
+        handle.server.handle_exit(signal.SIGINT, None)
+        assert handle.stop_event.is_set()
+        assert handle.server.should_exit is True
+        reader.join(timeout=1.5)
+        thread.join(timeout=1.5)
+        elapsed = time.monotonic() - t0
+        assert not reader.is_alive(), "SSE stream stayed open after SIGINT handle_exit"
+        assert not thread.is_alive(), "serve_ui did not exit promptly after SIGINT handle_exit"
+        assert not stream_errors
+        assert elapsed < 1.5
+    finally:
+        handle.stop()
+        thread.join(timeout=5.0)
+
