@@ -1,10 +1,11 @@
-"""Rika CLI entrypoint (`init`, `doctor`, `status`, `council`, `critique`, `retry`, `lock`)."""
+"""Rika CLI entrypoint (`init`, `doctor`, `status`, `council`, `critique`, `retry`, `lock`, `bakeoff`, `clean`, `ui`)."""
 
 from __future__ import annotations
 
 import asyncio
 import os
 import subprocess
+import sys
 import tomllib
 from collections.abc import Callable
 from pathlib import Path
@@ -13,6 +14,13 @@ from typing import Annotated
 import typer
 
 from rika.adapters import AdapterHealth, get_adapter
+from rika.bakeoff import (
+    BakeoffError,
+    BakeoffRunSummary,
+    CleanSummary,
+    run_bakeoff,
+    run_clean,
+)
 from rika.blackboard import init_blackboard
 from rika.cleanliness import CleanlinessError
 from rika.config import AgentProfileConfig, RikaConfig, load_config
@@ -26,6 +34,7 @@ from rika.orchestrator import (
     run_retry,
 )
 from rika.proc import get_process_create_time, reap_process_tree
+from rika.ui_server import UiServerError, UiServerHandle, serve_ui
 
 app = typer.Typer(
     name="rika",
@@ -320,6 +329,8 @@ def status(
 
 _HANDLED_CLI_ERRORS = (
     OrchestrationError,
+    BakeoffError,
+    UiServerError,
     CleanlinessError,
     LockError,
     LeaseError,
@@ -336,7 +347,11 @@ def _run_cli_action[T](action: Callable[[], T]) -> T:
         return action()
     except _HANDLED_CLI_ERRORS as exc:
         typer.echo(f"Error: {exc}", err=True)
-        exit_code = exc.exit_code if isinstance(exc, OrchestrationError) else 1
+        exit_code = (
+            exc.exit_code
+            if isinstance(exc, (OrchestrationError, BakeoffError))
+            else 1
+        )
         raise typer.Exit(code=exit_code) from exc
 
 
@@ -365,6 +380,52 @@ def _echo_lock_result(result: LockResult) -> None:
         f"decisions_rev={result.decisions_rev} phase={result.phase} "
         f"decisions_md_path={result.decisions_md_path}"
     )
+
+
+def _echo_bakeoff_summary(summary: BakeoffRunSummary) -> None:
+    typer.echo(
+        f"Bakeoff: run_id={summary.run_id} base_commit={summary.base_commit[:12]}"
+    )
+    if not summary.results:
+        typer.echo("  candidates=none")
+    else:
+        for res in summary.results:
+            diff_str = str(res.diff_path) if res.diff_path is not None else "none"
+            code_str = (
+                str(res.check_exit_code)
+                if res.check_exit_code is not None
+                else "none"
+            )
+            branch_str = res.branch_name or "none"
+            path_str = str(res.worktree_path) if str(res.worktree_path) else "none"
+            typer.echo(
+                f"  {res.agent_name}: status={res.status} worktree_id={res.worktree_id} "
+                f"branch={branch_str} path={path_str} check_exit_code={code_str} "
+                f"diff_path={diff_str}"
+            )
+            if res.check_summary:
+                typer.echo(f"    summary={res.check_summary}")
+    if summary.warnings:
+        typer.echo("  warnings:")
+        for warning in summary.warnings:
+            typer.echo(f"    - {warning}")
+
+
+def _echo_clean_summary(summary: CleanSummary) -> None:
+    typer.echo(
+        f"Cleaned: removed_worktrees={summary.removed_worktrees} "
+        f"removed_branches={summary.removed_branches} "
+        f"pruned_logs={summary.pruned_logs}"
+    )
+    if summary.warnings:
+        typer.echo("  warnings:")
+        for warning in summary.warnings:
+            typer.echo(f"    - {warning}")
+
+
+def _echo_ui_ready(handle: UiServerHandle) -> None:
+    typer.echo(f"Rika UI listening on {handle.login_url}")
+    sys.stdout.flush()
 
 
 @app.command()
@@ -462,3 +523,59 @@ def lock(
         )
     )
     _echo_lock_result(result)
+
+
+@app.command()
+def bakeoff(
+    spec: Annotated[
+        str | None,
+        typer.Argument(
+            help="Optional implementation addendum appended to BRIEF.md and DECISIONS.md.",
+        ),
+    ] = None,
+    allow_dirty: Annotated[
+        bool,
+        typer.Option(
+            "--allow-dirty",
+            help="Allow bake-off to snapshot HEAD even with uncommitted changes.",
+        ),
+    ] = False,
+) -> None:
+    """Run parallel out-of-tree git worktree bake-off across enabled agents."""
+    summary = _run_cli_action(
+        lambda: run_bakeoff(Path.cwd(), spec=spec, allow_dirty=allow_dirty)
+    )
+    _echo_bakeoff_summary(summary)
+
+
+@app.command()
+def clean(
+    all_items: Annotated[
+        bool,
+        typer.Option(
+            "--all",
+            help="Also prune staging stream logs and bake-off scratch directories.",
+        ),
+    ] = False,
+) -> None:
+    """Remove bake-off worktrees, rika/* branches, and optionally staging logs."""
+    summary = _run_cli_action(lambda: run_clean(Path.cwd(), clean_all=all_items))
+    _echo_clean_summary(summary)
+
+
+@app.command()
+def ui(
+    port: Annotated[
+        int | None,
+        typer.Option(
+            "--port",
+            min=0,
+            max=65535,
+            help="Loopback TCP port to bind on 127.0.0.1 (0 for ephemeral).",
+        ),
+    ] = None,
+) -> None:
+    """Serve the authenticated localhost web UI on 127.0.0.1."""
+    _run_cli_action(
+        lambda: serve_ui(Path.cwd(), port=port, on_ready=_echo_ui_ready)
+    )
