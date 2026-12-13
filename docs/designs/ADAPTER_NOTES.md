@@ -1,7 +1,7 @@
 # Adapter Verification Notes — Project Rika
 
 **Verified On:** Windows 11 (`PowerShell 5.1`, `Python 3.14.3`, `uv 0.9.30`, `git 2.56.1.windows.2`)  
-**Scope:** Live non-mutating capability spike, Python 3.14.3 wheel check, and Win32 Job Object process-tree verification executed in Wave 0.
+**Scope:** Live non-mutating capability spike, Python 3.14.3 wheel check, Win32 Job Object process-tree verification (Wave 0), live `READ_ONLY` dogfood fix (Wave 2), and bounded `WORKTREE_WRITE` git worktree spikes (Wave 3).
 
 ---
 
@@ -48,7 +48,8 @@ Verified via `C:\Python314\python.exe` `ctypes` spike spawning `cmd.exe /c pytho
 - **Modes & Caveats:**
   - `READ_ONLY`: `--mode plan --sandbox` (leaves `permission_mode: "request-review"`, paired with Rika's pre/post working-tree SHA-256 cleanliness guard).
   - **Headless `"command"` Tool Auto-Denial (Verified Live in Wave 2 Dogfood):** Under `--print="" --mode plan --sandbox`, if `agy` attempts to run a shell command, headless mode auto-denies it and emits `stderr`: `jetski: no output produced — a tool required the "command" permission that headless mode cannot prompt for, so it was auto-denied...`, while still returning `result.status: "SUCCESS"` and `response: ""` (`EXIT=0`). Rika guards against this in two layers: (1) `prompts.py` explicitly forbids shell/terminal commands during `READ_ONLY` rounds, and (2) `AgyAdapter` maps empty response + `"no output produced"` in `stderr` to `TurnResult.status = "ERROR"`.
-  - `WORKTREE_WRITE`: `--mode accept-edits --sandbox` (or `--dangerously-skip-permissions` only if explicitly enabled by config; `NEEDS_SPIKE` in Wave 3 bake-off tests).
+  - `WORKTREE_WRITE` (**Verified Live in Wave 3**): `--mode accept-edits --sandbox`
+    - Tested in an isolated git worktree (`--print="" --input-format stream-json --output-format stream-json --mode accept-edits --sandbox --print-timeout 60s`): `EXIT=0`, `STDERR=""`, `result.status="SUCCESS"`. Agent created `spike_agy.txt` (`AGY_WRITE_OK`) directly via its `write_file` tool (and verified via `read_file`) without prompting or touching git commits. Note that `init` still reports `"permission_mode": "request-review"`, so file edits succeed under `--mode accept-edits --sandbox` while unpromptable shell commands still require prompt avoidance (`build_bakeoff_prompt` relies on Rika's orchestrator-owned `bootstrap_cmd`/`lint_cmd`/`test_cmd`).
 
 ### `codex` (`codex-cli 0.177.4`)
 - **Discovery:** Not on `$env:PATH`. Found at `C:\Users\admin\.vscode\extensions\openai.chatgpt-26.1209.41427-win32-x64\bin\windows-x86_64\codex.exe`. Discovery order: `config.toml` override -> `shutil.which("codex")` -> sorted newest match of `%USERPROFILE%\.vscode\extensions\openai.chatgpt-*\bin\windows-x86_64\codex.exe` (and `win32-arm64` / `~/.vscode/extensions` on POSIX).
@@ -67,12 +68,13 @@ Verified via `C:\Python314\python.exe` `ctypes` spike spawning `cmd.exe /c pytho
   - Verified live on `01a26ed9-08d2-7932-a713-89b8594e9fda` (`EXIT=0`, `cached_input_tokens: 12928`).
 - **Modes:**
   - `READ_ONLY`: `-s read-only --config approval_policy="never" --config sandbox_mode="read-only"`
-  - `WORKTREE_WRITE`: `-s workspace-write --config approval_policy="never" --config sandbox_mode="workspace-write"` (Windows sandbox behavior in bakeoff `NEEDS_SPIKE` in Wave 3).
+  - `WORKTREE_WRITE` (**Verified Live in Wave 3**): `-s workspace-write --config approval_policy="never" --config sandbox_mode="workspace-write"`
+    - Tested in an isolated git worktree (`-a never exec -s workspace-write --config approval_policy="never" --config sandbox_mode="workspace-write" -C <wt_codex> --color never --skip-git-repo-check --json -o <raw_out> -`): `EXIT=0`, `STDERR=""`, `turn.completed`, and `-o <raw_out>` written cleanly. Agent executed PowerShell (`Set-Content`) inside the Windows `workspace-write` sandbox to create `spike_codex.txt` (`CODEX_WRITE_OK`) without touching git commits or files outside the worktree.
 
 ### `claude` (`2.1.77 (Claude Code)`)
 - **Discovery & Windows Shim Resolution:** On `$env:PATH` as `C:\Users\admin\AppData\Roaming\npm\claude.cmd` / `claude.ps1`. Inspected `claude.cmd`: delegates via `"%_prog%" "%dp0%\node_modules\@anthropic-ai\claude-code\cli.js" %*`. On Windows, resolve `.cmd` to `[node_exe, "<npm_dir>/node_modules/@anthropic-ai/claude-code/cli.js"]` so `create_subprocess_exec` bypasses `cmd.exe` completely.
 - **Auth Check (0-token):** `claude auth status`
-  - **Verified Live:** Exit `0` (JSON stdout): `{"loggedIn": false, "authMethod": "none", "apiProvider": "firstParty"}`. **Claude Code is currently unauthenticated on this machine.**
+  - **Verified Live (re-checked in Wave 3):** Exit `0`/`1` (Exit `1` in `2.1.77` Wave 3 re-check), JSON stdout: `{"loggedIn": false, "authMethod": "none", "apiProvider": "firstParty"}`. **Claude Code remains unauthenticated on this machine (`NEEDS_USER_AUTH`).**
 - **Headless Unauthenticated Behavior (Verified Live):**
   - Invoking `claude -p --output-format json --permission-mode dontAsk --tools Read,Glob,Grep --disable-slash-commands --strict-mcp-config` with prompt on `stdin` exited `1` and emitted:
     `{"type": "result", "subtype": "success", "is_error": true, "result": "Not logged in · Please run /login", "session_id": "<uuid>"}`.
