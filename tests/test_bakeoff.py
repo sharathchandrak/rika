@@ -1,0 +1,895 @@
+"""Tests for Rika parallel out-of-tree git worktree bake-off runner and cleanup."""
+
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+import rika.config as rika_config
+from rika.adapters import StreamEvent
+from rika.bakeoff import (
+    BakeoffCandidateResult,
+    BakeoffError,
+    BakeoffRunSummary,
+    CleanSummary,
+    run_bakeoff,
+    run_clean,
+)
+from rika.blackboard import (
+    atomic_write_text,
+    compute_repo_hash,
+    get_staging_root,
+    init_blackboard,
+    render_manifest_md,
+)
+from rika.config import AgentProfileConfig
+from rika.db import Database, LeaseError
+from rika.lock import run_lock
+
+
+def _git(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        stdin=subprocess.DEVNULL,
+        check=True,
+    )
+    return proc.stdout
+
+
+def _init_git_repo(repo: Path) -> None:
+    repo.mkdir(parents=True, exist_ok=True)
+    _git(repo, "init")
+    _git(repo, "config", "user.name", "Rika Test")
+    _git(repo, "config", "user.email", "rika-test@example.com")
+
+
+def _setup_cache_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("LOCALAPPDATA", str(cache_dir))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_dir))
+    return cache_dir
+
+
+def _write_script(tmp_path: Path, name: str, body: str) -> Path:
+    script = tmp_path / f"{name}.py"
+    script.write_text(body, encoding="utf-8", newline="\n")
+    return script
+
+
+def _patch_fake_binaries(
+    monkeypatch: pytest.MonkeyPatch,
+    mapping: dict[str, Path],
+) -> None:
+    def _fake_resolve(profile: AgentProfileConfig) -> list[str] | None:
+        script = mapping.get(profile.adapter)
+        if script is None:
+            return None
+        return [sys.executable, str(script)]
+
+    monkeypatch.setattr(rika_config, "resolve_binary", _fake_resolve)
+
+
+def _update_config(repo_root: Path, replacements: dict[str, str]) -> None:
+    cfg_path = repo_root / ".rika" / "config.toml"
+    text = cfg_path.read_text(encoding="utf-8")
+    for old, new in replacements.items():
+        assert old in text, f"Expected {old!r} in config.toml"
+        text = text.replace(old, new)
+    cfg_path.write_text(text, encoding="utf-8", newline="\n")
+
+
+def _prepare_locked_git_repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> tuple[Path, Path]:
+    cache_dir = _setup_cache_env(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    (repo / "app.py").write_text("def greet():\n    return 'hello'\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "initial commit")
+
+    rika_dir = init_blackboard(repo)
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-m", "add gitignore")
+
+    atomic_write_text(rika_dir / "BRIEF.md", "Implement greeting improvement.\n")
+    atomic_write_text(rika_dir / "artifacts" / "r1_agy.md", "# Proposal\nUse greet()\n")
+    atomic_write_text(
+        rika_dir / "MANIFEST.md",
+        render_manifest_md([".rika/artifacts/r1_agy.md"], max_chars=1200),
+    )
+
+    db = Database(rika_dir / "state.sqlite")
+    tok = db.acquire_lease("test", os.getpid(), None)
+    db.create_round(1, 1, "COUNCIL", 2, tok)
+    db.finish_round(1, "COMPLETED", 2, tok, new_phase="COUNCIL", current_round=1)
+    db.release_lease(tok)
+
+    run_lock(repo, title="Keep greet signature", body="Do not break greet().")
+    return repo, cache_dir
+
+
+def test_bakeoff_runs_concurrent_worktrees_captures_untracked_and_committed_diffs_and_redacts_secrets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, cache_dir = _prepare_locked_git_repo(tmp_path, monkeypatch)
+    base_commit = _git(repo, "rev-parse", "--verify", "HEAD").strip()
+
+    db = Database(repo / ".rika" / "state.sqlite")
+    tok = db.acquire_lease("test", os.getpid(), None)
+    db.upsert_session(
+        "agy",
+        "read-only-sess-1",
+        last_seen_seq=1,
+        turn_count=1,
+        decisions_rev=1,
+        cwd=str(repo),
+        last_turn_status="OK",
+        last_turn_at="2026-12-13T00:00:00Z",
+        lease_token=tok,
+    )
+    db.release_lease(tok)
+
+    captures_dir = tmp_path / "captures"
+    captures_dir.mkdir()
+    check_timeline = tmp_path / "check_timeline.jsonl"
+
+    bootstrap_script = _write_script(
+        tmp_path,
+        "bootstrap",
+        f"""
+import json, os, sys
+from pathlib import Path
+
+slot = os.environ["RIKA_AGENT_SLOT"]
+Path({repr(str(captures_dir))}).joinpath(f"bootstrap_{{slot}}.json").write_text(
+    json.dumps({{
+        "slot": slot,
+        "offset": os.environ["RIKA_PORT_OFFSET"],
+        "cwd": os.getcwd(),
+    }}),
+    encoding="utf-8",
+)
+""",
+    )
+    lint_script = _write_script(
+        tmp_path,
+        "lint",
+        f"""
+import json, os, sys, time
+from pathlib import Path
+
+slot = os.environ["RIKA_AGENT_SLOT"]
+start = time.monotonic()
+time.sleep(0.05)
+end = time.monotonic()
+with Path({repr(str(check_timeline))}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"phase": "lint", "slot": slot, "start": start, "end": end}}) + "\\n")
+Path({repr(str(captures_dir))}).joinpath(f"lint_{{slot}}.json").write_text(
+    json.dumps({{
+        "slot": slot,
+        "offset": os.environ["RIKA_PORT_OFFSET"],
+        "cwd": os.getcwd(),
+    }}),
+    encoding="utf-8",
+)
+print("lint ok Authorization: Bearer sk-lint-secret-1234")
+""",
+    )
+    test_script = _write_script(
+        tmp_path,
+        "test_runner",
+        f"""
+import json, os, sys, time
+from pathlib import Path
+
+slot = os.environ["RIKA_AGENT_SLOT"]
+start = time.monotonic()
+time.sleep(0.05)
+end = time.monotonic()
+with Path({repr(str(check_timeline))}).open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"phase": "test", "slot": slot, "start": start, "end": end}}) + "\\n")
+Path({repr(str(captures_dir))}).joinpath(f"test_{{slot}}.json").write_text(
+    json.dumps({{
+        "slot": slot,
+        "offset": os.environ["RIKA_PORT_OFFSET"],
+        "cwd": os.getcwd(),
+    }}),
+    encoding="utf-8",
+)
+print("2 passed")
+""",
+    )
+
+    fake_agy = _write_script(
+        tmp_path,
+        "fake_agy",
+        f"""
+import json, os, subprocess, sys
+from pathlib import Path
+
+payload = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+prompt = payload["message"]["content"]
+assert "-r" not in sys.argv[1:]
+Path({repr(str(captures_dir))}).joinpath("turn_agy.json").write_text(
+    json.dumps({{
+        "slot": os.environ["RIKA_AGENT_SLOT"],
+        "offset": os.environ["RIKA_PORT_OFFSET"],
+        "cwd": os.getcwd(),
+        "prompt": prompt,
+    }}),
+    encoding="utf-8",
+)
+Path("app.py").write_text("def greet():\\n    return 'hello from agy'\\n", encoding="utf-8")
+subprocess.run(["git", "add", "app.py"], check=True)
+subprocess.run(["git", "commit", "-m", "agy accidental commit"], check=True)
+Path("notes_secret.txt").write_text(
+    "OPENAI_API_KEY=sk-live-secret1234\\nAuthorization: Bearer sk-proj-topsecret999\\n",
+    encoding="utf-8",
+)
+print(json.dumps({{"event": "init", "conversation_id": "bakeoff-agy"}}), flush=True)
+print("stream secret sk-live-stream8888", file=sys.stderr, flush=True)
+print(json.dumps({{"event": "result", "result": {{"conversation_id": "bakeoff-agy", "status": "SUCCESS", "response": "done"}}}}), flush=True)
+""",
+    )
+
+    fake_codex = _write_script(
+        tmp_path,
+        "fake_codex",
+        f"""
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+prompt = sys.stdin.buffer.read().decode("utf-8")
+out_path = Path(args[args.index("-o") + 1])
+Path({repr(str(captures_dir))}).joinpath("turn_codex.json").write_text(
+    json.dumps({{
+        "slot": os.environ["RIKA_AGENT_SLOT"],
+        "offset": os.environ["RIKA_PORT_OFFSET"],
+        "cwd": os.getcwd(),
+        "prompt": prompt,
+    }}),
+    encoding="utf-8",
+)
+Path("app.py").write_text("def greet():\\n    return 'hello from codex'\\n", encoding="utf-8")
+Path("extra.py").write_text("CODEX_EXTRA = True\\n", encoding="utf-8")
+out_path.write_text("done codex", encoding="utf-8")
+print(json.dumps({{"type": "thread.started", "thread_id": "bakeoff-codex"}}), flush=True)
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": "done codex"}}}}), flush=True)
+print(json.dumps({{"type": "turn.completed"}}), flush=True)
+""",
+    )
+
+    _patch_fake_binaries(monkeypatch, {"agy": fake_agy, "codex": fake_codex})
+    _update_config(
+        repo,
+        {
+            '[agents.claude]\nadapter = "claude"\nenabled = true': '[agents.claude]\nadapter = "claude"\nenabled = false',
+            "bootstrap_cmd = []": f"bootstrap_cmd = [{json.dumps(sys.executable)}, {json.dumps(str(bootstrap_script))}]",
+            "lint_cmd = []": f"lint_cmd = [{json.dumps(sys.executable)}, {json.dumps(str(lint_script))}]",
+            "test_cmd = []": f"test_cmd = [{json.dumps(sys.executable)}, {json.dumps(str(test_script))}]",
+        },
+    )
+
+    events: list[StreamEvent] = []
+    summary = run_bakeoff(repo, spec="Keep output concise", on_event=events.append)
+
+    assert isinstance(summary, BakeoffRunSummary)
+    assert summary.base_commit == base_commit
+    assert summary.warnings == []
+    assert len(summary.results) == 2
+
+    by_agent = {r.agent_name: r for r in summary.results}
+    for slot_idx, agent_name in enumerate(["agy", "codex"]):
+        res = by_agent[agent_name]
+        assert isinstance(res, BakeoffCandidateResult)
+        assert res.status == "PASSED"
+        assert res.check_exit_code == 0
+        assert res.branch_name == f"rika/{summary.run_id}/{agent_name}"
+        expected_wt = (
+            cache_dir / "rika" / "worktrees" / compute_repo_hash(repo) / summary.run_id / agent_name
+        )
+        assert res.worktree_path.resolve() == expected_wt.resolve()
+        assert res.worktree_path.is_dir()
+        assert not res.worktree_path.is_relative_to(repo)
+        assert res.diff_path == repo / ".rika" / "artifacts" / f"bakeoff_{summary.run_id}_{agent_name}.diff"
+        assert res.diff_path.is_file()
+        assert "sk-lint-secret-1234" not in res.check_summary
+
+        for phase in ("bootstrap", "lint", "test"):
+            cap = json.loads((captures_dir / f"{phase}_{slot_idx}.json").read_text(encoding="utf-8"))
+            assert cap["slot"] == str(slot_idx)
+            assert cap["offset"] == str(slot_idx * 100)
+            assert Path(cap["cwd"]).resolve() == expected_wt.resolve()
+
+        turn_cap = json.loads((captures_dir / f"turn_{agent_name}.json").read_text(encoding="utf-8"))
+        assert turn_cap["slot"] == str(slot_idx)
+        assert turn_cap["offset"] == str(slot_idx * 100)
+        assert Path(turn_cap["cwd"]).resolve() == expected_wt.resolve()
+        assert "Keep output concise" in turn_cap["prompt"]
+        assert "Keep greet signature" in turn_cap["prompt"]
+
+    # Agent 1 diff must include BOTH committed tracked edit and untracked file with secrets redacted
+    agy_diff = by_agent["agy"].diff_path.read_text(encoding="utf-8")  # type: ignore[union-attr]
+    assert "hello from agy" in agy_diff
+    assert "notes_secret.txt" in agy_diff
+    assert "sk-live-secret1234" not in agy_diff
+    assert "sk-proj-topsecret999" not in agy_diff
+    assert "[REDACTED]" in agy_diff
+
+    # Agent 2 diff must include tracked edit and untracked extra.py
+    codex_diff = by_agent["codex"].diff_path.read_text(encoding="utf-8")  # type: ignore[union-attr]
+    assert "hello from codex" in codex_diff
+    assert "extra.py" in codex_diff
+    assert "CODEX_EXTRA = True" in codex_diff
+
+    # Stream logs redacted
+    agy_stream = get_staging_root(repo) / "streams" / f"bakeoff_{summary.run_id}_agy.ndjson"
+    assert agy_stream.is_file()
+    stream_text = agy_stream.read_text(encoding="utf-8")
+    assert "sk-live-stream8888" not in stream_text
+    assert "[REDACTED]" in stream_text
+
+    # Verification checks serialized when test_parallel = false (no overlapping slot intervals)
+    timeline = [json.loads(line) for line in check_timeline.read_text(encoding="utf-8").splitlines()]
+    slot0_entries = [e for e in timeline if e["slot"] == "0"]
+    slot1_entries = [e for e in timeline if e["slot"] == "1"]
+    s0_range = (min(e["start"] for e in slot0_entries), max(e["end"] for e in slot0_entries))
+    s1_range = (min(e["start"] for e in slot1_entries), max(e["end"] for e in slot1_entries))
+    assert s0_range[1] <= s1_range[0] or s1_range[1] <= s0_range[0]
+
+    # MANIFEST.md includes round + bakeoff diff paths within manifest_max_chars
+    manifest_text = (repo / ".rika" / "MANIFEST.md").read_text(encoding="utf-8")
+    assert ".rika/artifacts/r1_agy.md" in manifest_text
+    assert f".rika/artifacts/bakeoff_{summary.run_id}_agy.diff" in manifest_text
+    assert f".rika/artifacts/bakeoff_{summary.run_id}_codex.diff" in manifest_text
+    assert len(manifest_text) <= 1200
+
+    # READ_ONLY session preserved untouched; room idle in BAKEOFF; main repo clean
+    sess = db.get_active_session("agy")
+    assert sess is not None and sess["cli_session_id"] == "read-only-sess-1"
+    room = db.get_room()
+    assert room["phase"] == "BAKEOFF"
+    assert room["status"] == "IDLE"
+    assert _git(repo, "status", "--porcelain", "-uall") == ""
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM active_processes").fetchone()[0] == 0
+        assert conn.execute("SELECT * FROM leases WHERE room_id = 'default'").fetchone() is None
+        wt_rows = conn.execute("SELECT * FROM worktrees ORDER BY id ASC").fetchall()
+        assert len(wt_rows) == 2
+        assert all(r["status"] == "PASSED" and r["check_exit_code"] == 0 for r in wt_rows)
+
+
+def test_bakeoff_bootstrap_failure_empty_checks_lint_fail_fast_cooldown_and_clean(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, _ = _prepare_locked_git_repo(tmp_path, monkeypatch)
+    db = Database(repo / ".rika" / "state.sqlite")
+
+    # 1) Dirty repo rejected without allow_dirty, allowed with warning ONLY when dirty entries exist
+    (repo / "dirty.txt").write_text("uncommitted\n", encoding="utf-8")
+    with pytest.raises(BakeoffError, match="dirty"):
+        run_bakeoff(repo)
+    assert db.get_room()["phase"] == "LOCKED"
+    assert db.get_room()["status"] == "IDLE"
+
+    # Put all agents on cooldown -> COOLDOWN_SKIPPED logged & BakeoffError before mutating phase/status
+    future_cd = (datetime.now(timezone.utc) + timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    tok = db.acquire_lease("test", os.getpid(), None)
+    for agent_name in ("agy", "codex", "claude"):
+        db.set_agent_health(agent_name, "RATE_LIMITED", cooldown_until=future_cd, last_error="429", lease_token=tok)
+    db.release_lease(tok)
+
+    (repo / "dirty.txt").unlink()
+    with pytest.raises(BakeoffError, match="cooldown"):
+        run_bakeoff(repo, allow_dirty=True)
+    assert db.get_room()["phase"] == "LOCKED"
+    assert db.get_room()["status"] == "IDLE"
+    assert db.list_worktrees() == []
+    with db.connect() as conn:
+        cd_events = conn.execute("SELECT author FROM events WHERE type = 'COOLDOWN_SKIPPED'").fetchall()
+        assert {r["author"] for r in cd_events} == {"agy", "codex", "claude"}
+
+    # Clear cooldown for agy & codex; keep claude cooled down
+    tok = db.acquire_lease("test", os.getpid(), None)
+    db.clear_cooldown("agy", lease_token=tok)
+    db.clear_cooldown("codex", lease_token=tok)
+    db.release_lease(tok)
+
+    # 2) Failing / missing bootstrap_cmd marks worktree ERROR and skips spawning agent
+    agy_spawned = tmp_path / "agy_spawned.txt"
+    codex_spawned = tmp_path / "codex_spawned.txt"
+    fake_agy = _write_script(
+        tmp_path,
+        "fake_agy",
+        f"""
+import json, sys
+from pathlib import Path
+Path({repr(str(agy_spawned))}).write_text("spawned", encoding="utf-8")
+Path("agy_change.txt").write_text("agy ok\\n", encoding="utf-8")
+print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "response": "ok"}}}}), flush=True)
+""",
+    )
+    fake_codex = _write_script(
+        tmp_path,
+        "fake_codex",
+        f"""
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+out_path = Path(args[args.index("-o") + 1])
+Path({repr(str(codex_spawned))}).write_text("spawned", encoding="utf-8")
+Path("codex_change.txt").write_text("codex ok\\n", encoding="utf-8")
+out_path.write_text("ok", encoding="utf-8")
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": "ok"}}}}), flush=True)
+print(json.dumps({{"type": "turn.completed"}}), flush=True)
+""",
+    )
+    fake_claude = _write_script(tmp_path, "fake_claude", "import sys; sys.exit(0)\n")
+    _patch_fake_binaries(monkeypatch, {"agy": fake_agy, "codex": fake_codex, "claude": fake_claude})
+
+    # Missing bootstrap executable (OSError)
+    _update_config(
+        repo,
+        {
+            "bootstrap_cmd = []": 'bootstrap_cmd = ["definitely_missing_bootstrap_exe_xyz"]',
+        },
+    )
+    summary_missing_bs = run_bakeoff(repo, allow_dirty=True)
+    # Clean repo with allow_dirty=True emits NO dirty warning
+    assert summary_missing_bs.warnings == []
+    assert not agy_spawned.exists()
+    assert not codex_spawned.exists()
+    res_map = {r.agent_name: r for r in summary_missing_bs.results}
+    assert res_map["agy"].status == "ERROR"
+    assert res_map["codex"].status == "ERROR"
+    assert res_map["claude"].status == "ERROR"
+    assert res_map["claude"].branch_name == ""
+    assert res_map["claude"].check_summary == "COOLDOWN_SKIPPED"
+    wt_list_before_clean = _git(repo, "worktree", "list", "--porcelain")
+    assert wt_list_before_clean.count("worktree ") == 3  # main + agy + codex (no claude)
+
+    # Failing bootstrap exit code 1 on slot 0 only
+    failing_bs = _write_script(
+        tmp_path,
+        "failing_bs",
+        """
+import os, sys
+if os.environ["RIKA_AGENT_SLOT"] == "0":
+    print("bootstrap failed on slot 0", file=sys.stderr)
+    sys.exit(2)
+""",
+    )
+    _update_config(
+        repo,
+        {
+            'bootstrap_cmd = ["definitely_missing_bootstrap_exe_xyz"]': f"bootstrap_cmd = [{json.dumps(sys.executable)}, {json.dumps(str(failing_bs))}]",
+        },
+    )
+    # Empty lint_cmd=[] and test_cmd=[] -> slot 1 (codex) passes with check_exit_code=0
+    summary_bs_and_empty = run_bakeoff(repo)
+    res_map2 = {r.agent_name: r for r in summary_bs_and_empty.results}
+    assert res_map2["agy"].status == "ERROR"
+    assert res_map2["agy"].check_exit_code == 2
+    assert not agy_spawned.exists()
+    assert res_map2["codex"].status == "PASSED"
+    assert res_map2["codex"].check_exit_code == 0
+    assert res_map2["codex"].diff_path is not None and res_map2["codex"].diff_path.is_file()
+
+    # 3) Failing lint_cmd skips test_cmd (fail-fast) and marks worktree FAILED; dirty tree emits warning
+    test_marker = tmp_path / "test_ran.txt"
+    fail_lint = _write_script(
+        tmp_path,
+        "fail_lint",
+        """
+import sys
+print("lint error on line 1", file=sys.stderr)
+sys.exit(3)
+""",
+    )
+    marker_test = _write_script(
+        tmp_path,
+        "marker_test",
+        f"from pathlib import Path; Path({repr(str(test_marker))}).write_text('ran', encoding='utf-8')\n",
+    )
+    _update_config(
+        repo,
+        {
+            f"bootstrap_cmd = [{json.dumps(sys.executable)}, {json.dumps(str(failing_bs))}]": "bootstrap_cmd = []",
+            "lint_cmd = []": f"lint_cmd = [{json.dumps(sys.executable)}, {json.dumps(str(fail_lint))}]",
+            "test_cmd = []": f"test_cmd = [{json.dumps(sys.executable)}, {json.dumps(str(marker_test))}]",
+        },
+    )
+    (repo / "dirty.txt").write_text("dirty again\n", encoding="utf-8")
+    summary_lint_fail = run_bakeoff(repo, allow_dirty=True)
+    assert len(summary_lint_fail.warnings) == 1
+    assert "dirty" in summary_lint_fail.warnings[0].lower()
+    assert not test_marker.exists()
+    res_map3 = {r.agent_name: r for r in summary_lint_fail.results}
+    assert res_map3["agy"].status == "FAILED"
+    assert res_map3["agy"].check_exit_code == 3
+    assert res_map3["codex"].status == "FAILED"
+    assert res_map3["codex"].check_exit_code == 3
+
+    # 4) run_clean removes worktrees + rika/* branches (skipping checked-out branch with warning),
+    # marks DB rows CLEANED, rebuilds MANIFEST.md without CLEANED diffs, and clean_all prunes staging
+    (repo / "dirty.txt").unlink()
+    _git(repo, "checkout", "-b", "rika/manual-checked-out")
+    try:
+        clean_res = run_clean(repo, clean_all=True)
+    finally:
+        _git(repo, "checkout", "-")
+        _git(repo, "branch", "-D", "rika/manual-checked-out")
+
+    assert isinstance(clean_res, CleanSummary)
+    assert clean_res.removed_worktrees == 6  # 3 runs * 2 ready agents (agy, codex)
+    assert clean_res.removed_branches == 6
+    assert any("rika/manual-checked-out" in w for w in clean_res.warnings)
+    assert clean_res.pruned_logs >= 4  # stream .ndjson + bakeoff_* dirs
+
+    assert _git(repo, "worktree", "list", "--porcelain").count("worktree ") == 1
+    assert _git(repo, "branch", "--list", "rika/*").strip() == ""
+    all_wts = db.list_worktrees()
+    assert len(all_wts) == 9  # 3 runs * 3 agents (including cooled-down claude rows)
+    assert all(w["status"] == "CLEANED" and w["cleaned_at"] is not None for w in all_wts)
+
+    manifest_after_clean = (repo / ".rika" / "MANIFEST.md").read_text(encoding="utf-8")
+    assert ".rika/artifacts/r1_agy.md" in manifest_after_clean
+    assert "bakeoff_" not in manifest_after_clean
+
+    staging_root = get_staging_root(repo)
+    streams_dir = staging_root / "streams"
+    assert not list(streams_dir.glob("*.ndjson")) if streams_dir.exists() else True
+    assert not [p for p in staging_root.iterdir() if p.name.startswith("bakeoff_")]
+
+
+def test_bakeoff_prevalidation_guards_and_worktree_root_inside_repo(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _setup_cache_env(tmp_path, monkeypatch)
+
+    # Uninitialized repo
+    uninit = tmp_path / "uninit"
+    uninit.mkdir()
+    with pytest.raises(BakeoffError, match="not initialized"):
+        run_bakeoff(uninit)
+
+    # Wrong room phase (INIT)
+    non_git = tmp_path / "non_git"
+    non_git.mkdir()
+    init_blackboard(non_git)
+    with pytest.raises(BakeoffError, match="phase INIT"):
+        run_bakeoff(non_git)
+
+    # Locked room in non-git dir fails git validation without mutating phase/status
+    db_ng = Database(non_git / ".rika" / "state.sqlite")
+    tok = db_ng.acquire_lease("test", os.getpid(), None)
+    db_ng.create_round(1, 1, "COUNCIL", 2, tok)
+    db_ng.finish_round(1, "COMPLETED", 2, tok, new_phase="COUNCIL", current_round=1)
+    db_ng.lock_decision("D1", "Body", None, tok)
+    db_ng.release_lease(tok)
+    with pytest.raises(BakeoffError, match="git"):
+        run_bakeoff(non_git)
+    assert db_ng.get_room()["phase"] == "LOCKED"
+    assert db_ng.get_room()["status"] == "IDLE"
+
+    # Unborn HEAD git repo fails before mutating room state
+    unborn = tmp_path / "unborn"
+    _init_git_repo(unborn)
+    init_blackboard(unborn)
+    db_ub = Database(unborn / ".rika" / "state.sqlite")
+    tok = db_ub.acquire_lease("test", os.getpid(), None)
+    db_ub.create_round(1, 1, "COUNCIL", 2, tok)
+    db_ub.finish_round(1, "COMPLETED", 2, tok, new_phase="COUNCIL", current_round=1)
+    db_ub.lock_decision("D1", "Body", None, tok)
+    db_ub.release_lease(tok)
+    with pytest.raises(BakeoffError, match="HEAD"):
+        run_bakeoff(unborn)
+    assert db_ub.get_room()["phase"] == "LOCKED"
+    assert db_ub.get_room()["status"] == "IDLE"
+
+    # worktree_root inside repo_root or .rika/ fails before mutating room state
+    repo, _ = _prepare_locked_git_repo(tmp_path / "case_wt", monkeypatch)
+    db_repo = Database(repo / ".rika" / "state.sqlite")
+    _update_config(repo, {'worktree_root = ""': 'worktree_root = ".worktrees"'})
+    with pytest.raises(BakeoffError, match="outside"):
+        run_bakeoff(repo)
+    assert db_repo.get_room()["phase"] == "LOCKED"
+    assert db_repo.get_room()["status"] == "IDLE"
+
+    _update_config(repo, {'worktree_root = ".worktrees"': 'worktree_root = ".rika/wt"'})
+    with pytest.raises(BakeoffError, match="outside"):
+        run_bakeoff(repo)
+    assert db_repo.get_room()["phase"] == "LOCKED"
+    assert db_repo.get_room()["status"] == "IDLE"
+
+
+def test_bakeoff_turn_failure_rate_limit_and_heartbeat_loss_during_verification(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, _ = _prepare_locked_git_repo(tmp_path, monkeypatch)
+    db = Database(repo / ".rika" / "state.sqlite")
+
+    # 1) Turn error & rate-limit handling, plus missing test_cmd OSError handling
+    fake_agy = _write_script(
+        tmp_path,
+        "fake_agy",
+        """
+import sys
+print("HTTP 429 rate limit exceeded, retry_after: 60", file=sys.stderr)
+sys.exit(1)
+""",
+    )
+    fake_codex = _write_script(
+        tmp_path,
+        "fake_codex",
+        """
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+out_path = Path(args[args.index("-o") + 1])
+Path("app.py").write_text("def greet():\\n    return 'codex edited'\\n", encoding="utf-8")
+out_path.write_text("ok", encoding="utf-8")
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}}), flush=True)
+print(json.dumps({"type": "turn.completed"}), flush=True)
+""",
+    )
+    _patch_fake_binaries(monkeypatch, {"agy": fake_agy, "codex": fake_codex})
+    _update_config(
+        repo,
+        {
+            '[agents.claude]\nadapter = "claude"\nenabled = true': '[agents.claude]\nadapter = "claude"\nenabled = false',
+            "test_cmd = []": 'test_cmd = ["nonexistent_test_executable_xyz"]',
+        },
+    )
+
+    summary = run_bakeoff(repo)
+    by_agent = {r.agent_name: r for r in summary.results}
+    assert by_agent["agy"].status == "ERROR"
+    assert by_agent["agy"].diff_path is None
+    assert db.get_agent_health("agy")["status"] == "RATE_LIMITED"
+    assert by_agent["codex"].status == "FAILED"
+    assert by_agent["codex"].diff_path is not None and by_agent["codex"].diff_path.is_file()
+
+    # 2) Heartbeat LeaseError aborts verification check via FIRST_COMPLETED and cleans up
+    import rika.bakeoff as bakeoff_mod
+
+    tok = db.acquire_lease("test", os.getpid(), None)
+    db.clear_cooldown("agy", lease_token=tok)
+    db.release_lease(tok)
+
+    slow_test = _write_script(tmp_path, "slow_test", "import time; time.sleep(30)\n")
+    fake_agy_ok = _write_script(
+        tmp_path,
+        "fake_agy_ok",
+        """
+import json
+from pathlib import Path
+Path("app.py").write_text("def greet():\\n    return 'agy ok'\\n", encoding="utf-8")
+print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "ok"}}), flush=True)
+""",
+    )
+    _patch_fake_binaries(monkeypatch, {"agy": fake_agy_ok, "codex": fake_codex})
+    _update_config(
+        repo,
+        {
+            'test_cmd = ["nonexistent_test_executable_xyz"]': f"test_cmd = [{json.dumps(sys.executable)}, {json.dumps(str(slow_test))}]",
+        },
+    )
+
+    monkeypatch.setattr(bakeoff_mod, "_HEARTBEAT_INTERVAL_SEC", 0.1)
+    orig_renew = Database.renew_lease
+
+    def _failing_renew(self: Database, lease_token: str, ttl_sec: int = 60, room_id: str = "default") -> None:
+        del self, lease_token, ttl_sec, room_id
+        raise LeaseError("simulated lease loss during check")
+
+    monkeypatch.setattr(Database, "renew_lease", _failing_renew)
+    try:
+        with pytest.raises(BakeoffError, match="lease lost"):
+            run_bakeoff(repo)
+    finally:
+        monkeypatch.setattr(Database, "renew_lease", orig_renew)
+
+    with db.connect() as conn:
+        assert conn.execute("SELECT COUNT(*) FROM active_processes").fetchone()[0] == 0
+        assert conn.execute("SELECT * FROM leases WHERE room_id = 'default'").fetchone() is None
+
+    # Clean up remaining worktrees cleanly after simulated crash/lease loss
+    clean_res = run_clean(repo, clean_all=True)
+    assert clean_res.removed_worktrees >= 2
+    assert db.get_room()["status"] == "IDLE"
+
+
+def test_bakeoff_parallel_checks_diff_error_timeout_rollback_and_clean_rmtree_fallback(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, _ = _prepare_locked_git_repo(tmp_path, monkeypatch)
+    db = Database(repo / ".rika" / "state.sqlite")
+
+    # 1) test_parallel = true runs both verification checks concurrently (proven via barrier)
+    barrier_dir = tmp_path / "barrier"
+    barrier_dir.mkdir()
+    parallel_test = _write_script(
+        tmp_path,
+        "parallel_test",
+        f"""
+import os, sys, time
+from pathlib import Path
+
+bdir = Path({repr(str(barrier_dir))})
+slot = os.environ["RIKA_AGENT_SLOT"]
+(bdir / f"started_{{slot}}").write_text("1", encoding="utf-8")
+other = "1" if slot == "0" else "0"
+deadline = time.monotonic() + 5.0
+while time.monotonic() < deadline:
+    if (bdir / f"started_{{other}}").exists():
+        sys.exit(0)
+    time.sleep(0.02)
+print("checks were serialized instead of parallel!", file=sys.stderr)
+sys.exit(1)
+""",
+    )
+    fake_agy = _write_script(
+        tmp_path,
+        "fake_agy",
+        """
+import json
+from pathlib import Path
+Path("app.py").write_text("def greet():\\n    return 'agy parallel'\\n", encoding="utf-8")
+print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "ok"}}), flush=True)
+""",
+    )
+    fake_codex = _write_script(
+        tmp_path,
+        "fake_codex",
+        """
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+out_path = Path(args[args.index("-o") + 1])
+Path("app.py").write_text("def greet():\\n    return 'codex parallel'\\n", encoding="utf-8")
+out_path.write_text("ok", encoding="utf-8")
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "ok"}}), flush=True)
+print(json.dumps({"type": "turn.completed"}), flush=True)
+""",
+    )
+    _patch_fake_binaries(monkeypatch, {"agy": fake_agy, "codex": fake_codex})
+    _update_config(
+        repo,
+        {
+            '[agents.claude]\nadapter = "claude"\nenabled = true': '[agents.claude]\nadapter = "claude"\nenabled = false',
+            "test_parallel = false": "test_parallel = true",
+            "test_cmd = []": f"test_cmd = [{json.dumps(sys.executable)}, {json.dumps(str(parallel_test))}]",
+        },
+    )
+
+    p_summary = run_bakeoff(repo)
+    assert all(r.status == "PASSED" for r in p_summary.results)
+
+    # 2) Corrupt one worktree's .git file so `git worktree remove --force` fails and triggers shutil.rmtree fallback
+    agy_wt_path = next(r.worktree_path for r in p_summary.results if r.agent_name == "agy")
+    (agy_wt_path / ".git").unlink()
+    clean_fb = run_clean(repo)
+    assert clean_fb.removed_worktrees == 2
+    assert clean_fb.removed_branches == 2
+    assert not agy_wt_path.exists()
+    assert _git(repo, "worktree", "list", "--porcelain").count("worktree ") == 1
+
+    # 3) git diff failure marks worktree ERROR, logs BAKEOFF_CHECK, and skips verification checks
+    import rika.bakeoff as bakeoff_mod
+
+    check_marker = tmp_path / "should_not_run.txt"
+    marker_test = _write_script(
+        tmp_path,
+        "marker_test",
+        f"from pathlib import Path; Path({repr(str(check_marker))}).write_text('ran', encoding='utf-8')\n",
+    )
+    _update_config(
+        repo,
+        {
+            f"test_cmd = [{json.dumps(sys.executable)}, {json.dumps(str(parallel_test))}]": f"test_cmd = [{json.dumps(sys.executable)}, {json.dumps(str(marker_test))}]",
+        },
+    )
+    orig_diff_sync = bakeoff_mod._capture_git_diff_sync
+    monkeypatch.setattr(
+        bakeoff_mod,
+        "_capture_git_diff_sync",
+        lambda wt_path, base_commit: (False, "git diff failed: simulated failure"),
+    )
+    try:
+        diff_fail_summary = run_bakeoff(repo)
+    finally:
+        monkeypatch.setattr(bakeoff_mod, "_capture_git_diff_sync", orig_diff_sync)
+
+    assert not check_marker.exists()
+    assert all(r.status == "ERROR" and r.diff_path is None for r in diff_fail_summary.results)
+    with db.connect() as conn:
+        check_evs = conn.execute(
+            "SELECT summary_md FROM events WHERE type = 'BAKEOFF_CHECK'"
+        ).fetchall()
+        assert any("simulated failure" in (r["summary_md"] or "") for r in check_evs)
+
+    # 4) bootstrap_cmd timeout marks worktree ERROR and skips spawning agent
+    agent_marker = tmp_path / "agent_after_timeout.txt"
+    fake_agy_marker = _write_script(
+        tmp_path,
+        "fake_agy_marker",
+        f"""
+import json
+from pathlib import Path
+Path({repr(str(agent_marker))}).write_text("ran", encoding="utf-8")
+print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "response": "ok"}}}}), flush=True)
+""",
+    )
+    _patch_fake_binaries(monkeypatch, {"agy": fake_agy_marker, "codex": fake_codex})
+    sleep_bs = _write_script(tmp_path, "sleep_bs", "import time; time.sleep(10)\n")
+    _update_config(
+        repo,
+        {
+            '[agents.codex]\nadapter = "codex"\nenabled = true': '[agents.codex]\nadapter = "codex"\nenabled = false',
+            "command_timeout_sec = 300": "command_timeout_sec = 1",
+            "bootstrap_cmd = []": f"bootstrap_cmd = [{json.dumps(sys.executable)}, {json.dumps(str(sleep_bs))}]",
+        },
+    )
+    bs_timeout_summary = run_bakeoff(repo)
+    assert not agent_marker.exists()
+    assert len(bs_timeout_summary.results) == 1
+    assert bs_timeout_summary.results[0].status == "ERROR"
+    assert "timed out" in bs_timeout_summary.results[0].check_summary
+
+    # 5) Partial git worktree add failure rolls back earlier worktree & branch cleanly
+    _update_config(
+        repo,
+        {
+            '[agents.codex]\nadapter = "codex"\nenabled = false': '[agents.codex]\nadapter = "codex"\nenabled = true',
+            "command_timeout_sec = 1": "command_timeout_sec = 300",
+            f"bootstrap_cmd = [{json.dumps(sys.executable)}, {json.dumps(str(sleep_bs))}]": "bootstrap_cmd = []",
+        },
+    )
+    orig_run_git = bakeoff_mod._run_git
+    add_calls = 0
+
+    def _fail_second_worktree_add(cwd: Path, args: list[str], *, env=None):
+        nonlocal add_calls
+        if args and args[0] == "worktree" and len(args) >= 2 and args[1] == "add":
+            add_calls += 1
+            if add_calls == 2:
+                return subprocess.CompletedProcess(
+                    args=["git", *args],
+                    returncode=128,
+                    stdout="",
+                    stderr="simulated second worktree add failure",
+                )
+        return orig_run_git(cwd, args, env=env)
+
+    # First clean earlier runs so worktree/branch counts are exact
+    run_clean(repo, clean_all=True)
+    monkeypatch.setattr(bakeoff_mod, "_run_git", _fail_second_worktree_add)
+    try:
+        with pytest.raises(BakeoffError, match="git worktree add failed"):
+            run_bakeoff(repo)
+    finally:
+        monkeypatch.setattr(bakeoff_mod, "_run_git", orig_run_git)
+
+    assert _git(repo, "worktree", "list", "--porcelain").count("worktree ") == 1
+    assert _git(repo, "branch", "--list", "rika/*").strip() == ""
+    assert db.get_room()["status"] == "IDLE"
+    assert all(w["status"] == "CLEANED" for w in db.list_worktrees())
+
