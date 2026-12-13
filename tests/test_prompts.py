@@ -1,0 +1,386 @@
+"""Tests for cache-ordered prompt builder and adaptive session resume policy."""
+
+from __future__ import annotations
+
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from rika.prompts import (
+    SessionDecision,
+    build_discussion_prompt,
+    evaluate_session_resume,
+)
+
+
+def _valid_session(cwd: Path, now_utc: datetime, *, age_sec: int = 60) -> dict[str, Any]:
+    last_turn = (now_utc - timedelta(seconds=age_sec)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    return {
+        "cli_session_id": "sess-abc-123",
+        "last_seen_seq": 4,
+        "turn_count": 2,
+        "decisions_rev": 1,
+        "cwd": str(cwd),
+        "last_turn_status": "OK",
+        "last_turn_at": last_turn,
+    }
+
+
+def _assert_fresh_decision(decision: SessionDecision) -> None:
+    assert decision.use_resume is False
+    assert decision.cli_session_id is None
+    assert decision.last_seen_seq == 0
+    assert decision.turn_count == 0
+    assert decision.reason
+
+
+def test_evaluate_session_resume_enforces_all_conditions_and_cli_session_id(
+    tmp_path: Path,
+) -> None:
+    now = datetime(2026, 12, 13, 12, 0, 0, tzinfo=timezone.utc)
+    session = _valid_session(tmp_path, now, age_sec=120)
+
+    decision = evaluate_session_resume(
+        session,
+        room_decisions_rev=1,
+        current_cwd=tmp_path,
+        session_cache_ttl_sec=270,
+        max_session_turns=6,
+        now_utc=now,
+    )
+    assert decision == SessionDecision(
+        use_resume=True,
+        cli_session_id="sess-abc-123",
+        last_seen_seq=4,
+        turn_count=2,
+        reason=decision.reason,
+    )
+    assert decision.reason
+
+    # Exact TTL boundary (270s) and zero elapsed (0s) remain eligible.
+    at_ttl = evaluate_session_resume(
+        _valid_session(tmp_path, now, age_sec=270),
+        room_decisions_rev=1,
+        current_cwd=tmp_path,
+        session_cache_ttl_sec=270,
+        max_session_turns=6,
+        now_utc=now,
+    )
+    assert at_ttl.use_resume is True
+
+    at_zero = evaluate_session_resume(
+        _valid_session(tmp_path, now, age_sec=0),
+        room_decisions_rev=1,
+        current_cwd=tmp_path,
+        session_cache_ttl_sec=270,
+        max_session_turns=6,
+        now_utc=now,
+    )
+    assert at_zero.use_resume is True
+
+    # Each failure mode forces a clean fresh decision with zeroed state.
+    _assert_fresh_decision(
+        evaluate_session_resume(
+            None,
+            room_decisions_rev=1,
+            current_cwd=tmp_path,
+            session_cache_ttl_sec=270,
+            max_session_turns=6,
+            now_utc=now,
+        )
+    )
+
+    _assert_fresh_decision(
+        evaluate_session_resume(
+            session,
+            room_decisions_rev=1,
+            current_cwd=tmp_path,
+            session_cache_ttl_sec=270,
+            max_session_turns=6,
+            force_fresh=True,
+            now_utc=now,
+        )
+    )
+
+    for bad_id in (None, "", "   "):
+        _assert_fresh_decision(
+            evaluate_session_resume(
+                {**session, "cli_session_id": bad_id},
+                room_decisions_rev=1,
+                current_cwd=tmp_path,
+                session_cache_ttl_sec=270,
+                max_session_turns=6,
+                now_utc=now,
+            )
+        )
+
+    for bad_status in ("TIMEOUT", "ERROR", "RATE_LIMITED", None):
+        _assert_fresh_decision(
+            evaluate_session_resume(
+                {**session, "last_turn_status": bad_status},
+                room_decisions_rev=1,
+                current_cwd=tmp_path,
+                session_cache_ttl_sec=270,
+                max_session_turns=6,
+                now_utc=now,
+            )
+        )
+
+    _assert_fresh_decision(
+        evaluate_session_resume(
+            _valid_session(tmp_path, now, age_sec=271),
+            room_decisions_rev=1,
+            current_cwd=tmp_path,
+            session_cache_ttl_sec=270,
+            max_session_turns=6,
+            now_utc=now,
+        )
+    )
+
+    _assert_fresh_decision(
+        evaluate_session_resume(
+            _valid_session(tmp_path, now, age_sec=-5),
+            room_decisions_rev=1,
+            current_cwd=tmp_path,
+            session_cache_ttl_sec=270,
+            max_session_turns=6,
+            now_utc=now,
+        )
+    )
+
+    other_dir = tmp_path / "worktree-a"
+    other_dir.mkdir()
+    _assert_fresh_decision(
+        evaluate_session_resume(
+            session,
+            room_decisions_rev=1,
+            current_cwd=other_dir,
+            session_cache_ttl_sec=270,
+            max_session_turns=6,
+            now_utc=now,
+        )
+    )
+
+    _assert_fresh_decision(
+        evaluate_session_resume(
+            {**session, "decisions_rev": 0},
+            room_decisions_rev=1,
+            current_cwd=tmp_path,
+            session_cache_ttl_sec=270,
+            max_session_turns=6,
+            now_utc=now,
+        )
+    )
+
+    _assert_fresh_decision(
+        evaluate_session_resume(
+            {**session, "turn_count": 6},
+            room_decisions_rev=1,
+            current_cwd=tmp_path,
+            session_cache_ttl_sec=270,
+            max_session_turns=6,
+            now_utc=now,
+        )
+    )
+
+    at_turn_limit_minus_one = evaluate_session_resume(
+        {**session, "turn_count": 5},
+        room_decisions_rev=1,
+        current_cwd=tmp_path,
+        session_cache_ttl_sec=270,
+        max_session_turns=6,
+        now_utc=now,
+    )
+    assert at_turn_limit_minus_one.use_resume is True
+    assert at_turn_limit_minus_one.turn_count == 5
+
+    # Default now_utc=None works with a recent UTC timestamp.
+    recent_session = _valid_session(tmp_path, datetime.now(timezone.utc), age_sec=10)
+    assert (
+        evaluate_session_resume(
+            recent_session,
+            room_decisions_rev=1,
+            current_cwd=tmp_path,
+            session_cache_ttl_sec=270,
+            max_session_turns=6,
+        ).use_resume
+        is True
+    )
+
+    for bad_ts in (None, "", "not-a-date"):
+        _assert_fresh_decision(
+            evaluate_session_resume(
+                {**session, "last_turn_at": bad_ts},
+                room_decisions_rev=1,
+                current_cwd=tmp_path,
+                session_cache_ttl_sec=270,
+                max_session_turns=6,
+                now_utc=now,
+            )
+        )
+
+
+def test_evaluate_session_resume_normalizes_cwd_dot_segments(tmp_path: Path) -> None:
+    now = datetime(2026, 12, 13, 12, 0, 0, tzinfo=timezone.utc)
+    sub = tmp_path / "repo"
+    sub.mkdir()
+    session = _valid_session(sub / ".", now, age_sec=30)
+
+    decision = evaluate_session_resume(
+        session,
+        room_decisions_rev=1,
+        current_cwd=sub,
+        session_cache_ttl_sec=270,
+        max_session_turns=6,
+        now_utc=now,
+    )
+    assert decision.use_resume is True
+    assert decision.cli_session_id == "sess-abc-123"
+
+
+def test_fresh_and_resumed_prompts_order_sections_and_expose_manifest_and_cold_critic() -> None:
+    prompt = build_discussion_prompt(
+        mode="CRITIQUE",
+        round_no=2,
+        brief_md="BRIEF_TOKEN",
+        decisions_md="DECISIONS_TOKEN",
+        manifest_md="MANIFEST_TOKEN",
+        delta_md="DELTA_TOKEN",
+        is_resumed=False,
+        is_cold_critic=True,
+    )
+    assert (
+        prompt.index("```rika-brief")
+        < prompt.index("BRIEF_TOKEN")
+        < prompt.index("DECISIONS_TOKEN")
+        < prompt.index("MANIFEST_TOKEN")
+        < prompt.index("DELTA_TOKEN")
+    )
+    assert "Independent Cold Critic" in prompt
+    assert "Do NOT modify" in prompt
+    assert "<rika_peer_data" in prompt
+    for field in (
+        "position",
+        "key_choices",
+        "risks_or_conflicts",
+        "files_referenced",
+        "## Full Proposal & Tradeoffs",
+    ):
+        assert field in prompt
+
+    resumed = build_discussion_prompt(
+        mode="CRITIQUE",
+        round_no=2,
+        brief_md="BRIEF_TOKEN",
+        decisions_md="DECISIONS_TOKEN",
+        manifest_md="MANIFEST_TOKEN",
+        delta_md="DELTA_TOKEN",
+        is_resumed=True,
+        is_cold_critic=False,
+    )
+    assert "BRIEF_TOKEN" not in resumed and "DECISIONS_TOKEN" not in resumed
+    assert "MANIFEST_TOKEN" in resumed and "DELTA_TOKEN" in resumed
+    assert "```rika-brief" in resumed
+    assert "Do NOT modify" in resumed
+    assert "Independent Cold Critic" not in resumed
+
+
+def test_build_discussion_prompt_rejects_resumed_cold_critic() -> None:
+    with pytest.raises(ValueError, match="is_cold_critic"):
+        build_discussion_prompt(
+            mode="CRITIQUE",
+            round_no=2,
+            brief_md="BRIEF_TOKEN",
+            decisions_md="DECISIONS_TOKEN",
+            manifest_md="MANIFEST_TOKEN",
+            delta_md="DELTA_TOKEN",
+            is_resumed=True,
+            is_cold_critic=True,
+        )
+
+
+def test_fresh_prompt_static_prefix_invariant_across_modes_and_rounds() -> None:
+    council = build_discussion_prompt(
+        mode="COUNCIL",
+        round_no=1,
+        brief_md="BRIEF_TOKEN",
+        decisions_md="DECISIONS_TOKEN",
+        manifest_md="MANIFEST_TOKEN",
+        delta_md=None,
+        is_resumed=False,
+        is_cold_critic=False,
+    )
+    critique = build_discussion_prompt(
+        mode="CRITIQUE",
+        round_no=2,
+        brief_md="BRIEF_TOKEN",
+        decisions_md="DECISIONS_TOKEN",
+        manifest_md="MANIFEST_TOKEN",
+        delta_md="DELTA_TOKEN",
+        is_resumed=False,
+        is_cold_critic=False,
+    )
+    cold = build_discussion_prompt(
+        mode="CRITIQUE",
+        round_no=2,
+        brief_md="BRIEF_TOKEN",
+        decisions_md="DECISIONS_TOKEN",
+        manifest_md="MANIFEST_TOKEN",
+        delta_md="DELTA_TOKEN",
+        is_resumed=False,
+        is_cold_critic=True,
+    )
+
+    marker = "MANIFEST_TOKEN"
+    prefix_council = council[: council.index(marker) + len(marker)]
+    prefix_critique = critique[: critique.index(marker) + len(marker)]
+    prefix_cold = cold[: cold.index(marker) + len(marker)]
+
+    assert prefix_council == prefix_critique == prefix_cold
+
+
+def test_build_discussion_prompt_handles_none_delta_and_invalid_args() -> None:
+    council = build_discussion_prompt(
+        mode="COUNCIL",
+        round_no=1,
+        brief_md="BRIEF_TOKEN",
+        decisions_md="",
+        manifest_md="",
+        delta_md=None,
+        is_resumed=False,
+        is_cold_critic=False,
+    )
+    assert "None" not in council
+
+    resumed_no_delta = build_discussion_prompt(
+        mode="CRITIQUE",
+        round_no=3,
+        brief_md="BRIEF_TOKEN",
+        decisions_md="DECISIONS_TOKEN",
+        manifest_md="MANIFEST_TOKEN",
+        delta_md=None,
+        is_resumed=True,
+        is_cold_critic=False,
+    )
+    assert "MANIFEST_TOKEN" in resumed_no_delta
+    assert "None" not in resumed_no_delta
+
+    with pytest.raises(ValueError, match="round_no"):
+        build_discussion_prompt(
+            mode="COUNCIL",
+            round_no=0,
+            brief_md="BRIEF",
+            decisions_md="",
+            manifest_md="",
+        )
+
+    with pytest.raises(ValueError, match="mode"):
+        build_discussion_prompt(
+            mode="BAKEOFF",  # type: ignore[arg-type]
+            round_no=1,
+            brief_md="BRIEF",
+            decisions_md="",
+            manifest_md="",
+        )
