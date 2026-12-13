@@ -1183,4 +1183,157 @@ sys.exit(0)
     assert row["check_exit_code"] is None
 
 
+def test_bakeoff_rejects_room_error_status_without_mutating_state(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, _ = _prepare_locked_git_repo(tmp_path, monkeypatch)
+    invoked_marker = tmp_path / "should_not_invoke.txt"
+    guard_script = _write_script(
+        tmp_path,
+        "guard_cli",
+        f"import sys; from pathlib import Path; Path({repr(str(invoked_marker))}).write_text('ran', encoding='utf-8'); sys.exit(1)\n",
+    )
+    _patch_fake_binaries(
+        monkeypatch,
+        {"agy": guard_script, "codex": guard_script, "claude": guard_script},
+    )
+    db = Database(repo / ".rika" / "state.sqlite")
+    tok = db.acquire_lease("test", os.getpid(), None)
+    db.set_room_state(status="ERROR", lease_token=tok)
+    db.release_lease(tok)
+
+    with pytest.raises(BakeoffError, match="status is ERROR"):
+        run_bakeoff(repo)
+
+    assert not invoked_marker.exists()
+    room = db.get_room()
+    assert room["phase"] == "LOCKED"
+    assert room["status"] == "ERROR"
+    new_tok = db.acquire_lease("test-after", os.getpid(), None)
+    db.release_lease(new_tok)
+
+
+def test_bakeoff_setup_failure_preserves_locked_phase_and_skips_cooldown_rows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import rika.bakeoff as bakeoff_mod
+
+    repo, _ = _prepare_locked_git_repo(tmp_path, monkeypatch)
+    db = Database(repo / ".rika" / "state.sqlite")
+
+    fake_script = _write_script(
+        tmp_path,
+        "fake_agent",
+        'print("{}", flush=True)\n',
+    )
+    _patch_fake_binaries(monkeypatch, {"agy": fake_script, "codex": fake_script})
+
+    future = (datetime.now(timezone.utc) + timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    db.set_agent_health(
+        "claude",
+        "RATE_LIMITED",
+        cooldown_until=future,
+        last_error="429",
+    )
+
+    orig_run_git = bakeoff_mod._run_git
+    add_calls = 0
+
+    def _fail_second_worktree_add(cwd: Path, args: list[str], *, env=None):
+        nonlocal add_calls
+        if args and args[0] == "worktree" and len(args) >= 2 and args[1] == "add":
+            add_calls += 1
+            if add_calls == 2:
+                return subprocess.CompletedProcess(
+                    args=["git", *args],
+                    returncode=128,
+                    stdout="",
+                    stderr="simulated second worktree add failure",
+                )
+        return orig_run_git(cwd, args, env=env)
+
+    monkeypatch.setattr(bakeoff_mod, "_run_git", _fail_second_worktree_add)
+    try:
+        with pytest.raises(BakeoffError, match="git worktree add failed"):
+            run_bakeoff(repo)
+    finally:
+        monkeypatch.setattr(bakeoff_mod, "_run_git", orig_run_git)
+
+    room = db.get_room()
+    assert room["phase"] == "LOCKED"
+    assert room["status"] == "IDLE"
+    assert db.list_worktrees() == []
+    assert _git(repo, "branch", "--list", "rika/*").strip() == ""
+    staging_root = get_staging_root(repo)
+    if staging_root.exists():
+        assert not [p for p in staging_root.iterdir() if p.name.startswith("bakeoff_")]
+
+
+def test_clean_prunes_only_expired_staging_logs_by_default_and_all_with_flag(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, _ = _prepare_locked_git_repo(tmp_path, monkeypatch)
+    staging_root = get_staging_root(repo)
+    streams_dir = staging_root / "streams"
+    streams_dir.mkdir(parents=True, exist_ok=True)
+
+    now_ts = time.time()
+    old_ts = now_ts - 25 * 3600
+
+    old_stream = streams_dir / "old.ndjson"
+    old_stream.write_text("{}\n", encoding="utf-8")
+    os.utime(old_stream, (old_ts, old_ts))
+
+    bakeoff_old = staging_root / "bakeoff_old"
+    bakeoff_old.mkdir()
+    bakeoff_old_file = bakeoff_old / "file.txt"
+    bakeoff_old_file.write_text("old", encoding="utf-8")
+    os.utime(bakeoff_old_file, (old_ts, old_ts))
+    os.utime(bakeoff_old, (old_ts, old_ts))
+
+    round_old = staging_root / "r1_a1"
+    round_old.mkdir()
+    round_old_file = round_old / "agy_turn.md"
+    round_old_file.write_text("old turn", encoding="utf-8")
+    os.utime(round_old_file, (old_ts, old_ts))
+    os.utime(round_old, (old_ts, old_ts))
+
+    fresh_stream = streams_dir / "fresh.ndjson"
+    fresh_stream.write_text("{}\n", encoding="utf-8")
+
+    bakeoff_fresh = staging_root / "bakeoff_fresh"
+    bakeoff_fresh.mkdir()
+    (bakeoff_fresh / "file.txt").write_text("fresh", encoding="utf-8")
+
+    round_fresh = staging_root / "r2_a1"
+    round_fresh.mkdir()
+    (round_fresh / "agy_turn.md").write_text("fresh turn", encoding="utf-8")
+
+    bakeoff_mixed = staging_root / "bakeoff_mixed"
+    bakeoff_mixed.mkdir()
+    (bakeoff_mixed / "fresh_child.txt").write_text("fresh child", encoding="utf-8")
+    os.utime(bakeoff_mixed, (old_ts, old_ts))
+
+    res_default = run_clean(repo)
+    assert res_default.pruned_logs == 3
+    assert not old_stream.exists()
+    assert not bakeoff_old.exists()
+    assert not round_old.exists()
+    assert fresh_stream.exists()
+    assert bakeoff_fresh.exists()
+    assert round_fresh.exists()
+    assert bakeoff_mixed.exists()
+
+    res_all = run_clean(repo, clean_all=True)
+    assert res_all.pruned_logs == 4
+    assert not fresh_stream.exists()
+    assert not bakeoff_fresh.exists()
+    assert not round_fresh.exists()
+    assert not bakeoff_mixed.exists()
+
+
+
 

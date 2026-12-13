@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
+import time
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -42,7 +43,9 @@ _HEARTBEAT_INTERVAL_SEC = 15.0
 _LEASE_TTL_SEC = 60
 _SNIPPET_MAX_CHARS = 500
 _CHECK_SUMMARY_MAX_CHARS = 2000
+_STAGING_LOG_EXPIRY_SEC: float = 86400.0
 _AGENT_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+_ROUND_STAGING_DIR_RE = re.compile(r"^r\d+_a\d+$")
 
 
 def _validate_agent_name(agent_name: str) -> None:
@@ -1136,6 +1139,13 @@ def run_bakeoff(
         except KeyError as exc:
             raise BakeoffError(str(exc)) from exc
 
+        if room["status"] == "ERROR":
+            raise BakeoffError(
+                "Cannot run 'bakeoff' while room status is ERROR. "
+                "Resolve repository cleanliness issues and run 'rika critique' first "
+                "(or 'rika lock' then 'rika critique' if in BAKEOFF)."
+            )
+
         if room["phase"] not in ("LOCKED", "BAKEOFF"):
             raise BakeoffError(
                 f"Cannot run 'bakeoff' while room is in phase {room['phase']}; "
@@ -1177,8 +1187,30 @@ def run_bakeoff(
         adapters = _prepare_ready_adapters(cfg, ready_agents)
 
         run_id = f"{now.strftime('%Y%m%dT%H%M%SZ')}-{secrets.token_hex(3)}"
-        db.set_room_state(phase="BAKEOFF", status="RUNNING", lease_token=lease_token)
+        db.set_room_state(status="RUNNING", lease_token=lease_token)
         room_marked_running = True
+
+        staging_root = get_staging_root(repo_root)
+        staging_dir = staging_root / f"bakeoff_{run_id}"
+        staging_dir.mkdir(parents=True, exist_ok=True)
+
+        try:
+            candidates = _create_candidate_worktrees(
+                repo_root=repo_root,
+                wt_base=wt_base,
+                staging_root=staging_root,
+                run_id=run_id,
+                base_commit=base_commit,
+                ready_agents=ready_agents,
+                adapters=adapters,
+                db=db,
+                lease_token=lease_token,
+            )
+        except BaseException:
+            shutil.rmtree(staging_dir, ignore_errors=True)
+            raise
+
+        db.set_room_state(phase="BAKEOFF", status="RUNNING", lease_token=lease_token)
 
         results_by_agent: dict[str, BakeoffCandidateResult] = {}
         for name, cooldown_until in cooled_down.items():
@@ -1214,22 +1246,6 @@ def run_bakeoff(
                 diff_path=None,
                 check_summary="COOLDOWN_SKIPPED",
             )
-
-        staging_root = get_staging_root(repo_root)
-        staging_dir = staging_root / f"bakeoff_{run_id}"
-        staging_dir.mkdir(parents=True, exist_ok=True)
-
-        candidates = _create_candidate_worktrees(
-            repo_root=repo_root,
-            wt_base=wt_base,
-            staging_root=staging_root,
-            run_id=run_id,
-            base_commit=base_commit,
-            ready_agents=ready_agents,
-            adapters=adapters,
-            db=db,
-            lease_token=lease_token,
-        )
 
         brief_md = _read_optional_text(rika_dir / "BRIEF.md")
         decisions_md = _read_optional_text(rika_dir / "DECISIONS.md")
@@ -1372,13 +1388,49 @@ def _cleanup_rika_branches(
     return removed_branches
 
 
-def _prune_staging_logs(repo_root: Path, warnings: list[str]) -> int:
+def _path_latest_mtime(path: Path) -> float | None:
+    try:
+        latest = path.lstat().st_mtime
+    except OSError:
+        return None
+    if path.is_dir() and not path.is_symlink():
+        for root, dirs, files in os.walk(path, followlinks=False):
+            root_path = Path(root)
+            for name in (*dirs, *files):
+                try:
+                    mtime = (root_path / name).lstat().st_mtime
+                except OSError:
+                    continue
+                if mtime > latest:
+                    latest = mtime
+    return latest
+
+
+def _prune_staging_logs(
+    repo_root: Path,
+    warnings: list[str],
+    *,
+    max_age_sec: float | None = None,
+    now_ts: float | None = None,
+) -> int:
     pruned = 0
+    cutoff = (
+        (time.time() if now_ts is None else now_ts) - max_age_sec
+        if max_age_sec is not None
+        else None
+    )
+
+    def _is_eligible(target: Path) -> bool:
+        if cutoff is None:
+            return True
+        latest = _path_latest_mtime(target)
+        return latest is not None and latest < cutoff
+
     staging_root = get_staging_root(repo_root)
     streams_dir = staging_root / "streams"
     if streams_dir.is_dir():
         for item in sorted(streams_dir.glob("*.ndjson")):
-            if item.is_file() or item.is_symlink():
+            if (item.is_file() or item.is_symlink()) and _is_eligible(item):
                 try:
                     item.unlink()
                     pruned += 1
@@ -1387,7 +1439,15 @@ def _prune_staging_logs(repo_root: Path, warnings: list[str]) -> int:
 
     if staging_root.is_dir():
         for entry in sorted(staging_root.iterdir()):
-            if entry.name.startswith("bakeoff_") and entry.is_dir() and not entry.is_symlink():
+            if (
+                (
+                    entry.name.startswith("bakeoff_")
+                    or _ROUND_STAGING_DIR_RE.fullmatch(entry.name) is not None
+                )
+                and entry.is_dir()
+                and not entry.is_symlink()
+                and _is_eligible(entry)
+            ):
                 try:
                     shutil.rmtree(entry, ignore_errors=False)
                     pruned += 1
@@ -1450,7 +1510,11 @@ def run_clean(
 
         _rebuild_manifest(rika_dir, db, cfg, lease_token, include_active_diffs=True)
 
-        pruned_logs = _prune_staging_logs(repo_root, warnings) if clean_all else 0
+        pruned_logs = _prune_staging_logs(
+            repo_root,
+            warnings,
+            max_age_sec=None if clean_all else _STAGING_LOG_EXPIRY_SEC,
+        )
 
         return CleanSummary(
             removed_worktrees=removed_worktrees,

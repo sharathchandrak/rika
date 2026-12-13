@@ -298,10 +298,17 @@ def status(
     else:
         typer.echo("Active worktrees:")
         for wt in non_cleaned_worktrees:
-            typer.echo(
-                f"  {wt['agent_name']}: status={wt['status']} "
-                f"branch={wt['branch_name']} path={wt['path']}"
-            )
+            wt_parts = [f"  {wt['agent_name']}: status={wt['status']}"]
+            branch_name = str(wt.get("branch_name") or "").strip()
+            wt_path = str(wt.get("path") or "").strip()
+            check_summary = str(wt.get("check_summary") or "").strip()
+            if branch_name:
+                wt_parts.append(f"branch={branch_name}")
+            if wt_path:
+                wt_parts.append(f"path={wt_path}")
+            if not branch_name and not wt_path and check_summary:
+                wt_parts.append(f"detail={check_summary}")
+            typer.echo(" ".join(wt_parts))
 
     health_by_name = {row["agent_name"]: row for row in health_rows}
     ordered_agents = list(cfg.agents.keys()) + [
@@ -554,11 +561,11 @@ def clean(
         bool,
         typer.Option(
             "--all",
-            help="Also prune staging stream logs and bake-off scratch directories.",
+            help="Prune all staging stream logs and scratch directories regardless of age (default prunes expired >24h logs only).",
         ),
     ] = False,
 ) -> None:
-    """Remove bake-off worktrees, rika/* branches, and optionally staging logs."""
+    """Remove bake-off worktrees, rika/* branches, and expired staging logs."""
     summary = _run_cli_action(lambda: run_clean(Path.cwd(), clean_all=all_items))
     _echo_clean_summary(summary)
 

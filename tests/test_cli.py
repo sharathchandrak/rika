@@ -490,3 +490,41 @@ def test_status_clear_cooldown_respects_live_lease_and_releases_lease(
     assert db.get_agent_health("codex")["status"] == "READY"
     with db.connect() as conn:
         assert conn.execute("SELECT * FROM leases WHERE room_id = 'default'").fetchone() is None
+
+
+def test_status_omits_blank_branch_and_path_for_cooldown_skipped_worktrees(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    assert runner.invoke(app, ["init"]).exit_code == 0
+
+    db = Database(tmp_path / ".rika" / "state.sqlite")
+    with db._write_tx() as conn:
+        conn.execute(
+            """
+            INSERT INTO worktrees (
+                room_id, run_id, agent_name, branch_name, path, base_commit, status, check_summary, created_at
+            ) VALUES (
+                'default', 'run-1', 'agy', 'rika/run-1/agy', '/tmp/wt/agy', 'abc123', 'PASSED', 'OK', '2026-01-01T00:02:00Z'
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO worktrees (
+                room_id, run_id, agent_name, branch_name, path, base_commit, status, check_summary, created_at
+            ) VALUES (
+                'default', 'run-1', 'claude', '', '', 'abc123', 'ERROR', 'COOLDOWN_SKIPPED', '2026-01-01T00:02:00Z'
+            )
+            """
+        )
+
+    res = runner.invoke(app, ["status"])
+    assert res.exit_code == 0
+    assert "agy: status=PASSED branch=rika/run-1/agy path=/tmp/wt/agy" in res.output
+    assert "claude: status=ERROR detail=COOLDOWN_SKIPPED" in res.output
+    assert "branch= " not in res.output
+    assert not any(line.rstrip().endswith("path=") for line in res.output.splitlines())
+
