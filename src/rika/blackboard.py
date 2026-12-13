@@ -1,0 +1,262 @@
+"""Blackboard file storage, atomic writes, out-of-tree staging, and secret redaction."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import re
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any
+
+from rika.config import load_config, write_default_config
+from rika.db import Database
+
+REQUIRED_GITIGNORE_ENTRIES: tuple[str, ...] = (".rika/", ".worktrees/", "*.sqlite*")
+
+_PEM_PRIVATE_KEY_BLOCK_RE = re.compile(
+    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+)
+_PEM_PRIVATE_KEY_HEADER_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+_AUTH_HEADER_RE = re.compile(
+    r"(?i)\b(Authorization\s*:\s*(?:(?:Bearer|Basic|Token)\s+)?)(?!\[REDACTED\])([^\s\"'\r\n]+)"
+)
+_BEARER_TOKEN_RE = re.compile(
+    r"(?i)\b(Bearer\s+)(?!\[REDACTED\])([^\s\"'\r\n]+)"
+)
+_ENV_SECRET_RE = re.compile(
+    r"(?m)^([ \t]*(?:export[ \t]+)?[A-Z0-9_]*_(?:KEY|TOKEN|SECRET|PASSWORD)[ \t]*=[ \t]*)"
+    r"(?!\[REDACTED\])(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s#\r\n]+)"
+)
+_TOKEN_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9_])(?:sk-[A-Za-z0-9_-]{4,}|gh[pousr]_[A-Za-z0-9_]{4,}"
+    r"|github_pat_[A-Za-z0-9_]{4,}|AKIA[0-9A-Z]{8,})(?![A-Za-z0-9_])"
+)
+
+
+def redact_secrets(text: str) -> str:
+    """Mask API tokens, auth headers, PEM private keys, and `.env` secrets."""
+    redacted = _PEM_PRIVATE_KEY_BLOCK_RE.sub("[REDACTED]", text)
+    redacted = _PEM_PRIVATE_KEY_HEADER_RE.sub("[REDACTED]", redacted)
+    redacted = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", redacted)
+    redacted = _BEARER_TOKEN_RE.sub(r"\1[REDACTED]", redacted)
+    redacted = _ENV_SECRET_RE.sub(r"\1[REDACTED]", redacted)
+    redacted = _TOKEN_PREFIX_RE.sub("[REDACTED]", redacted)
+    return redacted
+
+
+def atomic_write_text(path: Path, content: str) -> None:
+    """Write UTF-8 LF text atomically via temp file + fsync + close + os.replace."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path: Path | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            dir=path.parent,
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path is not None:
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def compute_repo_hash(repo_root: Path) -> str:
+    """Return the deterministic 16-char SHA-256 prefix for normalized `repo_root`."""
+    normalized = os.path.normcase(os.path.realpath(repo_root))
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
+
+
+def get_staging_root(repo_root: Path) -> Path:
+    """Return and create the out-of-tree staging directory for `repo_root`."""
+    if sys.platform == "win32":
+        base = os.environ.get("LOCALAPPDATA")
+        cache_root = Path(base) if base else Path.home() / "AppData" / "Local"
+    else:
+        base = os.environ.get("XDG_CACHE_HOME")
+        cache_root = Path(base) if base else Path.home() / ".cache"
+
+    staging_root = cache_root / "rika" / "runs" / compute_repo_hash(repo_root)
+    staging_root.mkdir(parents=True, exist_ok=True)
+    return staging_root
+
+
+def ensure_gitignore(repo_root: Path) -> list[str]:
+    """Idempotently ensure Rika ignore entries exist in `repo_root/.gitignore`."""
+    gitignore_path = Path(repo_root) / ".gitignore"
+    if gitignore_path.exists():
+        existing_text = gitignore_path.read_text(encoding="utf-8")
+        existing_lines = {
+            line.strip() for line in existing_text.splitlines() if line.strip()
+        }
+    else:
+        existing_text = ""
+        existing_lines = set()
+
+    missing = [
+        entry for entry in REQUIRED_GITIGNORE_ENTRIES if entry not in existing_lines
+    ]
+    if not missing:
+        return []
+
+    prefix = existing_text
+    if prefix and not prefix.endswith("\n"):
+        prefix += "\n"
+    updated = prefix + "\n".join(missing) + "\n"
+    atomic_write_text(gitignore_path, updated)
+    return missing
+
+
+def _format_decision_full(decision: dict[str, Any]) -> str:
+    d_id = decision["id"]
+    title = str(decision["title"]).strip()
+    body = str(decision["body"]).strip()
+    supersedes_id = decision.get("supersedes_id")
+    header = f"### D-{d_id}: {title}"
+    if supersedes_id is not None:
+        header += f" (SUPERSEDES D-{supersedes_id})"
+
+    lines = [header]
+    locked_at = decision.get("locked_at")
+    if locked_at:
+        lines.append(f"_Locked: {locked_at}_")
+    if body:
+        lines.append("")
+        lines.append(body)
+    return "\n".join(lines)
+
+
+def _format_decision_archived(decision: dict[str, Any]) -> str:
+    d_id = decision["id"]
+    title = str(decision["title"]).strip()
+    return f"D-{d_id}: {title} [archived]"
+
+
+def _assemble_decisions_doc(
+    decisions: list[dict[str, Any]],
+    archived_ids: set[Any],
+) -> str:
+    header = "# Locked Decisions"
+    if not decisions:
+        return f"{header}\n\n_No decisions locked yet._\n"
+
+    blocks = [
+        _format_decision_archived(d)
+        if d["id"] in archived_ids
+        else _format_decision_full(d)
+        for d in decisions
+    ]
+    return f"{header}\n\n" + "\n\n".join(blocks) + "\n"
+
+
+def render_decisions_md(
+    decisions: list[dict[str, Any]],
+    max_chars: int,
+    archive_path: Path,
+) -> str:
+    """Render `DECISIONS.md`, rolling superseded then oldest active bodies to archive on overflow."""
+    archived_ids: set[Any] = set()
+    doc = _assemble_decisions_doc(decisions, archived_ids)
+    if len(doc) <= max_chars:
+        return doc
+
+    superseded_ids = {
+        d["supersedes_id"]
+        for d in decisions
+        if d.get("supersedes_id") is not None
+    }
+    rollover_order = [d for d in decisions if d["id"] in superseded_ids] + [
+        d for d in decisions if d["id"] not in superseded_ids
+    ]
+
+    for decision in rollover_order:
+        archived_ids.add(decision["id"])
+        doc = _assemble_decisions_doc(decisions, archived_ids)
+        if len(doc) <= max_chars:
+            break
+
+    if archived_ids:
+        archived_blocks = [
+            _format_decision_full(d)
+            for d in decisions
+            if d["id"] in archived_ids
+        ]
+        archive_content = (
+            "# Archived Decisions\n\n" + "\n\n".join(archived_blocks) + "\n"
+        )
+        atomic_write_text(archive_path, archive_content)
+
+    return doc[:max_chars] if len(doc) > max_chars else doc
+
+
+def render_manifest_md(entries: list[str], max_chars: int) -> str:
+    """Render `MANIFEST.md` from oldest-first entries, dropping from index 0 on overflow."""
+    header = "# Manifest"
+    kept = [entry.strip() for entry in entries if entry.strip()]
+    while True:
+        if kept:
+            lines = "\n".join(f"- {entry}" for entry in kept)
+            doc = f"{header}\n\n{lines}\n"
+        else:
+            doc = f"{header}\n"
+        if len(doc) <= max_chars or not kept:
+            break
+        kept.pop(0)
+
+    return doc[:max_chars] if len(doc) > max_chars else doc
+
+
+def init_blackboard(repo_root: Path) -> Path:
+    """Idempotently initialize `.rika/`, starter docs, `.gitignore`, and `state.sqlite`."""
+    repo_root = Path(repo_root)
+    rika_dir = repo_root / ".rika"
+    rika_dir.mkdir(parents=True, exist_ok=True)
+    for subdir in ("archive", "deltas", "artifacts"):
+        (rika_dir / subdir).mkdir(parents=True, exist_ok=True)
+
+    config_path = rika_dir / "config.toml"
+    if not config_path.exists():
+        write_default_config(rika_dir)
+
+    cfg = load_config(rika_dir)
+
+    brief_path = rika_dir / "BRIEF.md"
+    if not brief_path.exists():
+        atomic_write_text(brief_path, "# Brief\n\n")
+
+    decisions_path = rika_dir / "DECISIONS.md"
+    if not decisions_path.exists():
+        atomic_write_text(
+            decisions_path,
+            render_decisions_md(
+                [],
+                max_chars=cfg.budgets.decisions_max_chars,
+                archive_path=rika_dir / "archive" / "decisions_archive.md",
+            ),
+        )
+
+    manifest_path = rika_dir / "MANIFEST.md"
+    if not manifest_path.exists():
+        atomic_write_text(
+            manifest_path,
+            render_manifest_md([], max_chars=cfg.budgets.manifest_max_chars),
+        )
+
+    ensure_gitignore(repo_root)
+
+    db = Database(rika_dir / "state.sqlite")
+    db.init_schema()
+    db.ensure_default_room()
+
+    return rika_dir

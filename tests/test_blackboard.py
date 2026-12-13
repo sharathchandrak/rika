@@ -1,0 +1,266 @@
+"""Tests for Rika blackboard storage, staging paths, and secret redaction."""
+
+from __future__ import annotations
+
+import hashlib
+import os
+import sys
+from pathlib import Path
+
+import pytest
+
+from rika.blackboard import (
+    atomic_write_text,
+    compute_repo_hash,
+    ensure_gitignore,
+    get_staging_root,
+    init_blackboard,
+    redact_secrets,
+    render_decisions_md,
+    render_manifest_md,
+)
+from rika.db import Database
+
+
+def test_redact_secrets_masks_tokens_keys_and_env() -> None:
+    raw = (
+        "Authorization: Bearer sk-proj-abc1234567890\n"
+        "X-Header: Bearer standalone-secret-token-xyz\n"
+        "AWS_KEY_ID=AKIAIOSFODNN7EXAMPLE\n"
+        "GITHUB_TOKEN=ghp_1234567890abcdef\n"
+        "OPENAI_API_KEY=\"sk-live-secret987654\"\n"
+        "export DB_PASSWORD='hunter2password'\n"
+        "JWT_SECRET=supersecretvalue\n"
+        "-----BEGIN PRIVATE KEY-----\n"
+        "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC\n"
+        "-----END PRIVATE KEY-----\n"
+        "-----BEGIN RSA PRIVATE KEY-----\n"
+        "abc123\n"
+        "-----END RSA PRIVATE KEY-----\n"
+        "safe_line = sort_key = lambda x: x\n"
+    )
+    redacted = redact_secrets(raw)
+
+    for secret in (
+        "sk-proj-abc1234567890",
+        "standalone-secret-token-xyz",
+        "AKIAIOSFODNN7EXAMPLE",
+        "ghp_1234567890abcdef",
+        "sk-live-secret987654",
+        "hunter2password",
+        "supersecretvalue",
+        "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC",
+        "abc123",
+    ):
+        assert secret not in redacted
+
+    assert "[REDACTED]" in redacted
+    assert "GITHUB_TOKEN=[REDACTED]" in redacted
+    assert "OPENAI_API_KEY=[REDACTED]" in redacted
+    assert "export DB_PASSWORD=[REDACTED]" in redacted
+    assert "JWT_SECRET=[REDACTED]" in redacted
+    assert "safe_line = sort_key = lambda x: x" in redacted
+
+
+def test_atomic_write_text_uses_lf_and_cleans_up_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    target = tmp_path / "nested" / "file.md"
+    atomic_write_text(target, "line1\nline2\n")
+    assert target.read_bytes() == b"line1\nline2\n"
+
+    # Overwrite cleanly
+    atomic_write_text(target, "updated\n")
+    assert target.read_bytes() == b"updated\n"
+
+    # Simulated failure during os.replace leaves no temp file and preserves existing content
+    def _boom(src: str | os.PathLike[str], dst: str | os.PathLike[str]) -> None:
+        raise OSError("simulated replace failure")
+
+    monkeypatch.setattr(os, "replace", _boom)
+    with pytest.raises(OSError, match="simulated replace failure"):
+        atomic_write_text(target, "corrupted\n")
+
+    assert target.read_bytes() == b"updated\n"
+    leftover = [p for p in target.parent.iterdir() if p.name != "file.md"]
+    assert leftover == []
+
+
+def test_compute_repo_hash_and_get_staging_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "MyRepo"
+    repo.mkdir()
+    expected_norm = os.path.normcase(os.path.realpath(repo))
+    expected_hash = hashlib.sha256(expected_norm.encode("utf-8")).hexdigest()[:16]
+
+    assert compute_repo_hash(repo) == expected_hash
+    assert len(expected_hash) == 16
+
+    cache_dir = tmp_path / "cache_root"
+    if sys.platform == "win32":
+        monkeypatch.setenv("LOCALAPPDATA", str(cache_dir))
+    else:
+        monkeypatch.setenv("XDG_CACHE_HOME", str(cache_dir))
+
+    staging_root = get_staging_root(repo)
+    assert staging_root == cache_dir / "rika" / "runs" / expected_hash
+    assert staging_root.is_dir()
+
+
+def test_ensure_gitignore_is_idempotent_and_preserves_existing(tmp_path: Path) -> None:
+    added1 = ensure_gitignore(tmp_path)
+    added2 = ensure_gitignore(tmp_path)
+    assert set(added1) == {".rika/", ".worktrees/", "*.sqlite*"}
+    assert added2 == []
+
+    # Existing .gitignore without trailing newline and with one entry already present
+    repo2 = tmp_path / "repo2"
+    repo2.mkdir()
+    (repo2 / ".gitignore").write_text("node_modules/\n.rika/", encoding="utf-8")
+    added3 = ensure_gitignore(repo2)
+    assert added3 == [".worktrees/", "*.sqlite*"]
+    lines = (repo2 / ".gitignore").read_text(encoding="utf-8").splitlines()
+    assert lines == ["node_modules/", ".rika/", ".worktrees/", "*.sqlite*"]
+    assert ensure_gitignore(repo2) == []
+
+
+def test_render_decisions_md_under_budget_does_not_write_archive(tmp_path: Path) -> None:
+    archive_path = tmp_path / "archive" / "decisions_archive.md"
+    decisions = [
+        {
+            "id": 1,
+            "title": "Use SQLite WAL",
+            "body": "Single local database for state.",
+            "supersedes_id": None,
+            "locked_at": "2026-12-13T10:00:00Z",
+        },
+        {
+            "id": 2,
+            "title": "Use SQLite WAL + Lease",
+            "body": "Add advisory room lease.",
+            "supersedes_id": 1,
+            "locked_at": "2026-12-13T10:05:00Z",
+        },
+    ]
+    rendered = render_decisions_md(decisions, max_chars=4000, archive_path=archive_path)
+    assert "### D-1: Use SQLite WAL" in rendered
+    assert "### D-2: Use SQLite WAL + Lease (SUPERSEDES D-1)" in rendered
+    assert "Single local database for state." in rendered
+    assert "Add advisory room lease." in rendered
+    assert "[archived]" not in rendered
+    assert not archive_path.exists()
+
+
+def test_render_decisions_md_rolls_over_superseded_then_oldest_to_archive(
+    tmp_path: Path,
+) -> None:
+    archive_path = tmp_path / "archive" / "decisions_archive.md"
+    decisions = [
+        {
+            "id": 1,
+            "title": "First Active",
+            "body": "Body one " + ("A" * 80),
+            "supersedes_id": None,
+            "locked_at": "2026-12-13T10:00:00Z",
+        },
+        {
+            "id": 2,
+            "title": "Superseded Choice",
+            "body": "Body two " + ("B" * 80),
+            "supersedes_id": None,
+            "locked_at": "2026-12-13T10:01:00Z",
+        },
+        {
+            "id": 3,
+            "title": "Replacement Choice",
+            "body": "Body three " + ("C" * 80),
+            "supersedes_id": 2,
+            "locked_at": "2026-12-13T10:02:00Z",
+        },
+        {
+            "id": 4,
+            "title": "Newest Active",
+            "body": "Body four " + ("D" * 80),
+            "supersedes_id": None,
+            "locked_at": "2026-12-13T10:03:00Z",
+        },
+    ]
+    # Budget that only requires archiving 1 decision should archive superseded D-2 before active D-1
+    rendered_one = render_decisions_md(decisions, max_chars=550, archive_path=archive_path)
+    assert len(rendered_one) <= 550
+    assert "D-2: Superseded Choice [archived]" in rendered_one
+    assert "### D-1: First Active" in rendered_one
+    assert "Body one" in rendered_one
+    assert "Body two" not in rendered_one
+
+    # Tighter budget forces both superseded D-2 and oldest active D-1 to archive
+    rendered = render_decisions_md(decisions, max_chars=450, archive_path=archive_path)
+
+    assert len(rendered) <= 450
+    assert "D-2: Superseded Choice [archived]" in rendered
+    assert "D-1: First Active [archived]" in rendered
+    assert "### D-3: Replacement Choice (SUPERSEDES D-2)" in rendered
+    assert "### D-4: Newest Active" in rendered
+    assert "Body two" not in rendered
+    assert "Body one" not in rendered
+
+    assert archive_path.is_file()
+    archived_text = archive_path.read_text(encoding="utf-8")
+    assert "### D-1: First Active" in archived_text
+    assert "Body one" in archived_text
+    assert "### D-2: Superseded Choice" in archived_text
+    assert "Body two" in archived_text
+    assert "Body three" not in archived_text
+    assert "Body four" not in archived_text
+
+
+def test_render_manifest_md_drops_oldest_entries_from_index_zero() -> None:
+    entries = [
+        "r1_agy: .rika/artifacts/r1_agy.md",
+        "r1_codex: .rika/artifacts/r1_codex.md",
+        "r2_agy: .rika/artifacts/r2_agy.md",
+        "r2_claude: .rika/artifacts/r2_claude.md",
+    ]
+    full = render_manifest_md(entries, max_chars=1200)
+    assert all(entry in full for entry in entries)
+
+    trimmed = render_manifest_md(entries, max_chars=100)
+    assert len(trimmed) <= 100
+    assert "r1_agy" not in trimmed
+    assert "r1_codex" not in trimmed
+    assert "r2_claude: .rika/artifacts/r2_claude.md" in trimmed
+
+
+def test_init_blackboard_creates_layout_and_is_idempotent(tmp_path: Path) -> None:
+    rika_dir = init_blackboard(tmp_path)
+    assert rika_dir == tmp_path / ".rika"
+    assert (rika_dir / "state.sqlite").exists()
+    assert (rika_dir / "config.toml").exists()
+    assert (rika_dir / "BRIEF.md").exists()
+    assert (rika_dir / "DECISIONS.md").exists()
+    assert (rika_dir / "MANIFEST.md").exists()
+    for sub in ("archive", "deltas", "artifacts"):
+        assert (rika_dir / sub).is_dir()
+
+    gitignore_lines = (tmp_path / ".gitignore").read_text(encoding="utf-8").splitlines()
+    assert ".rika/" in gitignore_lines
+    assert ".worktrees/" in gitignore_lines
+    assert "*.sqlite*" in gitignore_lines
+
+    db = Database(rika_dir / "state.sqlite")
+    room = db.get_room("default")
+    assert room["phase"] == "INIT"
+    assert room["status"] == "IDLE"
+
+    # Second call preserves existing BRIEF.md, DECISIONS.md, MANIFEST.md, and config.toml
+    (rika_dir / "BRIEF.md").write_text("custom brief\n", encoding="utf-8")
+    (rika_dir / "DECISIONS.md").write_text("custom decisions\n", encoding="utf-8")
+    (rika_dir / "MANIFEST.md").write_text("custom manifest\n", encoding="utf-8")
+    (rika_dir / "config.toml").write_text("# custom\n", encoding="utf-8")
+
+    init_blackboard(tmp_path)
+    assert (rika_dir / "BRIEF.md").read_text(encoding="utf-8") == "custom brief\n"
+    assert (rika_dir / "DECISIONS.md").read_text(encoding="utf-8") == "custom decisions\n"
+    assert (rika_dir / "MANIFEST.md").read_text(encoding="utf-8") == "custom manifest\n"
+    assert (rika_dir / "config.toml").read_text(encoding="utf-8") == "# custom\n"
