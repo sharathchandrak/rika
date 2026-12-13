@@ -740,6 +740,53 @@ else:
         assert "conv-empty" not in turn_md
 
 
+def test_agy_headless_permission_denied_no_output_maps_to_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_agy = _write_fake_cli(
+        tmp_path,
+        "agy_perm_denied",
+        """
+import json, sys
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("agy 1.5.30")
+    sys.exit(0)
+if args == ["usage", "--json"]:
+    print(json.dumps({"status": "SUCCESS", "command": {"data": {"groups": []}}}))
+    sys.exit(0)
+
+_ = sys.stdin.buffer.read()
+print(json.dumps({"event": "init", "conversation_id": "conv-perm"}), flush=True)
+sys.stderr.write(
+    'jetski: no output produced — a tool required the "command" permission '
+    'that headless mode cannot prompt for, so it was auto-denied.\\n'
+)
+sys.stderr.flush()
+print(json.dumps({"event": "result", "result": {"conversation_id": "conv-perm", "status": "SUCCESS", "response": ""}}), flush=True)
+""",
+    )
+    _patch_fake_binary(monkeypatch, {"agy": fake_agy})
+
+    adapter = AgyAdapter("agy", AgentProfileConfig(adapter="agy"), default_cooldown_sec=300)
+    staging_dir = tmp_path / "staging"
+    res = asyncio.run(
+        adapter.run_turn(
+            "Analyze repo",
+            cwd=tmp_path,
+            staging_dir=staging_dir,
+            stream_log_path=tmp_path / "streams" / "perm.ndjson",
+            mode="READ_ONLY",
+        )
+    )
+    assert res.status == "ERROR"
+    assert res.artifact_path is None
+    assert "no output produced" in res.stderr_snippet
+    assert not (staging_dir / "agy_turn.md").exists()
+
+
 def test_get_adapter_and_missing_binary(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

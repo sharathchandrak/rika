@@ -95,11 +95,15 @@ class _AgyTurnParser:
             and output.exit_code == 0
         ):
             response_text = output.stdout.strip()
+        error_detail = self.result_error or ""
+        if not response_text.strip() and "no output produced" in output.stderr.lower():
+            is_error = True
+            error_detail = error_detail or output.stderr.strip()
         return ParsedTurnOutcome(
             cli_session_id=self.session_id,
             is_error=is_error,
             response_text=response_text,
-            error_detail=self.result_error or "",
+            error_detail=error_detail,
         )
 
 

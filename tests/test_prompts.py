@@ -384,3 +384,25 @@ def test_build_discussion_prompt_handles_none_delta_and_invalid_args() -> None:
             decisions_md="",
             manifest_md="",
         )
+
+
+def test_prompts_forbid_shell_commands_in_fresh_and_resumed() -> None:
+    fresh = build_discussion_prompt(
+        mode="COUNCIL",
+        round_no=1,
+        brief_md="BRIEF_TOKEN",
+        decisions_md="",
+        manifest_md="",
+        is_resumed=False,
+    )
+    resumed = build_discussion_prompt(
+        mode="CRITIQUE",
+        round_no=2,
+        brief_md="BRIEF_TOKEN",
+        decisions_md="",
+        manifest_md="MANIFEST_TOKEN",
+        delta_md="DELTA_TOKEN",
+        is_resumed=True,
+    )
+    assert "do NOT run shell/terminal commands" in fresh
+    assert "do NOT run shell/terminal commands" in resumed
