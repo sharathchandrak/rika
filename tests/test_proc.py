@@ -305,3 +305,123 @@ def test_run_subprocess_cancellation_kills_child_without_warnings(tmp_path: Path
     assert len(spawned_pids) == 1
     assert not psutil.pid_exists(spawned_pids[0])
 
+
+def test_terminate_posix_group_escalates_when_leader_exited_and_group_alive(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import signal
+    from types import SimpleNamespace
+    import rika.proc as proc_mod
+
+    calls: list[tuple[int, int]] = []
+    group_alive = True
+
+    def fake_killpg(pgid_arg: int, sig: int) -> None:
+        nonlocal group_alive
+        calls.append((pgid_arg, sig))
+        if sig == 0:
+            if not group_alive:
+                raise ProcessLookupError
+            return
+        if sig == 9:
+            group_alive = False
+
+    monkeypatch.setattr(os, "killpg", fake_killpg, raising=False)
+    monkeypatch.setattr(signal, "SIGKILL", 9, raising=False)
+    monkeypatch.setattr(proc_mod, "_POSIX_TERM_GRACE_SEC", 0.05)
+
+    async def _exercise() -> None:
+        wait_task: asyncio.Task[int] = asyncio.create_task(asyncio.sleep(0, result=0))
+        await wait_task
+        assert wait_task.done()
+
+        pipe_task: asyncio.Task[None] = asyncio.create_task(asyncio.sleep(10))
+        dummy_proc = SimpleNamespace(terminate=lambda: None, kill=lambda: None)
+        try:
+            await proc_mod._terminate_posix_group(
+                dummy_proc,  # type: ignore[arg-type]
+                4242,
+                wait_task,
+                [pipe_task],
+            )
+        finally:
+            pipe_task.cancel()
+            await asyncio.gather(pipe_task, return_exceptions=True)
+
+    asyncio.run(_exercise())
+
+    assert calls[0] == (4242, signal.SIGTERM)
+    assert (4242, 0) in calls
+    assert calls[-1] == (4242, 9)
+    assert group_alive is False
+
+
+def test_run_subprocess_posix_finally_kills_surviving_pgid_on_cancel_after_leader_exit(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import signal
+    import rika.proc as proc_mod
+
+    calls: list[tuple[int, int]] = []
+    group_alive = True
+
+    def fake_killpg(pgid_arg: int, sig: int) -> None:
+        nonlocal group_alive
+        calls.append((pgid_arg, sig))
+        if sig == 0:
+            if not group_alive:
+                raise ProcessLookupError
+            return
+        if sig == 9:
+            group_alive = False
+
+    class _FakeStream:
+        async def read(self, _n: int) -> bytes:
+            await asyncio.sleep(10)
+            return b""
+
+    class _FakeProc:
+        pid = 5150
+        returncode = 0
+        stdin = None
+        stdout = _FakeStream()
+        stderr = None
+
+        async def wait(self) -> int:
+            return 0
+
+    async def _fake_create_subprocess_exec(*_args: object, **_kwargs: object) -> _FakeProc:
+        return _FakeProc()
+
+    monkeypatch.setattr(proc_mod.sys, "platform", "linux")
+    monkeypatch.setattr(os, "killpg", fake_killpg, raising=False)
+    monkeypatch.setattr(os, "getpgid", lambda _pid: 5150, raising=False)
+    monkeypatch.setattr(signal, "SIGKILL", 9, raising=False)
+    monkeypatch.setattr(proc_mod, "_POSIX_TERM_GRACE_SEC", 0.05)
+    monkeypatch.setattr(proc_mod, "get_process_create_time", lambda _pid: 100.0)
+    monkeypatch.setattr(
+        proc_mod.asyncio, "create_subprocess_exec", _fake_create_subprocess_exec
+    )
+
+    async def _run_and_cancel() -> None:
+        task = asyncio.create_task(
+            run_subprocess(
+                ["fake-bin"],
+                stdin_text="",
+                cwd=tmp_path,
+                timeout_sec=10,
+            )
+        )
+        await asyncio.sleep(0.05)
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(_run_and_cancel())
+
+    assert (5150, signal.SIGTERM) in calls
+    assert (5150, 9) in calls
+    assert group_alive is False
+
+

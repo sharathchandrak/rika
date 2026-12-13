@@ -345,22 +345,86 @@ async def _drain_stream(
             on_line(line_buf.rstrip("\r"))
 
 
+def _is_posix_group_alive(pgid: int) -> bool:
+    """Return whether any process remains alive in POSIX process group `pgid`."""
+    if pgid <= 0:
+        return False
+    killpg = getattr(os, "killpg", None)
+    if killpg is None:
+        return False
+    try:
+        killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+def _kill_posix_group_sync(pgid: int, *, grace_sec: float = _POSIX_TERM_GRACE_SEC) -> None:
+    """Synchronously terminate a POSIX process group with SIGTERM -> grace -> SIGKILL."""
+    killpg = getattr(os, "killpg", None)
+    if killpg is None or pgid <= 0:
+        return
+
+    try:
+        killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+    deadline = time.monotonic() + max(0.0, grace_sec)
+    while _is_posix_group_alive(pgid) and time.monotonic() < deadline:
+        time.sleep(0.05)
+
+    if _is_posix_group_alive(pgid):
+        sigkill = getattr(signal, "SIGKILL", 9)
+        try:
+            killpg(pgid, sigkill)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+
+
 async def _terminate_posix_group(
     proc: asyncio.subprocess.Process,
     pgid: int | None,
     wait_task: asyncio.Task[int],
+    pending_tasks: list[asyncio.Task[Any]] | None = None,
 ) -> None:
     """Send SIGTERM -> grace -> SIGKILL to a POSIX process group."""
-    if pgid is not None and pgid > 0:
+    killpg = getattr(os, "killpg", None)
+    if pgid is not None and pgid > 0 and killpg is not None:
         try:
-            os.killpg(pgid, signal.SIGTERM)
+            killpg(pgid, signal.SIGTERM)
         except (ProcessLookupError, PermissionError, OSError):
             pass
-    else:
-        try:
-            proc.terminate()
-        except ProcessLookupError:
-            pass
+
+        tasks_to_watch = pending_tasks if pending_tasks is not None else [wait_task]
+        deadline = time.monotonic() + _POSIX_TERM_GRACE_SEC
+        while _is_posix_group_alive(pgid):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            step = min(0.05, remaining)
+            active = [task for task in tasks_to_watch if not task.done()]
+            if active:
+                await asyncio.wait(active, timeout=step)
+            else:
+                await asyncio.sleep(step)
+
+        if _is_posix_group_alive(pgid):
+            sigkill = getattr(signal, "SIGKILL", 9)
+            try:
+                killpg(pgid, sigkill)
+            except (ProcessLookupError, PermissionError, OSError):
+                pass
+        return
+
+    try:
+        proc.terminate()
+    except ProcessLookupError:
+        pass
 
     if not wait_task.done():
         try:
@@ -369,16 +433,10 @@ async def _terminate_posix_group(
             pass
 
     if not wait_task.done():
-        if pgid is not None and pgid > 0:
-            try:
-                os.killpg(pgid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError, OSError):
-                pass
-        else:
-            try:
-                proc.kill()
-            except ProcessLookupError:
-                pass
+        try:
+            proc.kill()
+        except ProcessLookupError:
+            pass
 
 
 async def _cancel_and_await_tasks(tasks: list[asyncio.Task[Any]]) -> None:
@@ -431,6 +489,7 @@ async def run_subprocess(
     stderr_buf = bytearray()
     tasks: list[asyncio.Task[Any]] = []
     timed_out = False
+    completed_cleanly = False
     exit_code: int | None = None
 
     try:
@@ -477,6 +536,7 @@ async def run_subprocess(
             for task in done:
                 task.result()
             exit_code = proc.returncode
+            completed_cleanly = True
         else:
             timed_out = True
             exit_code = None
@@ -484,17 +544,24 @@ async def run_subprocess(
                 _terminate_win32_tree(job_handle, proc.pid, create_time)
                 job_handle = None
             else:
-                await _terminate_posix_group(proc, pgid, wait_task)
+                await _terminate_posix_group(proc, pgid, wait_task, list(pending))
 
             await _cancel_and_await_tasks(list(pending))
     finally:
         try:
-            if proc is not None and proc.returncode is None:
+            if proc is not None and not completed_cleanly:
                 if sys.platform == "win32":
-                    _terminate_win32_tree(job_handle, proc.pid, create_time)
-                    job_handle = None
+                    if proc.returncode is None or job_handle is not None:
+                        _terminate_win32_tree(job_handle, proc.pid, create_time)
+                        job_handle = None
                 else:
-                    reap_process_tree(proc.pid, pgid, create_time)
+                    if proc.returncode is None:
+                        reap_process_tree(proc.pid, pgid, create_time)
+                    if pgid is not None and pgid > 0 and _is_posix_group_alive(pgid):
+                        _kill_posix_group_sync(
+                            pgid,
+                            grace_sec=0.0 if timed_out else _POSIX_TERM_GRACE_SEC,
+                        )
         finally:
             if sys.platform == "win32" and job_handle is not None:
                 _close_job_handle(job_handle, terminate=False)
