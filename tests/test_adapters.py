@@ -1,0 +1,651 @@
+"""Contract tests for verified CLI adapters (agy, codex, claude)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+import rika.config as rika_config
+from rika.adapters import (
+    AdapterHealth,
+    AgyAdapter,
+    BaseAdapter,
+    ClaudeAdapter,
+    CodexAdapter,
+    StreamEvent,
+    TurnResult,
+    classify_error,
+    get_adapter,
+)
+from rika.config import AgentProfileConfig
+
+
+def _write_fake_cli(tmp_path: Path, name: str, body: str) -> Path:
+    script_path = tmp_path / f"fake_{name}.py"
+    script_path.write_text(body, encoding="utf-8", newline="\n")
+    return script_path
+
+
+def _patch_fake_binary(
+    monkeypatch: pytest.MonkeyPatch,
+    mapping: dict[str, Path],
+) -> None:
+    def _fake_resolve(profile: AgentProfileConfig) -> list[str] | None:
+        script = mapping.get(profile.adapter)
+        if script is None:
+            return None
+        return [sys.executable, str(script)]
+
+    monkeypatch.setattr(rika_config, "resolve_binary", _fake_resolve)
+
+
+def test_agy_adapter_stream_json_stdin_turn_and_resume(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    capture_dir = tmp_path / "captured"
+    capture_dir.mkdir()
+    fake_agy = _write_fake_cli(
+        tmp_path,
+        "agy",
+        f"""
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("agy 1.5.30")
+    sys.exit(0)
+if args == ["usage", "--json"]:
+    print(json.dumps({{"status": "SUCCESS", "command": {{"name": "usage", "data": {{"groups": [{{"name": "default", "remaining_fraction": 0.9}}]}}}}}}))
+    sys.exit(0)
+
+turn_idx = 2 if "-r" in args else 1
+raw_stdin = sys.stdin.buffer.read()
+assert not raw_stdin.startswith(b"\\xef\\xbb\\xbf"), "stdin must not have UTF-8 BOM"
+stdin_text = raw_stdin.decode("utf-8")
+
+Path({repr(str(capture_dir))}).joinpath(f"argv_{{turn_idx}}.json").write_text(
+    json.dumps({{"args": args, "cwd": os.getcwd(), "stdin": stdin_text}}),
+    encoding="utf-8",
+)
+
+conv_id = "5397feab-b64f-4bb1-af7d-946723206f09"
+print(json.dumps({{"event": "init", "conversation_id": conv_id, "init": {{"cwd": os.getcwd(), "permission_mode": "request-review"}}}}), flush=True)
+print(json.dumps({{"event": "step_update", "step_update": {{"step_type": "agent_response", "state": "ACTIVE", "text_delta": f"Turn {{turn_idx}} token sk-secret123456"}}}}), flush=True)
+print(json.dumps({{"event": "result", "result": {{"conversation_id": conv_id, "status": "SUCCESS", "response": f"Turn {{turn_idx}} token sk-secret123456"}}}}), flush=True)
+""",
+    )
+    _patch_fake_binary(monkeypatch, {"agy": fake_agy})
+
+    profile = AgentProfileConfig(adapter="agy", enabled=True, binary="")
+    adapter = AgyAdapter("agy", profile, default_cooldown_sec=300)
+    assert isinstance(adapter, BaseAdapter)
+
+    health = asyncio.run(adapter.check_health())
+    assert isinstance(health, AdapterHealth)
+    assert health.agent_name == "agy"
+    assert health.found is True
+    assert health.version == "agy 1.5.30"
+    assert health.authenticated is True
+
+    work_dir = tmp_path / "repo"
+    work_dir.mkdir()
+    staging_dir = tmp_path / "staging"
+    stream_log_1 = tmp_path / "streams" / "r1_agy.ndjson"
+    events_1: list[StreamEvent] = []
+    spawns: list[tuple[int, int | None, float | None]] = []
+
+    res1 = asyncio.run(
+        adapter.run_turn(
+            "Propose design — α",
+            cwd=work_dir,
+            staging_dir=staging_dir,
+            stream_log_path=stream_log_1,
+            mode="READ_ONLY",
+            timeout_sec=60,
+            on_event=events_1.append,
+            on_spawn=lambda pid, pgid, ct: spawns.append((pid, pgid, ct)),
+        )
+    )
+    assert isinstance(res1, TurnResult)
+    assert res1.status == "OK"
+    assert res1.exit_code == 0
+    assert res1.cli_session_id == "5397feab-b64f-4bb1-af7d-946723206f09"
+    assert res1.artifact_path == str(staging_dir / "agy_turn.md")
+    assert len(spawns) == 1 and spawns[0][0] > 0
+
+    turn1_meta = json.loads((capture_dir / "argv_1.json").read_text(encoding="utf-8"))
+    args1 = turn1_meta["args"]
+    assert "--disable-slash-commands" not in args1
+    assert "--print=" in args1
+    assert ["--input-format", "stream-json"] == args1[args1.index("--input-format") : args1.index("--input-format") + 2]
+    assert ["--output-format", "stream-json"] == args1[args1.index("--output-format") : args1.index("--output-format") + 2]
+    assert ["--mode", "plan"] == args1[args1.index("--mode") : args1.index("--mode") + 2]
+    assert "--sandbox" in args1
+    assert ["--print-timeout", "60s"] == args1[args1.index("--print-timeout") : args1.index("--print-timeout") + 2]
+    assert "-r" not in args1
+
+    stdin_payload = json.loads(turn1_meta["stdin"].strip())
+    assert stdin_payload == {
+        "event": "user",
+        "message": {"role": "user", "content": "Propose design — α"},
+    }
+
+    turn_md = (staging_dir / "agy_turn.md").read_text(encoding="utf-8")
+    assert "sk-secret123456" not in turn_md
+    assert "[REDACTED]" in turn_md
+
+    assert stream_log_1.is_file()
+    log_lines = [json.loads(line) for line in stream_log_1.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert len(log_lines) == len(events_1)
+    assert all("sk-secret123456" not in json.dumps(line) for line in log_lines)
+    assert any(ev.kind == "stdout" and "[REDACTED]" in ev.text for ev in events_1)
+
+    # Turn 2: resume with session_id in WORKTREE_WRITE mode
+    stream_log_2 = tmp_path / "streams" / "r2_agy.ndjson"
+    (staging_dir / "agy_turn.md").unlink()
+    res2 = asyncio.run(
+        adapter.run_turn(
+            "Implement fix",
+            cwd=work_dir,
+            staging_dir=staging_dir,
+            stream_log_path=stream_log_2,
+            mode="WORKTREE_WRITE",
+            session_id=res1.cli_session_id,
+            timeout_sec=45,
+        )
+    )
+    assert res2.status == "OK"
+    assert res2.artifact_path is None
+    assert not (staging_dir / "agy_turn.md").exists()
+
+    turn2_meta = json.loads((capture_dir / "argv_2.json").read_text(encoding="utf-8"))
+    args2 = turn2_meta["args"]
+    assert ["--mode", "accept-edits"] == args2[args2.index("--mode") : args2.index("--mode") + 2]
+    assert "--sandbox" in args2
+    assert ["-r", "5397feab-b64f-4bb1-af7d-946723206f09"] == args2[args2.index("-r") : args2.index("-r") + 2]
+
+
+def test_codex_adapter_turn_and_resume_with_config_flags(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    capture_dir = tmp_path / "captured"
+    capture_dir.mkdir()
+    fake_codex = _write_fake_cli(
+        tmp_path,
+        "codex",
+        f"""
+import json, os, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("codex-cli 0.177.4")
+    sys.exit(0)
+if args == ["login", "status"]:
+    print("Logged in using ChatGPT")
+    sys.exit(0)
+
+is_resume = "resume" in args
+idx = 2 if is_resume else 1
+prompt_text = sys.stdin.buffer.read().decode("utf-8")
+
+if "FAIL_WRITE" in prompt_text:
+    out_idx = args.index("-o") + 1
+    Path(args[out_idx]).write_text("partial tainted output", encoding="utf-8")
+    print("fatal error", file=sys.stderr)
+    sys.exit(2)
+
+out_idx = args.index("-o") + 1
+Path(args[out_idx]).write_text(f"Final answer {{idx}} Authorization: Bearer topsecret999", encoding="utf-8")
+
+Path({repr(str(capture_dir))}).joinpath(f"turn_{{idx}}.json").write_text(
+    json.dumps({{"args": args, "cwd": os.getcwd(), "prompt": prompt_text}}),
+    encoding="utf-8",
+)
+
+thread_id = "01a26ed9-08d2-7932-a713-89b8594e9fda"
+print(json.dumps({{"type": "thread.started", "thread_id": thread_id}}), flush=True)
+print(json.dumps({{"type": "item.completed", "item": {{"id": "item_1", "type": "agent_message", "text": f"Final answer {{idx}} Authorization: Bearer topsecret999", "phase": "final_answer"}}}}), flush=True)
+print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 100, "output_tokens": 20}}}}), flush=True)
+""",
+    )
+    _patch_fake_binary(monkeypatch, {"codex": fake_codex})
+
+    profile = AgentProfileConfig(adapter="codex", enabled=True, binary="")
+    adapter = CodexAdapter("codex", profile, default_cooldown_sec=300)
+
+    health = asyncio.run(adapter.check_health())
+    assert health.found is True
+    assert health.version == "codex-cli 0.177.4"
+    assert health.authenticated is True
+
+    work_dir = tmp_path / "repo"
+    work_dir.mkdir()
+    staging_dir = tmp_path / "staging"
+
+    res1 = asyncio.run(
+        adapter.run_turn(
+            "Review architecture",
+            cwd=work_dir,
+            staging_dir=staging_dir,
+            stream_log_path=tmp_path / "streams" / "r1_codex.ndjson",
+            mode="READ_ONLY",
+            timeout_sec=90,
+        )
+    )
+    assert res1.status == "OK"
+    assert res1.cli_session_id == "01a26ed9-08d2-7932-a713-89b8594e9fda"
+    assert res1.artifact_path == str(staging_dir / "codex_turn.md")
+
+    turn1 = json.loads((capture_dir / "turn_1.json").read_text(encoding="utf-8"))
+    raw_out = staging_dir / "codex_raw.md"
+    assert turn1["args"] == [
+        "-a",
+        "never",
+        "exec",
+        "-s",
+        "read-only",
+        "--config",
+        'approval_policy="never"',
+        "--config",
+        'sandbox_mode="read-only"',
+        "-C",
+        str(work_dir),
+        "--color",
+        "never",
+        "--skip-git-repo-check",
+        "--json",
+        "-o",
+        str(raw_out),
+        "-",
+    ]
+    assert turn1["prompt"] == "Review architecture"
+    turn_md = (staging_dir / "codex_turn.md").read_text(encoding="utf-8")
+    assert "topsecret999" not in turn_md
+    assert "[REDACTED]" in turn_md
+
+    # Turn 2: resume in READ_ONLY
+    res2 = asyncio.run(
+        adapter.run_turn(
+            "Critique peer brief",
+            cwd=work_dir,
+            staging_dir=staging_dir,
+            stream_log_path=tmp_path / "streams" / "r2_codex.ndjson",
+            mode="READ_ONLY",
+            session_id=res1.cli_session_id,
+            timeout_sec=90,
+        )
+    )
+    assert res2.status == "OK"
+    turn2 = json.loads((capture_dir / "turn_2.json").read_text(encoding="utf-8"))
+    assert Path(turn2["cwd"]).resolve() == work_dir.resolve()
+    assert turn2["args"] == [
+        "exec",
+        "resume",
+        "01a26ed9-08d2-7932-a713-89b8594e9fda",
+        "--config",
+        'approval_policy="never"',
+        "--config",
+        'sandbox_mode="read-only"',
+        "--skip-git-repo-check",
+        "--json",
+        "-o",
+        str(raw_out),
+        "-",
+    ]
+
+    # Non-OK READ_ONLY turn must NOT publish codex_turn.md even if codex wrote codex_raw.md
+    (staging_dir / "codex_turn.md").unlink()
+    res_fail = asyncio.run(
+        adapter.run_turn(
+            "FAIL_WRITE",
+            cwd=work_dir,
+            staging_dir=staging_dir,
+            stream_log_path=tmp_path / "streams" / "r3_codex.ndjson",
+            mode="READ_ONLY",
+            timeout_sec=30,
+        )
+    )
+    assert res_fail.status == "ERROR"
+    assert res_fail.artifact_path is None
+    assert not (staging_dir / "codex_turn.md").exists()
+
+    # WORKTREE_WRITE uses workspace-write and returns artifact_path=None
+    res_wt = asyncio.run(
+        adapter.run_turn(
+            "Write code",
+            cwd=work_dir,
+            staging_dir=staging_dir,
+            stream_log_path=tmp_path / "streams" / "wt_codex.ndjson",
+            mode="WORKTREE_WRITE",
+            timeout_sec=30,
+        )
+    )
+    assert res_wt.status == "OK"
+    assert res_wt.artifact_path is None
+    assert not (staging_dir / "codex_turn.md").exists()
+    turn_wt = json.loads((capture_dir / "turn_1.json").read_text(encoding="utf-8"))
+    assert "workspace-write" in turn_wt["args"]
+    assert 'sandbox_mode="workspace-write"' in turn_wt["args"]
+
+
+def test_claude_adapter_auth_error_is_not_rate_limited(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_claude = _write_fake_cli(
+        tmp_path,
+        "claude_unauth",
+        """
+import json, sys
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("2.1.77 (Claude Code)")
+    sys.exit(0)
+if args == ["auth", "status"]:
+    print(json.dumps({"loggedIn": False, "authMethod": "none", "apiProvider": "firstParty"}))
+    sys.exit(0)
+
+print(json.dumps({
+    "type": "result",
+    "subtype": "success",
+    "is_error": True,
+    "result": "Not logged in · Please run /login",
+    "session_id": "11111111-2222-3333-4444-555555555555",
+}))
+sys.exit(1)
+""",
+    )
+    _patch_fake_binary(monkeypatch, {"claude": fake_claude})
+
+    profile = AgentProfileConfig(adapter="claude", enabled=True, binary="")
+    adapter = ClaudeAdapter("claude", profile, default_cooldown_sec=300)
+
+    health = asyncio.run(adapter.check_health())
+    assert health.found is True
+    assert health.version == "2.1.77 (Claude Code)"
+    assert health.authenticated is False
+
+    staging_dir = tmp_path / "staging"
+    res = asyncio.run(
+        adapter.run_turn(
+            "Hello",
+            cwd=tmp_path,
+            staging_dir=staging_dir,
+            stream_log_path=tmp_path / "streams" / "r1_claude.ndjson",
+            mode="READ_ONLY",
+            timeout_sec=30,
+        )
+    )
+    assert res.status == "ERROR"
+    assert res.cooldown_sec is None
+    assert res.artifact_path is None
+    assert not (staging_dir / "claude_turn.md").exists()
+    assert "Not logged in" in res.stderr_snippet
+
+
+def test_claude_adapter_ok_turn_resume_worktree_and_smoke(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    capture_dir = tmp_path / "captured"
+    capture_dir.mkdir()
+    fake_claude = _write_fake_cli(
+        tmp_path,
+        "claude_ok",
+        f"""
+import json, sys
+from pathlib import Path
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("2.1.77 (Claude Code)")
+    sys.exit(0)
+if args == ["auth", "status"]:
+    print(json.dumps({{"loggedIn": True, "authMethod": "oauth", "apiProvider": "firstParty"}}))
+    sys.exit(0)
+
+prompt = sys.stdin.buffer.read().decode("utf-8")
+turn_no = 2 if "-r" in args else 1
+Path({repr(str(capture_dir))}).joinpath(f"turn_{{turn_no}}.json").write_text(
+    json.dumps({{"args": args, "prompt": prompt}}),
+    encoding="utf-8",
+)
+print(json.dumps({{
+    "type": "result",
+    "subtype": "success",
+    "is_error": False,
+    "result": "OK" if prompt == "Reply with OK only." else f"Claude answer {{turn_no}}",
+    "session_id": "22222222-3333-4444-5555-666666666666",
+}}))
+""",
+    )
+    _patch_fake_binary(monkeypatch, {"claude": fake_claude})
+
+    profile = AgentProfileConfig(adapter="claude", enabled=True, binary="")
+    adapter = ClaudeAdapter("claude", profile, default_cooldown_sec=300)
+
+    health_smoke = asyncio.run(adapter.check_health(smoke=True))
+    assert health_smoke.found is True
+    assert health_smoke.authenticated is True
+    assert "smoke" in health_smoke.detail.lower()
+
+    staging_dir = tmp_path / "staging"
+    res1 = asyncio.run(
+        adapter.run_turn(
+            "Analyze design",
+            cwd=tmp_path,
+            staging_dir=staging_dir,
+            stream_log_path=tmp_path / "streams" / "r1_claude.ndjson",
+            mode="READ_ONLY",
+        )
+    )
+    assert res1.status == "OK"
+    assert res1.cli_session_id == "22222222-3333-4444-5555-666666666666"
+    assert res1.artifact_path == str(staging_dir / "claude_turn.md")
+    assert (staging_dir / "claude_turn.md").read_text(encoding="utf-8") == "Claude answer 1"
+
+    t1 = json.loads((capture_dir / "turn_1.json").read_text(encoding="utf-8"))
+    assert t1["args"] == [
+        "-p",
+        "--output-format",
+        "json",
+        "--permission-mode",
+        "dontAsk",
+        "--tools",
+        "Read,Glob,Grep",
+        "--disable-slash-commands",
+        "--strict-mcp-config",
+    ]
+
+    res2 = asyncio.run(
+        adapter.run_turn(
+            "Apply changes",
+            cwd=tmp_path,
+            staging_dir=staging_dir,
+            stream_log_path=tmp_path / "streams" / "wt_claude.ndjson",
+            mode="WORKTREE_WRITE",
+            session_id=res1.cli_session_id,
+        )
+    )
+    assert res2.status == "OK"
+    assert res2.artifact_path is None
+    t2 = json.loads((capture_dir / "turn_2.json").read_text(encoding="utf-8"))
+    assert t2["args"] == [
+        "-p",
+        "--output-format",
+        "json",
+        "--permission-mode",
+        "acceptEdits",
+        "--allowedTools",
+        "Bash,Edit,Write,Read,Glob,Grep",
+        "--disable-slash-commands",
+        "--strict-mcp-config",
+        "-r",
+        "22222222-3333-4444-5555-666666666666",
+    ]
+
+
+def test_rate_limit_timeout_redaction_and_ok_quota_text(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_agy = _write_fake_cli(
+        tmp_path,
+        "agy_rl",
+        """
+import json, sys, time
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("agy 1.5.30")
+    sys.exit(0)
+if args == ["usage", "--json"]:
+    print(json.dumps({"status": "SUCCESS"}))
+    sys.exit(0)
+
+payload = json.loads(sys.stdin.buffer.read().decode("utf-8"))
+prompt = payload["message"]["content"]
+
+if prompt == "RATE_LIMIT_RETRY":
+    print("Authorization: Bearer secret_abc_123 HTTP 429 quota exceeded retry_after: 45", file=sys.stderr)
+    sys.exit(1)
+if prompt == "RATE_LIMIT_DEFAULT":
+    print("Usage limit reached, too many requests", file=sys.stderr)
+    sys.exit(1)
+if prompt == "SLEEP_TIMEOUT":
+    time.sleep(10)
+    sys.exit(0)
+if prompt == "OK_MENTION_QUOTA":
+    print(json.dumps({"event": "init", "conversation_id": "conv-ok"}))
+    print(json.dumps({"event": "result", "result": {"conversation_id": "conv-ok", "status": "SUCCESS", "response": "We handle 429 quota limits gracefully."}}))
+    sys.exit(0)
+""",
+    )
+    _patch_fake_binary(monkeypatch, {"agy": fake_agy})
+
+    profile = AgentProfileConfig(adapter="agy", enabled=True, binary="")
+    adapter = AgyAdapter("agy", profile, default_cooldown_sec=300)
+    staging_dir = tmp_path / "staging"
+
+    res_rl = asyncio.run(
+        adapter.run_turn(
+            "RATE_LIMIT_RETRY",
+            cwd=tmp_path,
+            staging_dir=staging_dir,
+            stream_log_path=tmp_path / "streams" / "rl.ndjson",
+            mode="READ_ONLY",
+        )
+    )
+    assert res_rl.status == "RATE_LIMITED"
+    assert res_rl.cooldown_sec == 45
+    assert res_rl.artifact_path is None
+    assert "secret_abc_123" not in res_rl.stderr_snippet
+    assert "[REDACTED]" in res_rl.stderr_snippet
+    rl_log = (tmp_path / "streams" / "rl.ndjson").read_text(encoding="utf-8")
+    assert "secret_abc_123" not in rl_log
+    assert "[REDACTED]" in rl_log
+
+    res_rl_default = asyncio.run(
+        adapter.run_turn(
+            "RATE_LIMIT_DEFAULT",
+            cwd=tmp_path,
+            staging_dir=staging_dir,
+            stream_log_path=tmp_path / "streams" / "rl2.ndjson",
+            mode="READ_ONLY",
+        )
+    )
+    assert res_rl_default.status == "RATE_LIMITED"
+    assert res_rl_default.cooldown_sec == 300
+
+    res_timeout = asyncio.run(
+        adapter.run_turn(
+            "SLEEP_TIMEOUT",
+            cwd=tmp_path,
+            staging_dir=staging_dir,
+            stream_log_path=tmp_path / "streams" / "to.ndjson",
+            mode="READ_ONLY",
+            timeout_sec=1,
+        )
+    )
+    assert res_timeout.status == "TIMEOUT"
+    assert res_timeout.exit_code is None
+    assert res_timeout.artifact_path is None
+    assert not (staging_dir / "agy_turn.md").exists()
+
+    res_ok_quota = asyncio.run(
+        adapter.run_turn(
+            "OK_MENTION_QUOTA",
+            cwd=tmp_path,
+            staging_dir=staging_dir,
+            stream_log_path=tmp_path / "streams" / "ok_q.ndjson",
+            mode="READ_ONLY",
+        )
+    )
+    assert res_ok_quota.status == "OK"
+    assert res_ok_quota.cooldown_sec is None
+    assert res_ok_quota.artifact_path == str(staging_dir / "agy_turn.md")
+
+
+def test_classify_error_precedence_and_reset_timestamp() -> None:
+    # Auth error takes precedence over rate-limit keywords
+    status, cooldown = classify_error(
+        stdout_text="429 quota hint",
+        stderr_text="HTTP 401 unauthorized: Not logged in",
+        exit_code=1,
+        default_cooldown_sec=300,
+    )
+    assert status == "ERROR"
+    assert cooldown is None
+
+    # ISO reset timestamp far in future extracts positive seconds
+    status_ts, cooldown_ts = classify_error(
+        stdout_text="",
+        stderr_text='rate_limit exceeded, resets_at="2099-01-01T00:00:00Z"',
+        exit_code=1,
+        default_cooldown_sec=300,
+    )
+    assert status_ts == "RATE_LIMITED"
+    assert cooldown_ts is not None and cooldown_ts > 300
+
+
+def test_get_adapter_and_missing_binary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _patch_fake_binary(monkeypatch, {})
+
+    agy = get_adapter("agy", AgentProfileConfig(adapter="agy"), 120)
+    codex = get_adapter("codex_alt", AgentProfileConfig(adapter="codex"), 120)
+    claude = get_adapter("claude", AgentProfileConfig(adapter="claude"), 120)
+    assert isinstance(agy, AgyAdapter)
+    assert isinstance(codex, CodexAdapter)
+    assert isinstance(claude, ClaudeAdapter)
+
+    with pytest.raises(ValueError):
+        get_adapter("unknown", AgentProfileConfig(adapter="unknown"), 120)
+
+    health = asyncio.run(agy.check_health())
+    assert health.found is False
+    assert health.binary_path is None
+    assert health.authenticated is None
+
+    turn = asyncio.run(
+        codex.run_turn(
+            "hi",
+            cwd=tmp_path,
+            staging_dir=tmp_path / "staging",
+            stream_log_path=tmp_path / "stream.ndjson",
+            mode="READ_ONLY",
+        )
+    )
+    assert turn.status == "ERROR"
+    assert turn.artifact_path is None
