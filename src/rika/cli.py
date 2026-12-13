@@ -1,0 +1,277 @@
+"""Rika CLI entrypoint (`init`, `doctor`, `status`)."""
+
+from __future__ import annotations
+
+import asyncio
+import re
+import subprocess
+import tomllib
+from pathlib import Path
+
+import typer
+
+from rika.adapters import AdapterHealth, get_adapter
+from rika.blackboard import init_blackboard
+from rika.config import AgentProfileConfig, RikaConfig, load_config
+from rika.db import Database
+from rika.proc import reap_process_tree
+
+app = typer.Typer(
+    name="rika",
+    help="Rika — Deterministic multi-agent orchestration room.",
+    no_args_is_help=True,
+)
+
+
+def _load_optional_config(rika_dir: Path) -> RikaConfig:
+    config_path = rika_dir / "config.toml"
+    if config_path.is_file():
+        return load_config(rika_dir)
+    return RikaConfig()
+
+
+def _check_git_version() -> tuple[bool, str]:
+    try:
+        proc = subprocess.run(
+            ["git", "--version"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        return False, f"unavailable ({exc})"
+
+    output = (proc.stdout or proc.stderr).strip()
+    first_line = output.splitlines()[0].strip() if output else ""
+    if proc.returncode == 0 and first_line:
+        return True, first_line
+    detail = first_line or f"exit code {proc.returncode}"
+    return False, f"unavailable ({detail})"
+
+
+async def _probe_single_adapter(
+    name: str,
+    profile: AgentProfileConfig,
+    default_cooldown_sec: int,
+    smoke: bool,
+) -> tuple[str, AdapterHealth | None, str | None]:
+    try:
+        adapter = get_adapter(name, profile, default_cooldown_sec=default_cooldown_sec)
+    except ValueError as exc:
+        return name, None, str(exc)
+
+    try:
+        health = await adapter.check_health(smoke=smoke)
+    except OSError as exc:
+        return name, None, str(exc)
+    return name, health, None
+
+
+async def _probe_enabled_adapters(
+    cfg: RikaConfig,
+    smoke: bool,
+) -> dict[str, tuple[AdapterHealth | None, str | None]]:
+    tasks = [
+        _probe_single_adapter(
+            name=name,
+            profile=profile,
+            default_cooldown_sec=cfg.room.default_cooldown_sec,
+            smoke=smoke,
+        )
+        for name, profile in cfg.agents.items()
+        if profile.enabled
+    ]
+    if not tasks:
+        return {}
+    results = await asyncio.gather(*tasks)
+    return {name: (health, err) for name, health, err in results}
+
+
+def _smoke_failed(health: AdapterHealth | None, probe_error: str | None) -> bool:
+    if probe_error is not None:
+        return True
+    if health is None or not health.found:
+        return False
+    if health.authenticated is False:
+        return True
+    detail_lower = health.detail.lower()
+    if "smoke failed" in detail_lower or re.search(r"\berror\b", detail_lower):
+        return True
+    if "smoke=" in detail_lower and "smoke=ok" not in detail_lower:
+        return True
+    return False
+
+
+def _format_auth_state(authenticated: bool | None) -> str:
+    if authenticated is True:
+        return "auth=OK"
+    if authenticated is False:
+        return "auth=UNAUTHENTICATED"
+    return "auth=UNKNOWN"
+
+
+@app.command()
+def init() -> None:
+    """Initialize `.rika/` blackboard, config, `.gitignore`, and SQLite state."""
+    try:
+        rika_dir = init_blackboard(Path.cwd())
+    except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
+        typer.echo(f"Failed to initialize Rika room: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(f"Initialized Rika room at {rika_dir}")
+
+
+@app.command()
+def doctor(
+    smoke: bool = typer.Option(
+        False,
+        "--smoke",
+        help="Run a minimal read-only prompt check against found enabled adapters.",
+    ),
+) -> None:
+    """Verify git and configured agent CLI binaries without mutating room state."""
+    rika_dir = Path.cwd() / ".rika"
+    try:
+        cfg = _load_optional_config(rika_dir)
+    except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
+        typer.echo(f"Failed to load configuration: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    git_ok, git_detail = _check_git_version()
+    typer.echo(f"git: {'OK' if git_ok else 'MISSING/ERROR'} - {git_detail}")
+
+    probe_results = asyncio.run(_probe_enabled_adapters(cfg, smoke=smoke))
+
+    any_smoke_failed = False
+    typer.echo("agents:")
+    for name, profile in cfg.agents.items():
+        if not profile.enabled:
+            typer.echo(f"  {name}: DISABLED (adapter={profile.adapter})")
+            continue
+
+        health, probe_error = probe_results[name]
+        if probe_error is not None:
+            typer.echo(f"  {name}: ERROR - {probe_error}")
+            if smoke:
+                any_smoke_failed = True
+            continue
+
+        assert health is not None
+        if not health.found:
+            typer.echo(f"  {name}: MISSING - {health.detail}")
+            continue
+
+        version_str = health.version or "unknown"
+        auth_str = _format_auth_state(health.authenticated)
+        detail_suffix = f" ({health.detail})" if health.detail else ""
+        typer.echo(
+            f"  {name}: FOUND path={health.binary_path} version={version_str} {auth_str}{detail_suffix}"
+        )
+        if smoke and _smoke_failed(health, probe_error):
+            any_smoke_failed = True
+
+    if smoke and any_smoke_failed:
+        raise typer.Exit(code=1)
+
+
+@app.command()
+def status(
+    clear_cooldown: str | None = typer.Option(
+        None,
+        "--clear-cooldown",
+        help="Reset cooldown/error state for a specific agent name or 'all'.",
+    ),
+) -> None:
+    """Display room phase, latest round, active worktrees, and agent health."""
+    rika_dir = Path.cwd() / ".rika"
+    db_path = rika_dir / "state.sqlite"
+    if not db_path.is_file():
+        typer.echo(
+            "Rika room is not initialized (missing .rika/state.sqlite). Run 'rika init' first.",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    try:
+        cfg = _load_optional_config(rika_dir)
+    except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
+        typer.echo(f"Failed to load configuration: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    db = Database(db_path)
+    db.reconcile_startup_recovery(reap_process_tree)
+
+    try:
+        room = db.get_room()
+    except KeyError as exc:
+        typer.echo(f"Room state error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    health_rows = db.list_agent_health()
+    known_agents = set(cfg.agents.keys()) | {row["agent_name"] for row in health_rows}
+
+    if clear_cooldown is not None:
+        if clear_cooldown != "all" and clear_cooldown not in known_agents:
+            known_list = ", ".join(sorted(known_agents)) if known_agents else "none"
+            typer.echo(
+                f"Unknown agent '{clear_cooldown}'. Valid targets: all, {known_list}",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+
+        cleared_count = db.clear_cooldown(clear_cooldown)
+        typer.echo(
+            f"Cleared cooldown for '{clear_cooldown}' ({cleared_count} record(s) updated)."
+        )
+        health_rows = db.list_agent_health()
+
+    latest_round = db.get_latest_round()
+    worktrees = db.list_worktrees()
+    non_cleaned_worktrees = [wt for wt in worktrees if wt["status"] != "CLEANED"]
+
+    typer.echo(
+        f"Room: phase={room['phase']} status={room['status']} "
+        f"current_round={room['current_round']} decisions_rev={room['decisions_rev']}"
+    )
+
+    if latest_round is None:
+        typer.echo("Latest round: none")
+    else:
+        typer.echo(
+            f"Latest round: r{latest_round['round_no']} attempt={latest_round['attempt_no']} "
+            f"mode={latest_round['mode']} status={latest_round['status']} "
+            f"succeeded={latest_round['succeeded_count']}/{latest_round['quorum_required']}"
+        )
+
+    if not non_cleaned_worktrees:
+        typer.echo("Active worktrees: none")
+    else:
+        typer.echo("Active worktrees:")
+        for wt in non_cleaned_worktrees:
+            typer.echo(
+                f"  {wt['agent_name']}: status={wt['status']} "
+                f"branch={wt['branch_name']} path={wt['path']}"
+            )
+
+    health_by_name = {row["agent_name"]: row for row in health_rows}
+    ordered_agents = list(cfg.agents.keys()) + [
+        row["agent_name"]
+        for row in health_rows
+        if row["agent_name"] not in cfg.agents
+    ]
+
+    typer.echo("Agents:")
+    for name in ordered_agents:
+        row = health_by_name.get(name)
+        agent_status = row["status"] if row is not None else "READY"
+        parts = [f"  {name}: {agent_status}"]
+        profile = cfg.agents.get(name)
+        if profile is not None and not profile.enabled:
+            parts.append("(disabled)")
+        if row is not None and row.get("cooldown_until"):
+            parts.append(f"cooldown_until={row['cooldown_until']}")
+        if row is not None and row.get("last_error"):
+            parts.append(f"last_error={row['last_error']}")
+        typer.echo(" ".join(parts))

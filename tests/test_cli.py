@@ -1,0 +1,365 @@
+"""Tests for the Rika CLI entrypoint (`init`, `doctor`, `status`)."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+
+import pytest
+from typer.testing import CliRunner
+
+import rika.config as rika_config
+from rika.adapters.base import AdapterHealth
+from rika.cli import app
+from rika.config import AgentProfileConfig
+from rika.db import Database
+
+
+def _patch_fake_health(
+    monkeypatch: pytest.MonkeyPatch,
+    outcomes: dict[str, AdapterHealth | Exception],
+) -> list[str]:
+    """Patch `rika.cli.get_adapter` to return deterministic health probes."""
+    called: list[str] = []
+
+    class _FakeAdapter:
+        def __init__(self, name: str) -> None:
+            self._name = name
+
+        async def check_health(self, smoke: bool = False) -> AdapterHealth:
+            del smoke
+            called.append(self._name)
+            outcome = outcomes[self._name]
+            if isinstance(outcome, Exception):
+                raise outcome
+            return outcome
+
+    def _fake_get_adapter(
+        name: str,
+        profile: AgentProfileConfig,
+        default_cooldown_sec: int = 300,
+    ) -> _FakeAdapter:
+        del profile, default_cooldown_sec
+        return _FakeAdapter(name)
+
+    import rika.cli as rika_cli
+
+    monkeypatch.setattr(rika_cli, "get_adapter", _fake_get_adapter)
+    return called
+
+
+def test_doctor_works_before_init_without_creating_rika_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(rika_config, "resolve_binary", lambda _profile: None)
+
+    res = CliRunner().invoke(app, ["doctor"])
+    assert res.exit_code == 0
+    assert not (tmp_path / ".rika").exists()
+
+
+def test_doctor_handles_git_and_adapter_oserror_cleanly(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    def _raise_perm(*args, **kwargs):
+        raise PermissionError("sandbox denied")
+
+    monkeypatch.setattr(subprocess, "run", _raise_perm)
+    _patch_fake_health(
+        monkeypatch,
+        {
+            "agy": PermissionError("cannot spawn agy"),
+            "codex": AdapterHealth(
+                agent_name="codex",
+                found=True,
+                binary_path="/usr/bin/codex",
+                version="codex 1.0",
+                authenticated=False,
+                detail="not logged in",
+            ),
+            "claude": AdapterHealth(
+                agent_name="claude",
+                found=False,
+                binary_path=None,
+                version=None,
+                authenticated=None,
+                detail="Executable not found for adapter 'claude'",
+            ),
+        },
+    )
+
+    res = CliRunner().invoke(app, ["doctor"])
+    assert res.exit_code == 0
+    assert not (tmp_path / ".rika").exists()
+    assert "git" in res.output.lower()
+    assert "codex" in res.output.lower()
+
+
+def test_doctor_smoke_fails_when_found_enabled_adapter_fails(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _patch_fake_health(
+        monkeypatch,
+        {
+            "agy": AdapterHealth(
+                agent_name="agy",
+                found=True,
+                binary_path="/usr/bin/agy",
+                version="agy 1.5",
+                authenticated=True,
+                detail="smoke=OK",
+            ),
+            "codex": AdapterHealth(
+                agent_name="codex",
+                found=True,
+                binary_path="/usr/bin/codex",
+                version="codex 1.0",
+                authenticated=True,
+                detail="logged in; smoke=ERROR: timed out",
+            ),
+            "claude": AdapterHealth(
+                agent_name="claude",
+                found=False,
+                binary_path=None,
+                version=None,
+                authenticated=None,
+                detail="Executable not found for adapter 'claude'",
+            ),
+        },
+    )
+
+    res = CliRunner().invoke(app, ["doctor", "--smoke"])
+    assert res.exit_code == 1
+    assert not (tmp_path / ".rika").exists()
+
+
+def test_doctor_smoke_fails_when_found_adapter_unauthenticated(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _patch_fake_health(
+        monkeypatch,
+        {
+            "agy": AdapterHealth(
+                agent_name="agy",
+                found=True,
+                binary_path="/usr/bin/agy",
+                version="agy 1.5",
+                authenticated=False,
+                detail="not logged in",
+            ),
+            "codex": AdapterHealth(
+                agent_name="codex",
+                found=False,
+                binary_path=None,
+                version=None,
+                authenticated=None,
+                detail="not found",
+            ),
+            "claude": AdapterHealth(
+                agent_name="claude",
+                found=False,
+                binary_path=None,
+                version=None,
+                authenticated=None,
+                detail="not found",
+            ),
+        },
+    )
+
+    res = CliRunner().invoke(app, ["doctor", "--smoke"])
+    assert res.exit_code == 1
+
+
+def test_doctor_smoke_passes_and_skips_disabled_profiles(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    assert runner.invoke(app, ["init"]).exit_code == 0
+
+    config_path = tmp_path / ".rika" / "config.toml"
+    config_text = config_path.read_text(encoding="utf-8")
+    config_text = config_text.replace(
+        '[agents.claude]\nadapter = "claude"\nenabled = true',
+        '[agents.claude]\nadapter = "claude"\nenabled = false',
+    )
+    config_path.write_text(config_text, encoding="utf-8")
+
+    called = _patch_fake_health(
+        monkeypatch,
+        {
+            "agy": AdapterHealth(
+                agent_name="agy",
+                found=True,
+                binary_path="/usr/bin/agy",
+                version="agy 1.5",
+                authenticated=True,
+                detail="smoke=OK",
+            ),
+            "codex": AdapterHealth(
+                agent_name="codex",
+                found=False,
+                binary_path=None,
+                version=None,
+                authenticated=None,
+                detail="not found",
+            ),
+            "claude": AdapterHealth(
+                agent_name="claude",
+                found=True,
+                binary_path="/usr/bin/claude",
+                version="claude 1.0",
+                authenticated=False,
+                detail="should be skipped",
+            ),
+        },
+    )
+
+    res = runner.invoke(app, ["doctor", "--smoke"])
+    assert res.exit_code == 0
+    assert "claude" not in called
+    assert "DISABLED" in res.output
+
+
+def test_status_before_init_exits_nonzero(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    res = CliRunner().invoke(app, ["status"])
+    assert res.exit_code != 0
+
+
+def test_init_idempotent_and_status_and_clear_cooldown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    assert runner.invoke(app, ["init"]).exit_code == 0
+    assert (tmp_path / ".rika" / "state.sqlite").exists()
+
+    # Second init is idempotent and preserves DB state.
+    db = Database(tmp_path / ".rika" / "state.sqlite")
+    db.set_agent_health(
+        "codex",
+        "RATE_LIMITED",
+        cooldown_until="2099-01-01T00:00:00Z",
+        last_error="429 too many requests",
+    )
+    db.set_agent_health(
+        "claude",
+        "ERROR",
+        cooldown_until=None,
+        last_error="auth failed",
+    )
+    assert runner.invoke(app, ["init"]).exit_code == 0
+
+    with db._write_tx() as conn:
+        conn.execute(
+            """
+            INSERT INTO rounds (
+                room_id, round_no, attempt_no, mode, status,
+                quorum_required, succeeded_count, started_at, finished_at
+            ) VALUES ('default', 1, 1, 'COUNCIL', 'COMPLETED', 2, 3, '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO worktrees (
+                room_id, run_id, agent_name, branch_name, path, base_commit, status, created_at
+            ) VALUES ('default', 'run-1', 'agy', 'rika/run-1/agy', '/tmp/wt/agy', 'abc123', 'PASSED', '2026-01-01T00:02:00Z')
+            """
+        )
+
+    res = runner.invoke(app, ["status"])
+    assert res.exit_code == 0
+    assert "INIT" in res.output
+    assert "RATE_LIMITED" in res.output
+    assert "2099-01-01T00:00:00Z" in res.output
+    assert "429 too many requests" in res.output
+    assert "COUNCIL" in res.output
+    assert "rika/run-1/agy" in res.output
+
+    res_clear_one = runner.invoke(app, ["status", "--clear-cooldown", "codex"])
+    assert res_clear_one.exit_code == 0
+    assert db.get_agent_health("codex")["status"] == "READY"
+    assert db.get_agent_health("claude")["status"] == "ERROR"
+
+    res_clear_all = runner.invoke(app, ["status", "--clear-cooldown", "all"])
+    assert res_clear_all.exit_code == 0
+    assert db.get_agent_health("claude")["status"] == "READY"
+
+    res_unknown = runner.invoke(app, ["status", "--clear-cooldown", "nonexistent"])
+    assert res_unknown.exit_code == 1
+
+    # Agents present in agent_health (even if not in config.toml) are valid clear-cooldown targets.
+    db.set_agent_health(
+        "legacy_agent",
+        "RATE_LIMITED",
+        cooldown_until="2099-01-01T00:00:00Z",
+        last_error="429",
+    )
+    res_legacy = runner.invoke(app, ["status", "--clear-cooldown", "legacy_agent"])
+    assert res_legacy.exit_code == 0
+    assert db.get_agent_health("legacy_agent")["status"] == "READY"
+
+
+def test_status_runs_reconcile_startup_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    assert runner.invoke(app, ["init"]).exit_code == 0
+
+    db = Database(tmp_path / ".rika" / "state.sqlite")
+    with db._write_tx() as conn:
+        conn.execute("UPDATE rooms SET phase = 'COUNCIL', status = 'RUNNING', current_round = 1 WHERE id = 'default'")
+        conn.execute(
+            """
+            INSERT INTO leases (
+                room_id, lease_token, owner_pid, owner_create_time,
+                command, acquired_at, heartbeat_at, expires_at
+            ) VALUES ('default', 'stale-tok', 999999, 1.0, 'council', '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z', '2020-01-01T00:01:00Z')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO rounds (
+                room_id, round_no, attempt_no, mode, status,
+                quorum_required, succeeded_count, started_at
+            ) VALUES ('default', 1, 1, 'COUNCIL', 'RUNNING', 2, 0, '2026-01-01T00:00:00Z')
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO worktrees (
+                room_id, run_id, agent_name, branch_name, path, base_commit, status, created_at
+            ) VALUES ('default', 'run-crash', 'codex', 'rika/run-crash/codex', '/tmp/wt/codex', 'abc123', 'ACTIVE', '2026-01-01T00:00:00Z')
+            """
+        )
+
+    res = runner.invoke(app, ["status"])
+    assert res.exit_code == 0
+
+    room = db.get_room()
+    assert room["status"] == "IDLE"
+    latest_round = db.get_latest_round()
+    assert latest_round is not None
+    assert latest_round["status"] == "FAILED"
+    worktrees = db.list_worktrees()
+    assert worktrees[0]["status"] == "ERROR"
+    with db.connect() as conn:
+        lease = conn.execute("SELECT * FROM leases WHERE room_id = 'default'").fetchone()
+        assert lease is None
