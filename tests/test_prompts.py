@@ -424,3 +424,11 @@ def test_build_bakeoff_prompt_includes_decisions_spec_and_no_commit_rule() -> No
     )
     assert "Spec Addendum" not in no_addendum and "(empty)" in no_addendum
 
+
+def test_build_bakeoff_prompt_forbids_verification_shell_commands() -> None:
+    prompt = build_bakeoff_prompt(brief_md="BRIEF_X", decisions_md="DECISION_Y")
+    assert "Do NOT run shell/terminal commands" in prompt
+    assert "bootstrap_cmd" in prompt and "lint_cmd" in prompt and "test_cmd" in prompt
+    assert "file read/edit tools" in prompt
+
+

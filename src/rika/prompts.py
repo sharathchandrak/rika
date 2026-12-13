@@ -245,6 +245,7 @@ You are implementing the approved design inside an isolated git worktree assigne
 
 - Do NOT run `git commit`, create tags, or switch branches (`git checkout` / `git switch`).
 - Do NOT create, modify, or delete anything inside `.rika/` (only Rika updates blackboard state).
+- Do NOT run shell/terminal commands to inspect the repo, install packages, or run tests/linters — Rika runs `bootstrap_cmd`, `lint_cmd`, and `test_cmd` automatically after your turn. Use direct file read/edit tools exclusively if your CLI provides them (only fall back to minimal file-write commands if your CLI has no native file-edit tools).
 - Leave all your changes in the worktree working tree so Rika can capture a clean diff and run verification commands."""
 
 

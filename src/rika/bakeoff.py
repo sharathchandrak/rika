@@ -876,7 +876,7 @@ async def _run_candidate(
         db.update_worktree_result(
             candidate.worktree_id,
             "ERROR",
-            turn_res.exit_code,
+            None,
             summary,
             lease_token=lease_token,
         )
@@ -886,7 +886,7 @@ async def _run_candidate(
             branch_name=candidate.branch_name,
             worktree_path=candidate.worktree_path,
             status="ERROR",
-            check_exit_code=turn_res.exit_code,
+            check_exit_code=None,
             diff_path=None,
             check_summary=summary,
         )

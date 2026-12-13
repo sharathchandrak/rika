@@ -1145,3 +1145,42 @@ print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response":
     assert "REAL_GIT_DIAGNOSTIC" in detail
 
 
+def test_bakeoff_turn_error_clears_check_exit_code(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, _ = _prepare_locked_git_repo(tmp_path, monkeypatch)
+    db = Database(repo / ".rika" / "state.sqlite")
+
+    # Simulate agy headless permission denial: exit code 0 + "jetski: no output produced" on stderr
+    fake_agy_perm_denied = _write_script(
+        tmp_path,
+        "fake_agy_perm_denied",
+        """
+import json, sys
+print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": ""}}), flush=True)
+sys.stderr.write("jetski: no output produced — command permission auto-denied\\n")
+sys.exit(0)
+""",
+    )
+    _patch_fake_binaries(monkeypatch, {"agy": fake_agy_perm_denied})
+    _update_config(
+        repo,
+        {
+            '[agents.codex]\nadapter = "codex"\nenabled = true': '[agents.codex]\nadapter = "codex"\nenabled = false',
+            '[agents.claude]\nadapter = "claude"\nenabled = true': '[agents.claude]\nadapter = "claude"\nenabled = false',
+        },
+    )
+
+    summary = run_bakeoff(repo)
+    assert len(summary.results) == 1
+    res = summary.results[0]
+    assert res.status == "ERROR"
+    assert res.diff_path is None
+    assert res.check_exit_code is None
+    row = db.get_worktree(res.worktree_id)
+    assert row is not None and row["status"] == "ERROR"
+    assert row["check_exit_code"] is None
+
+
+
