@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 import tomllib
@@ -91,31 +92,42 @@ def _brief_reply(
     )
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_ESCAPE_RE.sub("", text)
+
+
 def test_wave2_cli_help_and_no_inverse_boolean_flags() -> None:
     runner = CliRunner()
 
     council_help = runner.invoke(app, ["council", "--help"])
     assert council_help.exit_code == 0
-    assert "--allow-partial" in council_help.output
-    assert "--no-allow-partial" not in council_help.output
+    council_out = _strip_ansi(council_help.output)
+    assert "--allow-partial" in council_out
+    assert "--no-allow-partial" not in council_out
 
     critique_help = runner.invoke(app, ["critique", "--help"])
     assert critique_help.exit_code == 0
-    assert "--fresh" in critique_help.output
-    assert "--allow-partial" in critique_help.output
-    assert "--no-fresh" not in critique_help.output
-    assert "--no-allow-partial" not in critique_help.output
+    critique_out = _strip_ansi(critique_help.output)
+    assert "--fresh" in critique_out
+    assert "--allow-partial" in critique_out
+    assert "--no-fresh" not in critique_out
+    assert "--no-allow-partial" not in critique_out
 
     retry_help = runner.invoke(app, ["retry", "--help"])
     assert retry_help.exit_code == 0
-    assert "--force" in retry_help.output
-    assert "--no-force" not in retry_help.output
+    retry_out = _strip_ansi(retry_help.output)
+    assert "--force" in retry_out
+    assert "--no-force" not in retry_out
 
     lock_help = runner.invoke(app, ["lock", "--help"])
     assert lock_help.exit_code == 0
+    lock_out = _strip_ansi(lock_help.output)
     for flag in ("--title", "--body", "--supersedes", "--edit"):
-        assert flag in lock_help.output
-    assert "--no-edit" not in lock_help.output
+        assert flag in lock_out
+    assert "--no-edit" not in lock_out
 
     # Confirm Typer rejects --no-* flags rather than silently accepting them
     for args in (

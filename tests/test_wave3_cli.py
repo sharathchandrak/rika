@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -89,22 +90,32 @@ def _brief_reply(position: str, choice: str) -> str:
     )
 
 
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_ESCAPE_RE.sub("", text)
+
+
 def test_wave3_cli_help_flags_and_no_inverse_flags() -> None:
     runner = CliRunner()
 
     bakeoff_help = runner.invoke(app, ["bakeoff", "--help"])
     assert bakeoff_help.exit_code == 0, bakeoff_help.output
-    assert "--allow-dirty" in bakeoff_help.output
-    assert "--no-allow-dirty" not in bakeoff_help.output
+    bakeoff_out = _strip_ansi(bakeoff_help.output)
+    assert "--allow-dirty" in bakeoff_out
+    assert "--no-allow-dirty" not in bakeoff_out
 
     clean_help = runner.invoke(app, ["clean", "--help"])
     assert clean_help.exit_code == 0, clean_help.output
-    assert "--all" in clean_help.output
-    assert "--no-all" not in clean_help.output
+    clean_out = _strip_ansi(clean_help.output)
+    assert "--all" in clean_out
+    assert "--no-all" not in clean_out
 
     ui_help = runner.invoke(app, ["ui", "--help"])
     assert ui_help.exit_code == 0, ui_help.output
-    assert "--port" in ui_help.output
+    ui_out = _strip_ansi(ui_help.output)
+    assert "--port" in ui_out
 
     for args in (
         ["bakeoff", "--no-allow-dirty"],
