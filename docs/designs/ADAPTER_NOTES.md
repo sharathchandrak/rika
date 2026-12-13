@@ -47,6 +47,7 @@ Verified via `C:\Python314\python.exe` `ctypes` spike spawning `cmd.exe /c pytho
 - **Session Resume (Verified Live):** `-r <conversation_id>` resumed `5397feab-b64f-4bb1-af7d-946723206f09` cleanly (`num_turns: 2`, `cache_read_tokens: 20888`, `EXIT=0`).
 - **Modes & Caveats:**
   - `READ_ONLY`: `--mode plan --sandbox` (leaves `permission_mode: "request-review"`, paired with Rika's pre/post working-tree SHA-256 cleanliness guard).
+  - **Headless `"command"` Tool Auto-Denial (Verified Live in Wave 2 Dogfood):** Under `--print="" --mode plan --sandbox`, if `agy` attempts to run a shell command, headless mode auto-denies it and emits `stderr`: `jetski: no output produced — a tool required the "command" permission that headless mode cannot prompt for, so it was auto-denied...`, while still returning `result.status: "SUCCESS"` and `response: ""` (`EXIT=0`). Rika guards against this in two layers: (1) `prompts.py` explicitly forbids shell/terminal commands during `READ_ONLY` rounds, and (2) `AgyAdapter` maps empty response + `"no output produced"` in `stderr` to `TurnResult.status = "ERROR"`.
   - `WORKTREE_WRITE`: `--mode accept-edits --sandbox` (or `--dangerously-skip-permissions` only if explicitly enabled by config; `NEEDS_SPIKE` in Wave 3 bake-off tests).
 
 ### `codex` (`codex-cli 0.177.4`)

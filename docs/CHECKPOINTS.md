@@ -17,13 +17,13 @@
 - [x] `docs/superpowers/plans/2026-12-13-wave2-blind-council.md` drafted and audited via `egm-implementation-readiness` (0 🔴 Blockers)
 
 ### Wave 2 — Blind Council Loop (`council`, `critique`, `lock`, `retry`)
-- [ ] Parallel read-only `council` + out-of-tree staging barrier + atomic publish
-- [ ] `critique` with adaptive session resume, watermark deltas, and Cold Critic late-joiner handling
-- [ ] `lock` (CLI flags + `--edit` temp-file workflow) + phase compaction
-- [ ] `/egm:egm-drift-report docs/designs/` + code review completed
+- [x] Parallel read-only `council` + out-of-tree staging barrier + atomic publish (`132 passed in 88.94s`, `-W error`, 0 warnings)
+- [x] `critique` with adaptive session resume, watermark deltas, and Cold Critic late-joiner handling
+- [x] `lock` (CLI flags + `--edit` temp-file workflow) + phase compaction (`archive/decisions_archive.md`)
+- [x] `/egm:egm-drift-report docs/designs/` (`docs/designs/2026-12-13_WAVE2_DRIFT_REPORT.md`, 0 Blockers, 0 Majors), whole-branch `pro` code review + scoped fix re-review (`5bb7190`), SonarQube MCP check (`search_my_sonarqube_projects` confirmed `rika` is not yet onboarded — fallback recorded per `AGENTS.md`), and Wave 3 plan (`docs/superpowers/plans/2026-12-13-wave3-bakeoff-and-ui.md`) audited via `egm-implementation-readiness` (0 🔴 Blockers, 0 🟡 Majors)
 
 ### Mandatory Dogfood Gate (Wave 2 → Wave 3)
-- [ ] Real-world CLI dogfood session (`rika init` → `doctor` → `council` → `critique` → `lock`) executed and verified before finalizing Wave 3 `rika ui` plan
+- [x] Real-world CLI dogfood session (`rika init` → `doctor` → `council` → `critique` → `lock`) executed and verified against live `agy` (`1.5.30`) + `codex` (`0.177.4`) (`claude` unauthenticated degraded gracefully to `PARTIAL_OK`); initial dogfood exposed `agy` headless `"command"` permission auto-denial emitting `jetski: no output produced` with empty response + `EXIT=0`, resolved in `9998640` and re-verified clean on `dogfood_repo_v2` before finalizing Wave 3 `rika ui` plan
 
 ### Wave 3 — Parallel Bake-Off & Thin Local Web UI (`bakeoff`, `clean`, `ui`)
 - [ ] Out-of-tree `git worktree` bake-off + orchestrator-owned `bootstrap`/`test`/`lint` runner + `rika clean`
@@ -40,3 +40,4 @@
 | 2026-12-13 | Wave 0 (Spec Audit) | In-session EGM Review | 6 🔴 Blockers in initial v1 spec; follow-up audit caught `agent_health`, `active_processes`, `round_deltas` retry, `rika ui` XSS/CSP | Revised to Rev 1.1 in `docs/designs/RIKA_ARCHITECTURE_SPEC.md`; verified 0 🔴 Blockers |
 | 2026-12-13 | Wave 0 (CLI Spike & Plan) | `ADAPTER_NOTES.md` & Readiness Audit | `claude` currently `loggedIn: false`; `agy --disable-slash-commands` disables `--mode plan` | Documented in `ADAPTER_NOTES.md`; Wave 1 plan passed `egm-implementation-readiness` (0 🔴 Blockers) |
 | 2026-12-13 | Wave 1 (Core Engine & Adapters) | `docs/designs/2026-12-13_WAVE1_DRIFT_REPORT.md` | 4 Major drift items resolved in `e96199f` (`status` turn counts, Codex `_raw.md` cleanup, `.ps1` shims, `clear_cooldown` lease fencing); additive `AdapterHealth.smoke_ok: bool \| None = None` kept for `--smoke` safety | Keep `AdapterHealth.smoke_ok` (backwards-compatible) or reflect in Spec Rev 1.2 if desired; Wave 1 verified 74/74 passing (`-W error`) |
+| 2026-12-13 | Wave 2 (Blind Council, Dogfood & Plan) | `docs/designs/2026-12-13_WAVE2_DRIFT_REPORT.md` | 0 Blockers, 0 Majors; resolved Wave 1 `log_event`, per-round/attempt staging, and `TIMEOUT` health persistence nits; 6 minor nits documented; live dogfood fixed `agy` headless permission-denied empty turns (`9998640`) | Wave 2 verified 132/132 passing (`-W error`); Wave 3 plan `docs/superpowers/plans/2026-12-13-wave3-bakeoff-and-ui.md` passed `egm-implementation-readiness` (0 🔴 Blockers) |
