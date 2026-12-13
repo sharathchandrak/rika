@@ -528,13 +528,43 @@ async def run_subprocess(
         wait_task = asyncio.create_task(proc.wait())
         tasks = [stdin_task, stdout_task, stderr_task, wait_task]
 
-        done, pending = await asyncio.wait(
-            tasks,
-            timeout=max(0.0, timeout_sec),
-        )
-        if not pending:
+        deadline = time.monotonic() + max(0.0, timeout_sec)
+        pending_set: set[asyncio.Task[Any]] = set(tasks)
+        first_exc: BaseException | None = None
+        while pending_set:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0.0:
+                break
+            done, pending_set = await asyncio.wait(
+                pending_set,
+                timeout=remaining,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if not done:
+                break
             for task in done:
-                task.result()
+                if task.cancelled():
+                    continue
+                exc = task.exception()
+                if exc is not None and first_exc is None:
+                    first_exc = exc
+            if first_exc is not None:
+                break
+
+        if first_exc is not None:
+            if sys.platform == "win32":
+                _terminate_win32_tree(job_handle, proc.pid, create_time)
+                job_handle = None
+            else:
+                await _terminate_posix_group(proc, pgid, wait_task, list(pending_set))
+            for task in pending_set:
+                if not task.done():
+                    task.cancel()
+            if pending_set:
+                await asyncio.gather(*pending_set, return_exceptions=True)
+            raise first_exc
+
+        if not pending_set:
             exit_code = proc.returncode
             completed_cleanly = True
         else:
@@ -544,9 +574,9 @@ async def run_subprocess(
                 _terminate_win32_tree(job_handle, proc.pid, create_time)
                 job_handle = None
             else:
-                await _terminate_posix_group(proc, pgid, wait_task, list(pending))
+                await _terminate_posix_group(proc, pgid, wait_task, list(pending_set))
 
-            await _cancel_and_await_tasks(list(pending))
+            await _cancel_and_await_tasks(list(pending_set))
     finally:
         try:
             if proc is not None and not completed_cleanly:

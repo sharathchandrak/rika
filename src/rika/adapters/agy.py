@@ -18,6 +18,7 @@ class _AgyTurnParser:
         self.result_status: str | None = None
         self.result_response: str | None = None
         self.result_error: str | None = None
+        self._saw_structured_event: bool = False
 
     def on_stdout_line(
         self, line: str
@@ -32,6 +33,8 @@ class _AgyTurnParser:
 
         if not isinstance(obj, dict):
             return [("stdout", line)]
+
+        self._saw_structured_event = True
 
         ev = obj.get("event")
         if ev == "init":
@@ -84,7 +87,13 @@ class _AgyTurnParser:
             if self.result_response is not None
             else "".join(self.deltas)
         )
-        if not response_text and not is_error and output.exit_code == 0:
+        if (
+            not self._saw_structured_event
+            and self.result_response is None
+            and not self.deltas
+            and not is_error
+            and output.exit_code == 0
+        ):
             response_text = output.stdout.strip()
         return ParsedTurnOutcome(
             cli_session_id=self.session_id,
@@ -114,11 +123,10 @@ class AgyAdapter(CliAdapterBase):
         if isinstance(data, dict):
             status = str(data.get("status") or "").upper()
             if status == "SUCCESS":
-                groups = (
-                    data.get("command", {}).get("data", {}).get("groups", [])
-                    if isinstance(data.get("command"), dict)
-                    else []
-                )
+                cmd = data.get("command")
+                cmd_data = cmd.get("data") if isinstance(cmd, dict) else None
+                raw_groups = cmd_data.get("groups") if isinstance(cmd_data, dict) else None
+                groups = raw_groups if isinstance(raw_groups, list) else []
                 return (True, f"usage status=SUCCESS ({len(groups)} groups)")
             err = data.get("error") or output.stderr or output.stdout
             return (False, redact_secrets(str(err).strip() or f"status={status}"))

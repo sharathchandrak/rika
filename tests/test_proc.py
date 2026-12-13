@@ -425,3 +425,40 @@ def test_run_subprocess_posix_finally_kills_surviving_pgid_on_cancel_after_leade
     assert group_alive is False
 
 
+def test_run_subprocess_callback_exception_raises_immediately_and_kills_child(
+    tmp_path: Path,
+) -> None:
+    import time
+
+    spawned_pids: list[int] = []
+
+    def _raising_stdout(_line: str) -> None:
+        raise RuntimeError("boom")
+
+    code = "import time; print('ready', flush=True); time.sleep(30)"
+    start = time.monotonic()
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always", ResourceWarning)
+        with pytest.raises(RuntimeError, match="boom"):
+            asyncio.run(
+                run_subprocess(
+                    [sys.executable, "-c", code],
+                    stdin_text="",
+                    cwd=tmp_path,
+                    timeout_sec=10,
+                    on_stdout_line=_raising_stdout,
+                    on_spawn=lambda pid, _pgid, _ct: spawned_pids.append(pid),
+                )
+            )
+        gc.collect()
+
+    elapsed = time.monotonic() - start
+    assert elapsed < 3.0, f"Expected immediate failure, took {elapsed:.2f}s"
+    assert len(spawned_pids) == 1
+    assert not psutil.pid_exists(spawned_pids[0])
+    resource_warnings = [w for w in caught if issubclass(w.category, ResourceWarning)]
+    assert resource_warnings == [], [str(w.message) for w in resource_warnings]
+
+
+

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 import subprocess
 import tomllib
 from pathlib import Path
@@ -95,11 +94,15 @@ def _smoke_failed(health: AdapterHealth | None, probe_error: str | None) -> bool
         return False
     if health.authenticated is False:
         return True
+    if health.smoke_ok is not None:
+        return not health.smoke_ok
     detail_lower = health.detail.lower()
-    if "smoke failed" in detail_lower or re.search(r"\berror\b", detail_lower):
+    if "smoke failed" in detail_lower:
         return True
-    if "smoke=" in detail_lower and "smoke=ok" not in detail_lower:
-        return True
+    for segment in detail_lower.split(";"):
+        segment = segment.strip()
+        if segment.startswith("smoke="):
+            return segment != "smoke=ok"
     return False
 
 

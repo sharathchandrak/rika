@@ -231,6 +231,80 @@ def test_doctor_smoke_passes_and_skips_disabled_profiles(
     assert "DISABLED" in res.output
 
 
+def test_doctor_smoke_ignores_error_word_in_auth_detail_and_uses_smoke_ok(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _patch_fake_health(
+        monkeypatch,
+        {
+            "agy": AdapterHealth(
+                agent_name="agy",
+                found=True,
+                binary_path="/usr/bin/agy",
+                version="agy 1.5",
+                authenticated=True,
+                detail="0 errors; smoke=OK",
+                smoke_ok=True,
+            ),
+            "codex": AdapterHealth(
+                agent_name="codex",
+                found=True,
+                binary_path="/usr/bin/codex",
+                version="codex 1.0",
+                authenticated=True,
+                detail="no error reported; smoke=OK",
+                smoke_ok=None,
+            ),
+            "claude": AdapterHealth(
+                agent_name="claude",
+                found=False,
+                binary_path=None,
+                version=None,
+                authenticated=None,
+                detail="not found",
+            ),
+        },
+    )
+
+    res = CliRunner().invoke(app, ["doctor", "--smoke"])
+    assert res.exit_code == 0
+
+    _patch_fake_health(
+        monkeypatch,
+        {
+            "agy": AdapterHealth(
+                agent_name="agy",
+                found=True,
+                binary_path="/usr/bin/agy",
+                version="agy 1.5",
+                authenticated=True,
+                detail="auth=OK",
+                smoke_ok=False,
+            ),
+            "codex": AdapterHealth(
+                agent_name="codex",
+                found=False,
+                binary_path=None,
+                version=None,
+                authenticated=None,
+                detail="not found",
+            ),
+            "claude": AdapterHealth(
+                agent_name="claude",
+                found=False,
+                binary_path=None,
+                version=None,
+                authenticated=None,
+                detail="not found",
+            ),
+        },
+    )
+    res_fail = CliRunner().invoke(app, ["doctor", "--smoke"])
+    assert res_fail.exit_code == 1
+
+
 def test_status_before_init_exits_nonzero(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

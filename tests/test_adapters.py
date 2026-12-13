@@ -616,6 +616,98 @@ def test_classify_error_precedence_and_reset_timestamp() -> None:
     assert status_ts == "RATE_LIMITED"
     assert cooldown_ts is not None and cooldown_ts > 300
 
+    # ISO timestamp on retry_after / reset_after must not parse year as seconds
+    for key in ("retry_after", "reset_after"):
+        s_iso, cd_iso = classify_error(
+            stdout_text="",
+            stderr_text=f'rate_limit exceeded, "{key}": "2099-01-01T00:00:00Z"',
+            exit_code=1,
+            default_cooldown_sec=300,
+        )
+        assert s_iso == "RATE_LIMITED"
+        assert cd_iso is not None and cd_iso > 1_000_000
+
+    # authentication_error and unauthenticated take precedence over 429
+    for auth_msg in ("429 authentication_error: invalid token", "429 unauthenticated request"):
+        s_auth, cd_auth = classify_error(
+            stdout_text="",
+            stderr_text=auth_msg,
+            exit_code=1,
+            default_cooldown_sec=300,
+        )
+        assert s_auth == "ERROR"
+        assert cd_auth is None
+
+
+def test_agy_empty_structured_response_and_null_usage_fields(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rika.proc import RunOutput
+
+    fake_agy = _write_fake_cli(
+        tmp_path,
+        "agy_empty",
+        """
+import json, sys
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("agy 1.5.30")
+    sys.exit(0)
+if args == ["usage", "--json"]:
+    print(json.dumps({"status": "SUCCESS", "command": {"data": None}}))
+    sys.exit(0)
+
+prompt = json.loads(sys.stdin.buffer.read().decode("utf-8"))["message"]["content"]
+print(json.dumps({"event": "init", "conversation_id": "conv-empty"}), flush=True)
+if prompt == "EMPTY_STRING":
+    print(json.dumps({"event": "result", "result": {"conversation_id": "conv-empty", "status": "SUCCESS", "response": ""}}), flush=True)
+else:
+    print(json.dumps({"event": "result", "result": {"conversation_id": "conv-empty", "status": "SUCCESS"}}), flush=True)
+""",
+    )
+    _patch_fake_binary(monkeypatch, {"agy": fake_agy})
+
+    profile = AgentProfileConfig(adapter="agy", enabled=True, binary="")
+    adapter = AgyAdapter("agy", profile, default_cooldown_sec=300)
+
+    health = asyncio.run(adapter.check_health())
+    assert health.authenticated is True
+    assert health.detail == "usage status=SUCCESS (0 groups)"
+
+    null_groups_auth = adapter.parse_auth_status(
+        RunOutput(
+            exit_code=0,
+            timed_out=False,
+            stdout=json.dumps({"status": "SUCCESS", "command": {"data": {"groups": None}}}),
+            stderr="",
+            duration_ms=1,
+            pid=1,
+            pgid=None,
+        )
+    )
+    assert null_groups_auth == (True, "usage status=SUCCESS (0 groups)")
+
+    staging_dir = tmp_path / "staging"
+    for idx, prompt in enumerate(("EMPTY_STRING", "OMITTED_RESPONSE"), start=1):
+        res = asyncio.run(
+            adapter.run_turn(
+                prompt,
+                cwd=tmp_path,
+                staging_dir=staging_dir,
+                stream_log_path=tmp_path / "streams" / f"empty_{idx}.ndjson",
+                mode="READ_ONLY",
+            )
+        )
+        assert res.status == "OK"
+        assert res.exit_code == 0
+        assert res.artifact_path == str(staging_dir / "agy_turn.md")
+        turn_md = (staging_dir / "agy_turn.md").read_text(encoding="utf-8")
+        assert turn_md == ""
+        assert "{" not in turn_md
+        assert "conv-empty" not in turn_md
+
 
 def test_get_adapter_and_missing_binary(
     tmp_path: Path,

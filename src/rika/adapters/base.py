@@ -26,7 +26,8 @@ _STDERR_SNIPPET_MAX_CHARS = 500
 
 _AUTH_ERROR_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?i)not logged in"),
-    re.compile(r"(?i)\bauthentication\b"),
+    re.compile(r"(?i)authentication"),
+    re.compile(r"(?i)\bunauthenticated\b"),
     re.compile(r"(?i)\bunauthorized\b"),
     re.compile(r"\b401\b"),
 )
@@ -47,6 +48,7 @@ _RATE_LIMIT_PATTERNS: tuple[re.Pattern[str], ...] = (
 _RETRY_AFTER_RE = re.compile(
     r'(?i)(?:"?(?:retry[_-]?after|retryAfter|reset_after|resetAfter)"?\s*[:=]\s*"?|\b(?:retry|try again)\s+in\s+)'
     r"(\d+(?:\.\d+)?)\s*(ms|milliseconds?|s|sec|seconds?|m|min|minutes?|h|hr|hours?)?"
+    r"(?![-\w:/]|\.\d)"
 )
 
 _ISO_TIMESTAMP_RE = re.compile(
@@ -63,6 +65,7 @@ class AdapterHealth(BaseModel):
     version: str | None
     authenticated: bool | None
     detail: str
+    smoke_ok: bool | None = None
 
 
 class StreamEvent(BaseModel):
@@ -299,6 +302,7 @@ class CliAdapterBase:
         if auth_detail:
             details.append(auth_detail)
 
+        smoke_ok: bool | None = None
         if smoke and authenticated is not False:
             with tempfile.TemporaryDirectory(prefix=f"rika_smoke_{self.agent_name}_") as tmp_dir:
                 smoke_root = Path(tmp_dir)
@@ -313,12 +317,14 @@ class CliAdapterBase:
             if smoke_res.status == "OK":
                 if authenticated is None:
                     authenticated = True
+                smoke_ok = True
                 details.append("smoke=OK")
             else:
                 if smoke_res.status == "ERROR" and any(
                     pattern.search(smoke_res.stderr_snippet) for pattern in _AUTH_ERROR_PATTERNS
                 ):
                     authenticated = False
+                smoke_ok = False
                 details.append(f"smoke={smoke_res.status}: {smoke_res.stderr_snippet}")
 
         return AdapterHealth(
@@ -328,6 +334,7 @@ class CliAdapterBase:
             version=version,
             authenticated=authenticated,
             detail="; ".join(details),
+            smoke_ok=smoke_ok,
         )
 
     async def run_turn(

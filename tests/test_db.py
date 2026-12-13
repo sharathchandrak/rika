@@ -38,6 +38,32 @@ def test_pragmas_wal_and_foreign_keys(tmp_path: Path) -> None:
             )
 
 
+def test_pragmas_set_busy_timeout_before_wal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    executed: list[str] = []
+    orig_connect = sqlite3.connect
+
+    class _RecordingConnection(sqlite3.Connection):
+        def execute(self, sql: str, parameters: object = (), /) -> sqlite3.Cursor:
+            executed.append(sql)
+            return super().execute(sql, parameters)
+
+    def _wrapped_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+        kwargs["factory"] = _RecordingConnection
+        return orig_connect(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(sqlite3, "connect", _wrapped_connect)
+    db = Database(tmp_path / "state.sqlite")
+    with db.connect():
+        pass
+
+    busy_idx = executed.index("PRAGMA busy_timeout=5000")
+    wal_idx = executed.index("PRAGMA journal_mode=WAL")
+    assert busy_idx < wal_idx
+
+
 def test_schema_and_default_room(tmp_path: Path) -> None:
     db = _setup_db(tmp_path)
     db.ensure_default_room()  # idempotent
