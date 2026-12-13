@@ -63,6 +63,20 @@ def test_static_ui_assets_exist_follow_csp_and_forbid_unsafe_dom() -> None:
         assert sse_event in js, f"Missing SSE event handler in app.js: {sse_event}"
 
 
+def test_hidden_utility_rule_follows_all_display_declarations() -> None:
+    css = (STATIC_DIR / "styles.css").read_text(encoding="utf-8")
+    hidden_match = re.search(r"\.hidden\s*\{\s*display\s*:\s*none\s*;\s*\}", css)
+    assert hidden_match is not None, "Missing .hidden { display: none; } rule"
+
+    # No selector declared after .hidden may specify a `display:` property that
+    # could override `.hidden` at equal specificity (e.g. `.stack-list`).
+    trailing_css = css[hidden_match.end() :]
+    assert not re.search(r"\bdisplay\s*:", trailing_css), (
+        "Found `display:` declaration after `.hidden` rule in styles.css"
+    )
+    assert ".stack-list" in css[: hidden_match.start()]
+
+
 def test_static_ui_served_over_authenticated_asgi(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
