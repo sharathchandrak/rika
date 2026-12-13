@@ -1,0 +1,883 @@
+"""SQLite WAL state engine, room leases, health tracking, and crash recovery."""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import uuid
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+import psutil
+
+UTC_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
+
+_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS rooms (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        phase TEXT NOT NULL CHECK (phase IN ('INIT', 'COUNCIL', 'CRITIQUE', 'LOCKED', 'BAKEOFF')),
+        status TEXT NOT NULL CHECK (status IN ('IDLE', 'RUNNING', 'ERROR')),
+        current_round INTEGER NOT NULL DEFAULT 0,
+        decisions_rev INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS leases (
+        room_id TEXT PRIMARY KEY REFERENCES rooms(id),
+        lease_token TEXT NOT NULL,
+        owner_pid INTEGER NOT NULL,
+        owner_create_time REAL,
+        command TEXT NOT NULL,
+        acquired_at TEXT NOT NULL,
+        heartbeat_at TEXT NOT NULL,
+        expires_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS active_processes (
+        pid INTEGER PRIMARY KEY,
+        pgid INTEGER,
+        process_create_time REAL,
+        executable TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        room_id TEXT NOT NULL REFERENCES rooms(id),
+        round_no INTEGER,
+        agent_name TEXT NOT NULL,
+        command TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS agent_health (
+        room_id TEXT NOT NULL REFERENCES rooms(id),
+        agent_name TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('READY', 'RATE_LIMITED', 'ERROR')),
+        cooldown_until TEXT,
+        last_error TEXT,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (room_id, agent_name)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS agent_sessions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        room_id TEXT NOT NULL REFERENCES rooms(id),
+        agent_name TEXT NOT NULL,
+        cli_session_id TEXT,
+        last_seen_seq INTEGER NOT NULL DEFAULT 0,
+        turn_count INTEGER NOT NULL DEFAULT 0,
+        decisions_rev INTEGER NOT NULL DEFAULT 0,
+        cwd TEXT NOT NULL,
+        last_turn_status TEXT,
+        last_turn_at TEXT,
+        is_active INTEGER NOT NULL DEFAULT 1,
+        archived_at TEXT
+    )
+    """,
+    """
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_sessions_active
+        ON agent_sessions (room_id, agent_name)
+        WHERE is_active = 1
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS rounds (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        room_id TEXT NOT NULL REFERENCES rooms(id),
+        round_no INTEGER NOT NULL,
+        attempt_no INTEGER NOT NULL DEFAULT 1,
+        mode TEXT NOT NULL CHECK (mode IN ('COUNCIL', 'CRITIQUE')),
+        status TEXT NOT NULL CHECK (status IN ('RUNNING', 'PARTIAL_OK', 'COMPLETED', 'QUORUM_NOT_MET', 'FAILED')),
+        quorum_required INTEGER NOT NULL,
+        succeeded_count INTEGER NOT NULL DEFAULT 0,
+        started_at TEXT NOT NULL,
+        finished_at TEXT,
+        UNIQUE (room_id, round_no)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS round_deltas (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        room_id TEXT NOT NULL REFERENCES rooms(id),
+        round_no INTEGER NOT NULL,
+        attempt_no INTEGER NOT NULL DEFAULT 1,
+        delta_path TEXT NOT NULL,
+        content_md TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        UNIQUE (room_id, round_no, attempt_no)
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        room_id TEXT NOT NULL REFERENCES rooms(id),
+        round_no INTEGER NOT NULL,
+        author TEXT NOT NULL,
+        type TEXT NOT NULL CHECK (type IN (
+            'TURN_OK', 'TURN_RATE_LIMITED', 'TURN_TIMEOUT', 'TURN_ERROR',
+            'COOLDOWN_SKIPPED', 'SCHEMA_WARNING', 'ROUND_COMPILED',
+            'DECISION_LOCKED', 'BAKEOFF_CHECK'
+        )),
+        summary_md TEXT,
+        artifact_path TEXT,
+        exit_code INTEGER,
+        duration_ms INTEGER,
+        created_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS decisions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        room_id TEXT NOT NULL REFERENCES rooms(id),
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        supersedes_id INTEGER REFERENCES decisions(id),
+        locked_at TEXT NOT NULL
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS worktrees (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        room_id TEXT NOT NULL REFERENCES rooms(id),
+        run_id TEXT NOT NULL,
+        agent_name TEXT NOT NULL,
+        branch_name TEXT NOT NULL,
+        path TEXT NOT NULL,
+        base_commit TEXT NOT NULL,
+        status TEXT NOT NULL CHECK (status IN ('ACTIVE', 'PASSED', 'FAILED', 'ERROR', 'CLEANED')),
+        check_exit_code INTEGER,
+        check_summary TEXT,
+        created_at TEXT NOT NULL,
+        cleaned_at TEXT
+    )
+    """,
+)
+
+
+class LeaseError(RuntimeError):
+    """Raised when a room lease cannot be acquired, renewed, released, or verified."""
+
+
+def _utc_now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _normalize_utc(dt: datetime | None) -> datetime:
+    if dt is None:
+        return _utc_now()
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _format_utc(dt: datetime) -> str:
+    return _normalize_utc(dt).strftime(UTC_FORMAT)
+
+
+def _parse_utc(value: str) -> datetime:
+    normalized = f"{value[:-1]}+00:00" if value.endswith("Z") else value
+    parsed = datetime.fromisoformat(normalized)
+    return _normalize_utc(parsed)
+
+
+def _get_process_create_time(pid: int) -> float | None:
+    try:
+        return float(psutil.Process(pid).create_time())
+    except (psutil.NoSuchProcess, psutil.AccessDenied, OSError):
+        return None
+
+
+def _is_process_alive(pid: int, expected_create_time: float | None) -> bool:
+    if pid <= 0 or not psutil.pid_exists(pid):
+        return False
+    if expected_create_time is None:
+        return True
+    actual_create_time = _get_process_create_time(pid)
+    if actual_create_time is None:
+        return False
+    return abs(actual_create_time - expected_create_time) < 1.0
+
+
+def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {key: row[key] for key in row.keys()}
+
+
+class Database:
+    """SQLite WAL state engine for a Rika orchestration room."""
+
+    def __init__(self, db_path: Path) -> None:
+        """Initialize the database wrapper for `db_path`."""
+        self.db_path = Path(db_path)
+
+    @contextmanager
+    def connect(self) -> Iterator[sqlite3.Connection]:
+        """Open a WAL-configured SQLite connection and close it on exit."""
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        conn = sqlite3.connect(self.db_path, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA journal_mode=WAL")
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("PRAGMA synchronous=NORMAL")
+            conn.execute("PRAGMA foreign_keys=ON")
+            yield conn
+        finally:
+            conn.close()
+
+    @contextmanager
+    def _write_tx(
+        self,
+        lease_token: str | None = None,
+        room_id: str = "default",
+    ) -> Iterator[sqlite3.Connection]:
+        """Run a `BEGIN IMMEDIATE` write transaction with optional lease fencing."""
+        with self.connect() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
+                if lease_token is not None:
+                    self.assert_lease_held(conn, lease_token, room_id=room_id)
+                yield conn
+            except BaseException:
+                if conn.in_transaction:
+                    conn.execute("ROLLBACK")
+                raise
+            else:
+                if conn.in_transaction:
+                    conn.execute("COMMIT")
+
+    def init_schema(self) -> None:
+        """Create all tables and indexes idempotently."""
+        with self._write_tx() as conn:
+            for statement in _SCHEMA_STATEMENTS:
+                conn.execute(statement)
+
+    def ensure_default_room(self) -> None:
+        """Insert the default room row if it does not already exist."""
+        now_str = _format_utc(_utc_now())
+        with self._write_tx() as conn:
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO rooms (
+                    id, name, phase, status, current_round, decisions_rev, created_at, updated_at
+                ) VALUES ('default', 'default', 'INIT', 'IDLE', 0, 0, ?, ?)
+                """,
+                (now_str, now_str),
+            )
+
+    def get_room(self, room_id: str = "default") -> dict[str, Any]:
+        """Return the room row as a dict, raising `KeyError` if missing."""
+        with self.connect() as conn:
+            row = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
+        if row is None:
+            raise KeyError(f"Room not found: {room_id}")
+        return _row_to_dict(row)
+
+    def assert_lease_held(
+        self,
+        conn: sqlite3.Connection,
+        lease_token: str,
+        room_id: str = "default",
+    ) -> None:
+        """Verify `lease_token` matches an active, unexpired lease for `room_id`."""
+        row = conn.execute(
+            "SELECT lease_token, expires_at FROM leases WHERE room_id = ?",
+            (room_id,),
+        ).fetchone()
+        if row is None:
+            raise LeaseError(f"No active lease for room '{room_id}'")
+        if row["lease_token"] != lease_token:
+            raise LeaseError(f"Invalid or stale lease token for room '{room_id}'")
+        if _parse_utc(row["expires_at"]) <= _utc_now():
+            raise LeaseError(f"Lease expired for room '{room_id}'")
+
+    def acquire_lease(
+        self,
+        command: str,
+        owner_pid: int,
+        owner_create_time: float | None,
+        ttl_sec: int = 60,
+        room_id: str = "default",
+    ) -> str:
+        """Acquire the room mutex lease, reclaiming stale dead/expired leases."""
+        now = _utc_now()
+        now_str = _format_utc(now)
+        expires_str = _format_utc(now + timedelta(seconds=ttl_sec))
+        lease_token = uuid.uuid4().hex
+
+        with self._write_tx() as conn:
+            existing = conn.execute(
+                "SELECT owner_pid, owner_create_time, command, expires_at FROM leases WHERE room_id = ?",
+                (room_id,),
+            ).fetchone()
+            if existing is not None:
+                is_unexpired = _parse_utc(existing["expires_at"]) > now
+                is_alive = _is_process_alive(
+                    int(existing["owner_pid"]), existing["owner_create_time"]
+                )
+                if is_unexpired and is_alive:
+                    raise LeaseError(
+                        f"Room '{room_id}' is already leased by PID {existing['owner_pid']} "
+                        f"({existing['command']}) until {existing['expires_at']}"
+                    )
+
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO leases (
+                    room_id, lease_token, owner_pid, owner_create_time,
+                    command, acquired_at, heartbeat_at, expires_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    room_id,
+                    lease_token,
+                    owner_pid,
+                    owner_create_time,
+                    command,
+                    now_str,
+                    now_str,
+                    expires_str,
+                ),
+            )
+        return lease_token
+
+    def renew_lease(
+        self,
+        lease_token: str,
+        ttl_sec: int = 60,
+        room_id: str = "default",
+    ) -> None:
+        """Extend the heartbeat and expiry of an active held lease."""
+        now = _utc_now()
+        now_str = _format_utc(now)
+        expires_str = _format_utc(now + timedelta(seconds=ttl_sec))
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            conn.execute(
+                "UPDATE leases SET heartbeat_at = ?, expires_at = ? WHERE room_id = ? AND lease_token = ?",
+                (now_str, expires_str, room_id, lease_token),
+            )
+
+    def release_lease(self, lease_token: str, room_id: str = "default") -> None:
+        """Release the room lease if owned by `lease_token`."""
+        with self._write_tx() as conn:
+            row = conn.execute(
+                "SELECT lease_token FROM leases WHERE room_id = ?",
+                (room_id,),
+            ).fetchone()
+            if row is None or row["lease_token"] != lease_token:
+                raise LeaseError(f"Lease token not held for room '{room_id}'")
+            conn.execute(
+                "DELETE FROM leases WHERE room_id = ? AND lease_token = ?",
+                (room_id, lease_token),
+            )
+
+    def register_process(
+        self,
+        pid: int,
+        pgid: int | None,
+        create_time: float | None,
+        executable: str,
+        agent_name: str,
+        command: str,
+        round_no: int | None = None,
+        lease_token: str | None = None,
+        room_id: str = "default",
+    ) -> None:
+        """Record an active subprocess in `active_processes`."""
+        started_at = _format_utc(_utc_now())
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO active_processes (
+                    pid, pgid, process_create_time, executable, started_at,
+                    room_id, round_no, agent_name, command
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    pid,
+                    pgid,
+                    create_time,
+                    executable,
+                    started_at,
+                    room_id,
+                    round_no,
+                    agent_name,
+                    command,
+                ),
+            )
+
+    def unregister_process(
+        self,
+        pid: int,
+        lease_token: str | None = None,
+        room_id: str = "default",
+    ) -> None:
+        """Remove a finished subprocess from `active_processes`."""
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            conn.execute(
+                "DELETE FROM active_processes WHERE pid = ? AND room_id = ?",
+                (pid, room_id),
+            )
+
+    def set_agent_health(
+        self,
+        agent_name: str,
+        status: str,
+        cooldown_until: str | None = None,
+        last_error: str | None = None,
+        lease_token: str | None = None,
+        room_id: str = "default",
+    ) -> None:
+        """Upsert an agent's health and cooldown state."""
+        updated_at = _format_utc(_utc_now())
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            conn.execute(
+                """
+                INSERT INTO agent_health (
+                    room_id, agent_name, status, cooldown_until, last_error, updated_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(room_id, agent_name) DO UPDATE SET
+                    status = excluded.status,
+                    cooldown_until = excluded.cooldown_until,
+                    last_error = excluded.last_error,
+                    updated_at = excluded.updated_at
+                """,
+                (room_id, agent_name, status, cooldown_until, last_error, updated_at),
+            )
+
+    def _reset_expired_health_rows(
+        self,
+        conn: sqlite3.Connection,
+        room_id: str,
+        now: datetime,
+        agent_name: str | None = None,
+    ) -> None:
+        """Reset any `agent_health` rows whose `cooldown_until <= now` to READY."""
+        query = (
+            "SELECT agent_name, cooldown_until FROM agent_health "
+            "WHERE room_id = ? AND cooldown_until IS NOT NULL"
+        )
+        params: tuple[Any, ...] = (room_id,)
+        if agent_name is not None:
+            query += " AND agent_name = ?"
+            params = (room_id, agent_name)
+
+        expired_agents = [
+            row["agent_name"]
+            for row in conn.execute(query, params).fetchall()
+            if _parse_utc(row["cooldown_until"]) <= now
+        ]
+        if not expired_agents:
+            return
+
+        now_str = _format_utc(now)
+        for name in expired_agents:
+            conn.execute(
+                """
+                UPDATE agent_health
+                SET status = 'READY', cooldown_until = NULL, last_error = NULL, updated_at = ?
+                WHERE room_id = ? AND agent_name = ?
+                """,
+                (now_str, room_id, name),
+            )
+
+    def get_agent_health(
+        self,
+        agent_name: str,
+        now_utc: datetime | None = None,
+        room_id: str = "default",
+    ) -> dict[str, Any]:
+        """Fetch an agent's health, auto-resetting expired cooldowns to `READY`."""
+        now = _normalize_utc(now_utc)
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_health WHERE room_id = ? AND agent_name = ?",
+                (room_id, agent_name),
+            ).fetchone()
+            if row is not None and row["cooldown_until"] is not None:
+                if _parse_utc(row["cooldown_until"]) <= now:
+                    conn.execute("BEGIN IMMEDIATE")
+                    try:
+                        self._reset_expired_health_rows(conn, room_id, now, agent_name=agent_name)
+                        conn.execute("COMMIT")
+                    except BaseException:
+                        if conn.in_transaction:
+                            conn.execute("ROLLBACK")
+                        raise
+                    row = conn.execute(
+                        "SELECT * FROM agent_health WHERE room_id = ? AND agent_name = ?",
+                        (room_id, agent_name),
+                    ).fetchone()
+
+        if row is None:
+            return {
+                "room_id": room_id,
+                "agent_name": agent_name,
+                "status": "READY",
+                "cooldown_until": None,
+                "last_error": None,
+                "updated_at": None,
+            }
+        return _row_to_dict(row)
+
+    def list_agent_health(
+        self,
+        now_utc: datetime | None = None,
+        room_id: str = "default",
+    ) -> list[dict[str, Any]]:
+        """List all recorded agent health rows, auto-resetting expired cooldowns."""
+        now = _normalize_utc(now_utc)
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM agent_health WHERE room_id = ? ORDER BY agent_name ASC",
+                (room_id,),
+            ).fetchall()
+            if any(
+                row["cooldown_until"] is not None and _parse_utc(row["cooldown_until"]) <= now
+                for row in rows
+            ):
+                conn.execute("BEGIN IMMEDIATE")
+                try:
+                    self._reset_expired_health_rows(conn, room_id, now)
+                    conn.execute("COMMIT")
+                except BaseException:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                    raise
+                rows = conn.execute(
+                    "SELECT * FROM agent_health WHERE room_id = ? ORDER BY agent_name ASC",
+                    (room_id,),
+                ).fetchall()
+        return [_row_to_dict(row) for row in rows]
+
+    def clear_cooldown(self, agent_name: str, room_id: str = "default") -> int:
+        """Reset cooldown/error state for `agent_name` or `'all'`, returning rows cleared."""
+        now_str = _format_utc(_utc_now())
+        with self._write_tx() as conn:
+            if agent_name == "all":
+                cur = conn.execute(
+                    """
+                    UPDATE agent_health
+                    SET status = 'READY', cooldown_until = NULL, last_error = NULL, updated_at = ?
+                    WHERE room_id = ?
+                      AND (status != 'READY' OR cooldown_until IS NOT NULL OR last_error IS NOT NULL)
+                    """,
+                    (now_str, room_id),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE agent_health
+                    SET status = 'READY', cooldown_until = NULL, last_error = NULL, updated_at = ?
+                    WHERE room_id = ? AND agent_name = ?
+                      AND (status != 'READY' OR cooldown_until IS NOT NULL OR last_error IS NOT NULL)
+                    """,
+                    (now_str, room_id, agent_name),
+                )
+            return cur.rowcount
+
+    def upsert_session(
+        self,
+        agent_name: str,
+        cli_session_id: str | None,
+        last_seen_seq: int,
+        turn_count: int,
+        decisions_rev: int,
+        cwd: str,
+        last_turn_status: str | None,
+        last_turn_at: str | None,
+        lease_token: str | None = None,
+        room_id: str = "default",
+    ) -> int:
+        """Create or update the active session row for `agent_name`, returning its ID."""
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            existing = conn.execute(
+                "SELECT id FROM agent_sessions WHERE room_id = ? AND agent_name = ? AND is_active = 1",
+                (room_id, agent_name),
+            ).fetchone()
+            if existing is not None:
+                session_id = int(existing["id"])
+                conn.execute(
+                    """
+                    UPDATE agent_sessions
+                    SET cli_session_id = ?,
+                        last_seen_seq = ?,
+                        turn_count = ?,
+                        decisions_rev = ?,
+                        cwd = ?,
+                        last_turn_status = ?,
+                        last_turn_at = ?
+                    WHERE id = ?
+                    """,
+                    (
+                        cli_session_id,
+                        last_seen_seq,
+                        turn_count,
+                        decisions_rev,
+                        cwd,
+                        last_turn_status,
+                        last_turn_at,
+                        session_id,
+                    ),
+                )
+                return session_id
+
+            cur = conn.execute(
+                """
+                INSERT INTO agent_sessions (
+                    room_id, agent_name, cli_session_id, last_seen_seq, turn_count,
+                    decisions_rev, cwd, last_turn_status, last_turn_at, is_active, archived_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL)
+                """,
+                (
+                    room_id,
+                    agent_name,
+                    cli_session_id,
+                    last_seen_seq,
+                    turn_count,
+                    decisions_rev,
+                    cwd,
+                    last_turn_status,
+                    last_turn_at,
+                ),
+            )
+            assert cur.lastrowid is not None
+            return int(cur.lastrowid)
+
+    def get_active_session(
+        self,
+        agent_name: str,
+        room_id: str = "default",
+    ) -> dict[str, Any] | None:
+        """Return the active session for `agent_name`, or `None`."""
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM agent_sessions WHERE room_id = ? AND agent_name = ? AND is_active = 1",
+                (room_id, agent_name),
+            ).fetchone()
+        return _row_to_dict(row) if row is not None else None
+
+    def archive_session(
+        self,
+        agent_name: str,
+        lease_token: str | None = None,
+        room_id: str = "default",
+    ) -> None:
+        """Mark any active session for `agent_name` as archived."""
+        archived_at = _format_utc(_utc_now())
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            conn.execute(
+                """
+                UPDATE agent_sessions
+                SET is_active = 0, archived_at = ?
+                WHERE room_id = ? AND agent_name = ? AND is_active = 1
+                """,
+                (archived_at, room_id, agent_name),
+            )
+
+    def get_latest_round(self, room_id: str = "default") -> dict[str, Any] | None:
+        """Return the highest-numbered round for `room_id`, or `None`."""
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM rounds WHERE room_id = ? ORDER BY round_no DESC LIMIT 1",
+                (room_id,),
+            ).fetchone()
+        return _row_to_dict(row) if row is not None else None
+
+    def list_worktrees(self, room_id: str = "default") -> list[dict[str, Any]]:
+        """List all worktree records for `room_id` ordered by ID."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM worktrees WHERE room_id = ? ORDER BY id ASC",
+                (room_id,),
+            ).fetchall()
+        return [_row_to_dict(row) for row in rows]
+
+    def list_decisions(self, room_id: str = "default") -> list[dict[str, Any]]:
+        """List all canonical decisions for `room_id` ordered by ID."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM decisions WHERE room_id = ? ORDER BY id ASC",
+                (room_id,),
+            ).fetchall()
+        return [_row_to_dict(row) for row in rows]
+
+    def log_event(
+        self,
+        round_no: int,
+        author: str,
+        event_type: str,
+        summary_md: str | None = None,
+        artifact_path: str | None = None,
+        exit_code: int | None = None,
+        duration_ms: int | None = None,
+        lease_token: str | None = None,
+        room_id: str = "default",
+    ) -> int:
+        """Append an event to `events` and return its sequence ID."""
+        created_at = _format_utc(_utc_now())
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO events (
+                    room_id, round_no, author, type, summary_md,
+                    artifact_path, exit_code, duration_ms, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    room_id,
+                    round_no,
+                    author,
+                    event_type,
+                    summary_md,
+                    artifact_path,
+                    exit_code,
+                    duration_ms,
+                    created_at,
+                ),
+            )
+            assert cur.lastrowid is not None
+            return int(cur.lastrowid)
+
+    def _reap_unowned_processes(
+        self,
+        conn: sqlite3.Connection,
+        room_id: str,
+        reap_fn: Callable[[int, int | None, float | None], bool],
+    ) -> tuple[list[int], bool]:
+        """Reap `active_processes` rows, guarding against self-kill and PID reuse."""
+        rows = conn.execute(
+            "SELECT pid, pgid, process_create_time FROM active_processes WHERE room_id = ?",
+            (room_id,),
+        ).fetchall()
+        reaped_pids: list[int] = []
+        modified = False
+        current_pid = os.getpid()
+
+        for row in rows:
+            pid = int(row["pid"])
+            pgid = row["pgid"]
+            pct = row["process_create_time"]
+
+            if pid == current_pid:
+                if pct is not None:
+                    actual_ct = _get_process_create_time(pid)
+                    if actual_ct is None or abs(actual_ct - pct) >= 1.0:
+                        conn.execute("DELETE FROM active_processes WHERE pid = ?", (pid,))
+                        modified = True
+                continue
+
+            if pct is not None and pid > 0 and psutil.pid_exists(pid):
+                actual_ct = _get_process_create_time(pid)
+                if actual_ct is None or abs(actual_ct - pct) >= 1.0:
+                    conn.execute("DELETE FROM active_processes WHERE pid = ?", (pid,))
+                    modified = True
+                    continue
+
+            reaped = bool(reap_fn(pid, pgid, pct))
+            still_exists = pid > 0 and psutil.pid_exists(pid)
+            if reaped or not still_exists:
+                conn.execute("DELETE FROM active_processes WHERE pid = ?", (pid,))
+                modified = True
+                if reaped:
+                    reaped_pids.append(pid)
+
+        return reaped_pids, modified
+
+    def reconcile_startup_recovery(
+        self,
+        reap_fn: Callable[[int, int | None, float | None], bool],
+        room_id: str = "default",
+    ) -> list[int]:
+        """Reclaim dead leases, reap orphaned processes, and recover interrupted runs."""
+        now = _utc_now()
+        now_str = _format_utc(now)
+
+        with self._write_tx() as conn:
+            lease = conn.execute(
+                "SELECT owner_pid, owner_create_time, expires_at FROM leases WHERE room_id = ?",
+                (room_id,),
+            ).fetchone()
+            if lease is not None:
+                is_unexpired = _parse_utc(lease["expires_at"]) > now
+                is_alive = _is_process_alive(
+                    int(lease["owner_pid"]), lease["owner_create_time"]
+                )
+                if is_unexpired and is_alive:
+                    return []
+
+            modified = False
+            if lease is not None:
+                conn.execute("DELETE FROM leases WHERE room_id = ?", (room_id,))
+                modified = True
+
+            reaped_pids, proc_modified = self._reap_unowned_processes(conn, room_id, reap_fn)
+            modified = modified or proc_modified
+
+            running_rounds = conn.execute(
+                "SELECT id, round_no, attempt_no FROM rounds WHERE room_id = ? AND status = 'RUNNING'",
+                (room_id,),
+            ).fetchall()
+            for rnd in running_rounds:
+                has_attempt1_delta = False
+                if int(rnd["attempt_no"]) > 1:
+                    has_attempt1_delta = (
+                        conn.execute(
+                            """
+                            SELECT 1 FROM round_deltas
+                            WHERE room_id = ? AND round_no = ? AND attempt_no = 1
+                            """,
+                            (room_id, rnd["round_no"]),
+                        ).fetchone()
+                        is not None
+                    )
+                new_status = "PARTIAL_OK" if has_attempt1_delta else "FAILED"
+                conn.execute(
+                    """
+                    UPDATE rounds
+                    SET status = ?, finished_at = COALESCE(finished_at, ?)
+                    WHERE id = ?
+                    """,
+                    (new_status, now_str, rnd["id"]),
+                )
+                modified = True
+
+            wt_cur = conn.execute(
+                "UPDATE worktrees SET status = 'ERROR' WHERE room_id = ? AND status = 'ACTIVE'",
+                (room_id,),
+            )
+            if wt_cur.rowcount > 0:
+                modified = True
+
+            room_row = conn.execute(
+                "SELECT status, current_round FROM rooms WHERE id = ?",
+                (room_id,),
+            ).fetchone()
+            if room_row is not None:
+                if room_row["status"] == "RUNNING":
+                    modified = True
+                if modified and room_row["status"] != "ERROR":
+                    conn.execute(
+                        "UPDATE rooms SET status = 'IDLE', updated_at = ? WHERE id = ?",
+                        (now_str, room_id),
+                    )
+                if modified:
+                    conn.execute(
+                        """
+                        INSERT INTO events (
+                            room_id, round_no, author, type, summary_md, created_at
+                        ) VALUES (?, ?, 'rika', 'TURN_ERROR', ?, ?)
+                        """,
+                        (
+                            room_id,
+                            int(room_row["current_round"]),
+                            "Startup recovery reconciled interrupted run",
+                            now_str,
+                        ),
+                    )
+
+            return reaped_pids
