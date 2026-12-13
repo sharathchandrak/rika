@@ -1,4 +1,4 @@
-"""Rika CLI entrypoint (`init`, `doctor`, `status`)."""
+"""Rika CLI entrypoint (`init`, `doctor`, `status`, `council`, `critique`, `retry`, `lock`)."""
 
 from __future__ import annotations
 
@@ -6,14 +6,25 @@ import asyncio
 import os
 import subprocess
 import tomllib
+from collections.abc import Callable
 from pathlib import Path
+from typing import Annotated
 
 import typer
 
 from rika.adapters import AdapterHealth, get_adapter
 from rika.blackboard import init_blackboard
+from rika.cleanliness import CleanlinessError
 from rika.config import AgentProfileConfig, RikaConfig, load_config
-from rika.db import Database, LeaseError
+from rika.db import Database, LeaseError, PhaseTransitionError
+from rika.lock import LockError, LockResult, run_lock
+from rika.orchestrator import (
+    OrchestrationError,
+    RoundRunSummary,
+    run_council,
+    run_critique,
+    run_retry,
+)
 from rika.proc import get_process_create_time, reap_process_tree
 
 app = typer.Typer(
@@ -305,3 +316,149 @@ def status(
         if row is not None and row.get("last_error"):
             parts.append(f"last_error={row['last_error']}")
         typer.echo(" ".join(parts))
+
+
+_HANDLED_CLI_ERRORS = (
+    OrchestrationError,
+    CleanlinessError,
+    LockError,
+    LeaseError,
+    PhaseTransitionError,
+    OSError,
+    ValueError,
+    tomllib.TOMLDecodeError,
+    KeyError,
+)
+
+
+def _run_cli_action[T](action: Callable[[], T]) -> T:
+    try:
+        return action()
+    except _HANDLED_CLI_ERRORS as exc:
+        typer.echo(f"Error: {exc}", err=True)
+        exit_code = exc.exit_code if isinstance(exc, OrchestrationError) else 1
+        raise typer.Exit(code=exit_code) from exc
+
+
+def _echo_round_summary(summary: RoundRunSummary) -> None:
+    succeeded = ", ".join(summary.succeeded_agents) if summary.succeeded_agents else "none"
+    failed = ", ".join(summary.failed_agents) if summary.failed_agents else "none"
+    skipped = ", ".join(summary.skipped_agents) if summary.skipped_agents else "none"
+    delta = str(summary.delta_path) if summary.delta_path is not None else "none"
+    typer.echo(
+        f"Round: round={summary.round_no} attempt={summary.attempt_no} "
+        f"mode={summary.mode} status={summary.status}"
+    )
+    typer.echo(f"  succeeded={succeeded}")
+    typer.echo(f"  failed={failed}")
+    typer.echo(f"  skipped={skipped}")
+    typer.echo(f"  delta_path={delta}")
+    if summary.warnings:
+        typer.echo("  warnings:")
+        for warning in summary.warnings:
+            typer.echo(f"    - {warning}")
+
+
+def _echo_lock_result(result: LockResult) -> None:
+    typer.echo(
+        f"Locked decision: decision_id=D-{result.decision_id} "
+        f"decisions_rev={result.decisions_rev} phase={result.phase} "
+        f"decisions_md_path={result.decisions_md_path}"
+    )
+
+
+@app.command()
+def council(
+    task: Annotated[
+        str | None,
+        typer.Argument(
+            help="Task brief text for Round 1 Blind Council (or read from .rika/BRIEF.md).",
+        ),
+    ] = None,
+    allow_partial: Annotated[
+        bool,
+        typer.Option(
+            "--allow-partial",
+            help="Complete with PARTIAL_OK even if fewer than quorum agents succeed.",
+        ),
+    ] = False,
+) -> None:
+    """Run Round 1 Blind Council across enabled agents in read-only mode."""
+    summary = _run_cli_action(
+        lambda: run_council(Path.cwd(), task=task, allow_partial=allow_partial)
+    )
+    _echo_round_summary(summary)
+
+
+@app.command()
+def critique(
+    fresh: Annotated[
+        bool,
+        typer.Option(
+            "--fresh",
+            help="Archive active agent sessions and force a cold-start critique round.",
+        ),
+    ] = False,
+    allow_partial: Annotated[
+        bool,
+        typer.Option(
+            "--allow-partial",
+            help="Complete with PARTIAL_OK even if fewer than quorum agents succeed.",
+        ),
+    ] = False,
+) -> None:
+    """Run a Blind Critique round over compiled peer deltas."""
+    summary = _run_cli_action(
+        lambda: run_critique(Path.cwd(), fresh=fresh, allow_partial=allow_partial)
+    )
+    _echo_round_summary(summary)
+
+
+@app.command()
+def retry(
+    force: Annotated[
+        bool,
+        typer.Option(
+            "--force",
+            help="Bypass active agent cooldowns and retry incomplete agents.",
+        ),
+    ] = False,
+) -> None:
+    """Retry incomplete agents in the latest PARTIAL_OK or QUORUM_NOT_MET round."""
+    summary = _run_cli_action(lambda: run_retry(Path.cwd(), force=force))
+    _echo_round_summary(summary)
+
+
+@app.command()
+def lock(
+    title: Annotated[
+        str | None,
+        typer.Option("--title", help="Canonical decision title."),
+    ] = None,
+    body: Annotated[
+        str | None,
+        typer.Option("--body", help="Canonical decision body (Markdown)."),
+    ] = None,
+    supersedes: Annotated[
+        str | None,
+        typer.Option(
+            "--supersedes",
+            help="Optional prior decision ID to supersede (e.g. D-1 or 1).",
+        ),
+    ] = None,
+    edit: Annotated[
+        bool,
+        typer.Option("--edit", help="Open $EDITOR to author or edit the decision."),
+    ] = False,
+) -> None:
+    """Lock a canonical decision into SQLite and regenerate `.rika/DECISIONS.md`."""
+    result = _run_cli_action(
+        lambda: run_lock(
+            Path.cwd(),
+            title=title,
+            body=body,
+            supersedes=supersedes,
+            edit=edit,
+        )
+    )
+    _echo_lock_result(result)
