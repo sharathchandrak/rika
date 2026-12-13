@@ -7,7 +7,7 @@
 - [x] `AGENTS.md`, `GEMINI.md`, `docs/LIFECYCLE_GATES.md`, `docs/CHECKPOINTS.md` codified
 - [x] `docs/designs/RIKA_ARCHITECTURE_SPEC.md` (Rev 1.1) passes `/egm:egm-review` with 0 🔴 Blockers
 - [x] Python 3.14.3 `--only-binary :all:` wheel check + Win32 Job Object test + bounded CLI spike recorded in `docs/designs/ADAPTER_NOTES.md`
-- [x] `docs/superpowers/plans/2026-12-13-wave1-core-engine.md` passes `egm-implementation-readiness` (0 🔴 Blockers) — awaiting user approval
+- [x] `docs/superpowers/plans/2026-12-13-wave1-core-engine.md` passes `egm-implementation-readiness` (0 🔴 Blockers) and approved by user (`Subagent-driven`, fresh conversation per wave)
 
 ### Wave 1 — Core Engine, Adapters & Diagnostics
 - [ ] `config.py`, `db.py`, `blackboard.py`, `compiler.py`, `proc.py`, `adapters/{agy,codex,claude}.py`, `cli.py` (`init`, `doctor`, `status`) implemented via strict TDD

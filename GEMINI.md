@@ -7,6 +7,7 @@ This repository uses [AGENTS.md](AGENTS.md) as the canonical engineering governa
 4. [docs/designs/RIKA_ARCHITECTURE_SPEC.md](docs/designs/RIKA_ARCHITECTURE_SPEC.md) and [docs/designs/ADAPTER_NOTES.md](docs/designs/ADAPTER_NOTES.md).
 
 ## Key Host Reminders
+- **Default execution:** Use **Subagent-driven** (`superpowers:subagent-driven-development`) for wave plans; run **one fresh conversation per wave**.
 - **Do NOT initialize `ai-wrap` (`.ai-context/`)** in this repo.
 - If local `sonar` CLI hits sandbox `Access is denied`, use the `sonarqube` MCP server instead.
 - Never guess CLI flags or library APIs; verify with `--help` / `context7`.

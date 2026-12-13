@@ -31,6 +31,8 @@ This file defines mandatory rules for every human, agent, subagent, and wave wor
 
 All waves, phases, and checkpoints must obey [docs/LIFECYCLE_GATES.md](docs/LIFECYCLE_GATES.md) and update [docs/CHECKPOINTS.md](docs/CHECKPOINTS.md).
 
+- **Default Execution Mode:** Always use **Subagent-driven** (`superpowers:subagent-driven-development`) for implementing approved wave plans unless the user explicitly overrides it.
+- **Per-Wave Conversation Hygiene:** Run **one fresh conversation per wave**. End each wave with a clean commit, updated [docs/CHECKPOINTS.md](docs/CHECKPOINTS.md), and the next wave's approved plan saved under `docs/superpowers/plans/`; use `/compact` mid-wave only if coordinator context grows heavy.
 - **Do NOT initialize `ai-wrap` (`.ai-context/`)** in this repository to avoid dual blackboard confusion with `.rika/`.
 - **SonarQube fallback:** If the local `sonar` CLI hits sandbox `Access is denied`, use the SonarQube MCP tools (`sonarqube` server) instead; never let local binary permission errors deadlock a wave gate.
 - **Source of Truth Docs:**
