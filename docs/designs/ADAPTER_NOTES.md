@@ -1,0 +1,90 @@
+# Adapter Verification Notes — Project Rika
+
+**Verified On:** Windows 11 (`PowerShell 5.1`, `Python 3.14.3`, `uv 0.9.30`, `git 2.56.1.windows.2`)  
+**Scope:** Live non-mutating capability spike, Python 3.14.3 wheel check, and Win32 Job Object process-tree verification executed in Wave 0.
+
+---
+
+## 1. Environment & Dependency Verification
+
+### Python 3.14.3 Prebuilt Wheel Check
+Verified with `uv pip install --dry-run --only-binary :all: --python C:\Python314\python.exe typer pydantic tomli-w pytest starlette uvicorn httpx psutil`:
+- **Result:** Exit `0` (28 packages resolved cleanly with prebuilt wheels, zero native compiler requirements):
+  - `typer==0.29.3` (`click==8.5.1`, `rich==15.0.0`)
+  - `pydantic==2.14.4` (already installed in `C:\Python314`)
+  - `tomli-w==1.2.0`
+  - `pytest==9.2.0`
+  - `starlette==1.10.0`, `uvicorn==0.56.0`, `anyio==4.16.0`, `httpx==0.29.0`
+  - `psutil==7.2.2` (cross-platform `process_create_time()` and PID liveness checks)
+
+### Win32 Job Object Process-Tree Cleanup
+Verified via `C:\Python314\python.exe` `ctypes` spike spawning `cmd.exe /c python -c "import time; time.sleep(30)"`:
+- Assigned parent process to `CreateJobObjectW` configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` (`0x2000`) via `SetInformationJobObject(JobObjectExtendedLimitInformation)`.
+- Closing the Job Object handle immediately terminated both parent (`pid=27880`) and grandchild (`pid=18416`, `grandchild_alive=False`), outputting `JOB_OBJECT_OK`.
+- Production runner must pass `bInheritHandle=False` (`SECURITY_ATTRIBUTES` or default `None`) and keep `taskkill /T /F` as secondary fallback.
+
+---
+
+## 2. Verified CLI Matrix (`agy`, `codex`, `claude`)
+
+### `agy` (`agy.exe` `1.5.30`)
+- **Discovery:** Not on `$env:PATH`. Installed at `C:\Users\admin\.gemini\bin\agy.exe`. Discovery order: `config.toml` override -> `shutil.which("agy")` -> `%USERPROFILE%\.gemini\bin\agy.exe` (Windows) / `~/.local/bin/agy` (POSIX).
+- **Auth Check (0-token):** `agy.exe usage --json`
+  - **Verified Live:** Exit `0`, JSON envelope `{"status":"SUCCESS", "command":{"name":"usage","data":{"groups":[...]}}}` with per-group `remaining_fraction` and `reset_time`.
+- **Headless `stdin` Invocation & Streaming (Verified Live):**
+  - `--print` (`-p`) requires an explicit string value (`--print=""`) and **ignores `stdin` under default `--input-format text`**, returning `EXIT=1` (`"error": "Error: empty prompt..."`).
+  - **Verified Working Invocation:**
+    `agy.exe --print="" --input-format stream-json --output-format stream-json --mode plan --sandbox --print-timeout <sec>s`
+    (with `-r <conversation_id>` when resuming).
+  - **Critical Flag Interaction:** **Never** combine `--mode plan` with `--disable-slash-commands`. Live spike proved `--disable-slash-commands` emits `stderr`: `warning: --mode plan has no effect while slash command expansion is disabled.`
+  - **`stdin` Payload Format:** UTF-8 **without BOM** NDJSON line:
+    `{"event": "user", "message": {"role": "user", "content": "<prompt>"}}\n`
+    (Sending `"type": "user"` instead of `"event": "user"`, or omitting `"message"`, returns `EXIT=1` with `"stream input message is missing the \"event\" field"`).
+- **Structured Output Events (`--output-format stream-json`):**
+  - `{"event": "init", "conversation_id": "<uuid>", "init": {"cwd": ..., "tools": [...], "permission_mode": "request-review"}}`
+  - `{"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE"|"DONE", "text_delta": "..."}}`
+  - `{"event": "result", "result": {"conversation_id": "<uuid>", "status": "SUCCESS"|"ERROR", "response": "...", "error": "...", "usage": {...}}}`
+- **Session Resume (Verified Live):** `-r <conversation_id>` resumed `5397feab-b64f-4bb1-af7d-946723206f09` cleanly (`num_turns: 2`, `cache_read_tokens: 20888`, `EXIT=0`).
+- **Modes & Caveats:**
+  - `READ_ONLY`: `--mode plan --sandbox` (leaves `permission_mode: "request-review"`, paired with Rika's pre/post working-tree SHA-256 cleanliness guard).
+  - `WORKTREE_WRITE`: `--mode accept-edits --sandbox` (or `--dangerously-skip-permissions` only if explicitly enabled by config; `NEEDS_SPIKE` in Wave 3 bake-off tests).
+
+### `codex` (`codex-cli 0.177.4`)
+- **Discovery:** Not on `$env:PATH`. Found at `C:\Users\admin\.vscode\extensions\openai.chatgpt-26.1209.41427-win32-x64\bin\windows-x86_64\codex.exe`. Discovery order: `config.toml` override -> `shutil.which("codex")` -> sorted newest match of `%USERPROFILE%\.vscode\extensions\openai.chatgpt-*\bin\windows-x86_64\codex.exe` (and `win32-arm64` / `~/.vscode/extensions` on POSIX).
+- **Auth Check (0-token):** `codex.exe login status`
+  - **Verified Live:** Exit `0`, stdout `Logged in using ChatGPT`.
+- **Headless `stdin` Invocation (`READ_ONLY`, Verified Live):**
+  - Turn 1: `codex.exe -a never exec -s read-only --config approval_policy="never" --config sandbox_mode="read-only" -C <cwd> --color never --skip-git-repo-check --json -o <staging_out_file> -`
+  - Passing `-a never` alone emitted a thread config warning suggesting `--config 'approval_policy="never"'`; including `--config` overrides on both Turn 1 and `exec resume` eliminated all warnings.
+  - Prompt passed as UTF-8 (no BOM) via `stdin` (indicated by `-`). Outer `-o <staging_out_file>` wrote final message cleanly even under `-s read-only`.
+- **Structured Output Events (`--json` JSONL):**
+  - `{"type": "thread.started", "thread_id": "<uuid>"}` (captures `cli_session_id`)
+  - `{"type": "item.completed", "item": {"id": "...", "type": "agent_message", "text": "...", "phase": "final_answer"}}`
+  - `{"type": "turn.completed", "usage": {"input_tokens": ..., "cached_input_tokens": ..., "output_tokens": ...}}`
+- **Session Resume (Verified Live):**
+  - `codex.exe exec resume <thread_id> --config approval_policy="never" --config sandbox_mode="read-only" --skip-git-repo-check --json -o <staging_out_file> -` (run with `cwd=<cwd>` since `exec resume --help` omits `-C`, `-s`, `-a`).
+  - Verified live on `01a26ed9-08d2-7932-a713-89b8594e9fda` (`EXIT=0`, `cached_input_tokens: 12928`).
+- **Modes:**
+  - `READ_ONLY`: `-s read-only --config approval_policy="never" --config sandbox_mode="read-only"`
+  - `WORKTREE_WRITE`: `-s workspace-write --config approval_policy="never" --config sandbox_mode="workspace-write"` (Windows sandbox behavior in bakeoff `NEEDS_SPIKE` in Wave 3).
+
+### `claude` (`2.1.77 (Claude Code)`)
+- **Discovery & Windows Shim Resolution:** On `$env:PATH` as `C:\Users\admin\AppData\Roaming\npm\claude.cmd` / `claude.ps1`. Inspected `claude.cmd`: delegates via `"%_prog%" "%dp0%\node_modules\@anthropic-ai\claude-code\cli.js" %*`. On Windows, resolve `.cmd` to `[node_exe, "<npm_dir>/node_modules/@anthropic-ai/claude-code/cli.js"]` so `create_subprocess_exec` bypasses `cmd.exe` completely.
+- **Auth Check (0-token):** `claude auth status`
+  - **Verified Live:** Exit `0` (JSON stdout): `{"loggedIn": false, "authMethod": "none", "apiProvider": "firstParty"}`. **Claude Code is currently unauthenticated on this machine.**
+- **Headless Unauthenticated Behavior (Verified Live):**
+  - Invoking `claude -p --output-format json --permission-mode dontAsk --tools Read,Glob,Grep --disable-slash-commands --strict-mcp-config` with prompt on `stdin` exited `1` and emitted:
+    `{"type": "result", "subtype": "success", "is_error": true, "result": "Not logged in · Please run /login", "session_id": "<uuid>"}`.
+- **Verified `--help` Flags for Production Adapter (Live Turn 1/2 `OK` Pending User `claude auth login`):**
+  - `READ_ONLY` (Wave 1 verified envelope): `-p --output-format json --permission-mode dontAsk --tools Read,Glob,Grep --disable-slash-commands --strict-mcp-config [--session-id <uuid> | -r <uuid>]` (`--output-format json` emits the verified `{"type": "result", "is_error": ..., "result": ..., "session_id": ...}` envelope; live `stream-json` NDJSON delta schema requires `--verbose` and remains `NEEDS_USER_AUTH` until `claude auth login` is run).
+  - `WORKTREE_WRITE`: `-p --output-format json --permission-mode acceptEdits --allowedTools Bash,Edit,Write,Read,Glob,Grep --disable-slash-commands --strict-mcp-config` (upgradeable to `stream-json --verbose` once verified live post-login).
+  - **Remaining Limitation:** Live authenticated Turn 1 `OK` and Turn 2 `-r <uuid>` resume for `claude` are marked `NEEDS_USER_AUTH` until `claude auth login` is completed; contract tests cover JSON/stream-json parsing and unauthenticated error mapping.
+
+---
+
+## 3. Rate-Limit & Error Detection Strategy
+
+Live rate-limit exhaustion could not be safely triggered in a bounded spike without burning quota. Adapters inspect both `stdout` parsed JSON/JSONL envelopes and `stderr` (case-insensitive) for:
+- **Rate-limit / quota patterns:** `rate_limit`, `rate limit`, `quota`, `too many requests`, `429`, `weekly limit`, `5-hour limit`, `credit balance`, `usage limit`, `overloaded` -> `TurnResult.status = "RATE_LIMITED"` (extracting `retry_after` / ISO reset timestamp into `cooldown_sec` when present, else `config.room.default_cooldown_sec`).
+- **Auth errors:** `"Not logged in"`, `"authentication"`, `"unauthorized"`, `401` -> `TurnResult.status = "ERROR"` with actionable `stderr_snippet` (do **not** classify as `RATE_LIMITED`).
+- **Process timeouts:** `TurnResult.status = "TIMEOUT"` (mapped to `agent_health.status = "ERROR"`, `last_error = "TIMEOUT"`).

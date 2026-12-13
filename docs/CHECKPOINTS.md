@@ -1,0 +1,40 @@
+# Project Checkpoints & Drift Ledger
+
+## Wave Exit Gates
+
+### Wave 0 — Governance, Spec v1.1, Bounded Spike & Wave 1 Plan
+- [x] `git init` + `.gitignore` verified (`.rika/` ignored)
+- [x] `AGENTS.md`, `GEMINI.md`, `docs/LIFECYCLE_GATES.md`, `docs/CHECKPOINTS.md` codified
+- [x] `docs/designs/RIKA_ARCHITECTURE_SPEC.md` (Rev 1.1) passes `/egm:egm-review` with 0 🔴 Blockers
+- [x] Python 3.14.3 `--only-binary :all:` wheel check + Win32 Job Object test + bounded CLI spike recorded in `docs/designs/ADAPTER_NOTES.md`
+- [x] `docs/superpowers/plans/2026-12-13-wave1-core-engine.md` passes `egm-implementation-readiness` (0 🔴 Blockers) — awaiting user approval
+
+### Wave 1 — Core Engine, Adapters & Diagnostics
+- [ ] `config.py`, `db.py`, `blackboard.py`, `compiler.py`, `proc.py`, `adapters/{agy,codex,claude}.py`, `cli.py` (`init`, `doctor`, `status`) implemented via strict TDD
+- [ ] Full unit + mock-CLI contract test suite passing
+- [ ] `/egm:egm-drift-report docs/designs/` run and logged in ledger below
+- [ ] `superpowers:requesting-code-review` + `sonarqube` check completed
+
+### Wave 2 — Blind Council Loop (`council`, `critique`, `lock`, `retry`)
+- [ ] Parallel read-only `council` + out-of-tree staging barrier + atomic publish
+- [ ] `critique` with adaptive session resume, watermark deltas, and Cold Critic late-joiner handling
+- [ ] `lock` (CLI flags + `--edit` temp-file workflow) + phase compaction
+- [ ] `/egm:egm-drift-report docs/designs/` + code review completed
+
+### Mandatory Dogfood Gate (Wave 2 → Wave 3)
+- [ ] Real-world CLI dogfood session (`rika init` → `doctor` → `council` → `critique` → `lock`) executed and verified before finalizing Wave 3 `rika ui` plan
+
+### Wave 3 — Parallel Bake-Off & Thin Local Web UI (`bakeoff`, `clean`, `ui`)
+- [ ] Out-of-tree `git worktree` bake-off + orchestrator-owned `bootstrap`/`test`/`lint` runner + `rika clean`
+- [ ] Authenticated `127.0.0.1` `rika ui` (vanilla HTML/CSS/JS + SSE)
+- [ ] `chrome-devtools-plugin` (`browser` subagent) E2E verification on `rika ui`
+- [ ] Final `/egm:egm-drift-report docs/designs/`, code review, and `superpowers:verification-before-completion`
+
+---
+
+## Drift Report Ledger
+
+| Date | Wave Boundary | Report File | Discrepancies Found | Human Ruling |
+| :--- | :--- | :--- | :--- | :--- |
+| 2026-12-13 | Wave 0 (Spec Audit) | In-session EGM Review | 6 🔴 Blockers in initial v1 spec; follow-up audit caught `agent_health`, `active_processes`, `round_deltas` retry, `rika ui` XSS/CSP | Revised to Rev 1.1 in `docs/designs/RIKA_ARCHITECTURE_SPEC.md`; verified 0 🔴 Blockers |
+| 2026-12-13 | Wave 0 (CLI Spike & Plan) | `ADAPTER_NOTES.md` & Readiness Audit | `claude` currently `loggedIn: false`; `agy --disable-slash-commands` disables `--mode plan` | Documented in `ADAPTER_NOTES.md`; Wave 1 plan passed `egm-implementation-readiness` (0 🔴 Blockers) |
