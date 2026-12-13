@@ -237,3 +237,38 @@ def build_discussion_prompt(
         task_section,
     ]
     return "\n\n".join(sections) + "\n"
+
+
+_BAKEOFF_PROTOCOL = """# Bake-Off Isolation Rules
+
+You are implementing the approved design inside an isolated git worktree assigned exclusively to you.
+
+- Do NOT run `git commit`, create tags, or switch branches (`git checkout` / `git switch`).
+- Do NOT create, modify, or delete anything inside `.rika/` (only Rika updates blackboard state).
+- Leave all your changes in the worktree working tree so Rika can capture a clean diff and run verification commands."""
+
+
+def build_bakeoff_prompt(
+    *,
+    brief_md: str,
+    decisions_md: str,
+    spec_addendum: str | None = None,
+) -> str:
+    """Build the isolated bake-off implementation prompt."""
+    brief_body = brief_md.strip() or "(empty)"
+    decisions_body = decisions_md.strip() or "(none)"
+    addendum_body = spec_addendum.strip() if spec_addendum else ""
+
+    sections = [
+        _BAKEOFF_PROTOCOL,
+        f"## Task Brief (BRIEF.md)\n\n{brief_body}",
+        f"## Locked Decisions (DECISIONS.md)\n\n{decisions_body}",
+    ]
+    if addendum_body:
+        sections.append(f"## Spec Addendum\n\n{addendum_body}")
+    sections.append(
+        "## Implementation Instructions\n\n"
+        "Implement the solution in this worktree while strictly respecting all Locked Decisions "
+        "and the isolation rules above."
+    )
+    return "\n\n".join(sections) + "\n"

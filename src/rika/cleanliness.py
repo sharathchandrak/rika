@@ -209,7 +209,7 @@ def _diff_hash_maps(
     return drift
 
 
-def _non_rika_status_lines(lines: list[str]) -> list[str]:
+def non_rika_status_lines(lines: list[str]) -> list[str]:
     """Filter out porcelain entries under `.rika/` so unignored `.rika/` doesn't skew status."""
     filtered: list[str] = []
     for line in lines:
@@ -218,6 +218,9 @@ def _non_rika_status_lines(lines: list[str]) -> list[str]:
             continue
         filtered.append(line)
     return filtered
+
+
+_non_rika_status_lines = non_rika_status_lines
 
 
 def capture_cleanliness_snapshot(
@@ -259,8 +262,8 @@ def verify_cleanliness_unchanged(
         )
 
     if before.is_git_repo and after.is_git_repo:
-        before_status = set(_non_rika_status_lines(before.git_status_lines))
-        after_status = set(_non_rika_status_lines(after.git_status_lines))
+        before_status = set(non_rika_status_lines(before.git_status_lines))
+        after_status = set(non_rika_status_lines(after.git_status_lines))
         for line in sorted(after_status - before_status):
             drift.append(f"git status added: {line}")
         for line in sorted(before_status - after_status):

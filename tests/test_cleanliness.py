@@ -10,7 +10,9 @@ import pytest
 
 from rika.cleanliness import (
     CleanlinessError,
+    _non_rika_status_lines,
     capture_cleanliness_snapshot,
+    non_rika_status_lines,
     verify_cleanliness_unchanged,
 )
 
@@ -270,4 +272,17 @@ def test_cleanliness_detects_new_and_modified_symlinks_in_nongit_and_rika(
     drift_rika = verify_cleanliness_unchanged(repo_before, repo, include_rika=True)
     assert any(".rika/rogue_rika_link" in item for item in drift_rika)
     assert any(".rika/rogue_rika_dir_link" in item for item in drift_rika)
+
+
+def test_non_rika_status_lines_filters_rika_and_preserves_alias() -> None:
+    assert _non_rika_status_lines is non_rika_status_lines
+    lines = [
+        " M src/app.py",
+        "?? .rika/state.sqlite",
+        "?? .rika/BRIEF.md",
+        "R  .rika/old.md -> .rika/new.md",
+        "?? untracked.txt",
+    ]
+    assert non_rika_status_lines(lines) == [" M src/app.py", "?? untracked.txt"]
+
 

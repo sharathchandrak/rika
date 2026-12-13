@@ -11,10 +11,13 @@ import pytest
 
 from rika.blackboard import (
     atomic_write_text,
+    build_manifest_entries,
+    collect_round_manifest_entries,
     compute_repo_hash,
     ensure_gitignore,
     format_decisions_doc,
     get_staging_root,
+    get_worktree_root,
     init_blackboard,
     redact_secrets,
     render_decisions_md,
@@ -281,3 +284,44 @@ def test_format_decisions_doc_measures_without_archiving_or_truncating(tmp_path:
     )
     assert len(doc) > 5000
     assert "[archived]" not in doc
+
+
+def test_get_worktree_root_and_manifest_entries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    cache = tmp_path / "cache"
+    monkeypatch.setenv("LOCALAPPDATA", str(cache))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache))
+
+    wt_root = get_worktree_root(repo, "   ")
+    assert wt_root.is_dir()
+    assert not wt_root.is_relative_to(repo)
+    assert wt_root.name == compute_repo_hash(repo)
+
+    with pytest.raises(ValueError, match="outside"):
+        get_worktree_root(repo, str(repo / ".worktrees"))
+    with pytest.raises(ValueError, match="outside"):
+        get_worktree_root(repo, ".rika/wt")
+    with pytest.raises(ValueError, match="outside"):
+        get_worktree_root(repo, ".")
+
+    outside_rel = get_worktree_root(repo, "../external_worktrees")
+    assert outside_rel.is_dir()
+    assert not outside_rel.is_relative_to(repo)
+    assert outside_rel.parent == (tmp_path / "external_worktrees").resolve()
+
+    rika_dir = repo / ".rika"
+    (rika_dir / "artifacts").mkdir(parents=True)
+    (rika_dir / "artifacts" / "r1_agy.md").write_text("ok", encoding="utf-8")
+    (rika_dir / "artifacts" / "r2_codex.md").write_text("ok2", encoding="utf-8")
+    assert collect_round_manifest_entries(rika_dir, max_round=1) == [
+        ".rika/artifacts/r1_agy.md"
+    ]
+    assert build_manifest_entries(
+        rika_dir,
+        max_round=1,
+        active_diff_paths=[".rika/artifacts/bakeoff_1_agy.diff"],
+    ) == [".rika/artifacts/r1_agy.md", ".rika/artifacts/bakeoff_1_agy.diff"]
+

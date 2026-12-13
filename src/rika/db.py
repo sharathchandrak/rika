@@ -1084,6 +1084,179 @@ class Database:
             ).fetchall()
         return [_row_to_dict(row) for row in rows]
 
+    def create_worktree(
+        self,
+        run_id: str,
+        agent_name: str,
+        branch_name: str,
+        path: str,
+        base_commit: str,
+        lease_token: str,
+        room_id: str = "default",
+    ) -> int:
+        """Insert an `ACTIVE` worktree record for a bake-off run and return its ID."""
+        created_at = _format_utc(_utc_now())
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO worktrees (
+                    room_id, run_id, agent_name, branch_name, path, base_commit,
+                    status, check_exit_code, check_summary, created_at, cleaned_at
+                ) VALUES (?, ?, ?, ?, ?, ?, 'ACTIVE', NULL, NULL, ?, NULL)
+                """,
+                (room_id, run_id, agent_name, branch_name, path, base_commit, created_at),
+            )
+            assert cur.lastrowid is not None
+            return int(cur.lastrowid)
+
+    def get_worktree(
+        self,
+        worktree_id: int,
+        room_id: str = "default",
+    ) -> dict[str, Any] | None:
+        """Return a worktree record by ID for `room_id`, or `None`."""
+        with self.connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM worktrees WHERE id = ? AND room_id = ?",
+                (worktree_id, room_id),
+            ).fetchone()
+        return _row_to_dict(row) if row is not None else None
+
+    def update_worktree_result(
+        self,
+        worktree_id: int,
+        status: Literal["ACTIVE", "PASSED", "FAILED", "ERROR", "CLEANED"],
+        check_exit_code: int | None,
+        check_summary: str | None,
+        lease_token: str,
+        room_id: str = "default",
+    ) -> None:
+        """Update worktree status and redacted check result, raising `LookupError` if missing."""
+        if status not in ("ACTIVE", "PASSED", "FAILED", "ERROR", "CLEANED"):
+            raise ValueError(f"Invalid worktree status: {status!r}")
+
+        redacted_summary: str | None = None
+        if check_summary is not None:
+            from rika.blackboard import redact_secrets
+
+            redacted_summary = redact_secrets(check_summary)
+
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            if status == "CLEANED":
+                cleaned_at = _format_utc(_utc_now())
+                cur = conn.execute(
+                    """
+                    UPDATE worktrees
+                    SET status = ?, check_exit_code = ?, check_summary = ?,
+                        cleaned_at = COALESCE(cleaned_at, ?)
+                    WHERE id = ? AND room_id = ?
+                    """,
+                    (status, check_exit_code, redacted_summary, cleaned_at, worktree_id, room_id),
+                )
+            else:
+                cur = conn.execute(
+                    """
+                    UPDATE worktrees
+                    SET status = ?, check_exit_code = ?, check_summary = ?
+                    WHERE id = ? AND room_id = ?
+                    """,
+                    (status, check_exit_code, redacted_summary, worktree_id, room_id),
+                )
+            if cur.rowcount == 0:
+                raise LookupError(f"Worktree {worktree_id} not found in room '{room_id}'")
+
+    def mark_worktree_cleaned(
+        self,
+        worktree_id: int,
+        lease_token: str,
+        room_id: str = "default",
+    ) -> None:
+        """Mark a worktree record as `CLEANED` with timestamp, raising `LookupError` if missing."""
+        cleaned_at = _format_utc(_utc_now())
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            cur = conn.execute(
+                """
+                UPDATE worktrees
+                SET status = 'CLEANED', cleaned_at = COALESCE(cleaned_at, ?)
+                WHERE id = ? AND room_id = ?
+                """,
+                (cleaned_at, worktree_id, room_id),
+            )
+            if cur.rowcount == 0:
+                raise LookupError(f"Worktree {worktree_id} not found in room '{room_id}'")
+
+    def list_events(
+        self,
+        limit: int = 200,
+        room_id: str = "default",
+    ) -> list[dict[str, Any]]:
+        """Return the latest `limit` events for `room_id` ordered by `seq ASC`."""
+        if limit <= 0:
+            return []
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT * FROM (
+                    SELECT * FROM events
+                    WHERE room_id = ?
+                    ORDER BY seq DESC
+                    LIMIT ?
+                ) sub
+                ORDER BY sub.seq ASC
+                """,
+                (room_id, limit),
+            ).fetchall()
+        return [_row_to_dict(row) for row in rows]
+
+    def list_rounds(self, room_id: str = "default") -> list[dict[str, Any]]:
+        """List all rounds for `room_id` ordered by `round_no ASC`."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM rounds WHERE room_id = ? ORDER BY round_no ASC",
+                (room_id,),
+            ).fetchall()
+        return [_row_to_dict(row) for row in rows]
+
+    def set_room_state(
+        self,
+        phase: str | None = None,
+        status: Literal["IDLE", "RUNNING", "ERROR"] | None = None,
+        *,
+        lease_token: str,
+        room_id: str = "default",
+    ) -> None:
+        """Update room phase and/or status with transition validation under lease fencing."""
+        if status is not None and status not in ("IDLE", "RUNNING", "ERROR"):
+            raise ValueError(f"Invalid room status: {status!r}")
+
+        now_str = _format_utc(_utc_now())
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            room_row = conn.execute(
+                "SELECT phase, status FROM rooms WHERE id = ?",
+                (room_id,),
+            ).fetchone()
+            if room_row is None:
+                raise KeyError(f"Room not found: {room_id}")
+
+            current_phase = str(room_row["phase"])
+            if phase is not None and phase != current_phase:
+                allowed = ALLOWED_PHASE_TRANSITIONS.get(current_phase, frozenset())
+                if phase not in allowed:
+                    raise PhaseTransitionError(
+                        f"Cannot transition room '{room_id}' from {current_phase} to {phase}"
+                    )
+
+            target_phase = phase if phase is not None else current_phase
+            target_status = status if status is not None else str(room_row["status"])
+            conn.execute(
+                """
+                UPDATE rooms
+                SET phase = ?, status = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (target_phase, target_status, now_str, room_id),
+            )
+
     def list_decisions(self, room_id: str = "default") -> list[dict[str, Any]]:
         """List all canonical decisions for `room_id` ordered by ID."""
         with self.connect() as conn:

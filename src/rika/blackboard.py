@@ -14,6 +14,7 @@ from rika.config import load_config, write_default_config
 from rika.db import Database
 
 REQUIRED_GITIGNORE_ENTRIES: tuple[str, ...] = (".rika/", ".worktrees/", "*.sqlite*")
+_ARTIFACT_NAME_RE = re.compile(r"^r(\d+)_(.+)\.md$")
 
 _PEM_PRIVATE_KEY_BLOCK_RE = re.compile(
     r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
@@ -78,18 +79,42 @@ def compute_repo_hash(repo_root: Path) -> str:
     return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:16]
 
 
-def get_staging_root(repo_root: Path) -> Path:
-    """Return and create the out-of-tree staging directory for `repo_root`."""
+def _default_cache_root() -> Path:
     if sys.platform == "win32":
         base = os.environ.get("LOCALAPPDATA")
-        cache_root = Path(base) if base else Path.home() / "AppData" / "Local"
-    else:
-        base = os.environ.get("XDG_CACHE_HOME")
-        cache_root = Path(base) if base else Path.home() / ".cache"
+        return Path(base) if base else Path.home() / "AppData" / "Local"
+    base = os.environ.get("XDG_CACHE_HOME")
+    return Path(base) if base else Path.home() / ".cache"
 
-    staging_root = cache_root / "rika" / "runs" / compute_repo_hash(repo_root)
+
+def get_staging_root(repo_root: Path) -> Path:
+    """Return and create the out-of-tree staging directory for `repo_root`."""
+    staging_root = _default_cache_root() / "rika" / "runs" / compute_repo_hash(repo_root)
     staging_root.mkdir(parents=True, exist_ok=True)
     return staging_root
+
+
+def get_worktree_root(repo_root: Path, configured_root: str = "") -> Path:
+    """Return and create the out-of-tree worktree directory for `repo_root`."""
+    real_repo = Path(os.path.realpath(repo_root))
+    real_rika = Path(os.path.realpath(real_repo / ".rika"))
+    stripped = configured_root.strip()
+    if stripped:
+        candidate = Path(os.path.expanduser(stripped))
+        if not candidate.is_absolute():
+            candidate = real_repo / candidate
+        base = Path(os.path.realpath(candidate))
+    else:
+        base = Path(os.path.realpath(_default_cache_root() / "rika" / "worktrees"))
+
+    if base.is_relative_to(real_repo) or base.is_relative_to(real_rika):
+        raise ValueError(
+            f"bakeoff.worktree_root must be outside repo_root and .rika/: {base}"
+        )
+
+    worktree_root = base / compute_repo_hash(real_repo)
+    worktree_root.mkdir(parents=True, exist_ok=True)
+    return worktree_root
 
 
 def ensure_gitignore(repo_root: Path) -> list[str]:
@@ -203,6 +228,43 @@ def render_decisions_md(
         atomic_write_text(archive_path, archive_content)
 
     return doc[:max_chars] if len(doc) > max_chars else doc
+
+
+def collect_round_manifest_entries(rika_dir: Path, *, max_round: int) -> list[str]:
+    """Collect sorted `.rika/artifacts/r<N>_<agent>.md` entries up to `max_round`."""
+    if max_round < 1:
+        return []
+    artifacts_dir = rika_dir / "artifacts"
+    if not artifacts_dir.is_dir():
+        return []
+    matched: list[tuple[int, str, str]] = []
+    for item in artifacts_dir.iterdir():
+        if not item.is_file():
+            continue
+        match = _ARTIFACT_NAME_RE.match(item.name)
+        if not match:
+            continue
+        round_idx = int(match.group(1))
+        if round_idx <= max_round:
+            matched.append((round_idx, match.group(2), f".rika/artifacts/{item.name}"))
+    matched.sort(key=lambda entry: (entry[0], entry[1]))
+    return [entry[2] for entry in matched]
+
+
+def build_manifest_entries(
+    rika_dir: Path,
+    *,
+    max_round: int,
+    active_diff_paths: list[str] | None = None,
+) -> list[str]:
+    """Return oldest-first round artifacts followed by active bake-off diff paths."""
+    entries = collect_round_manifest_entries(rika_dir, max_round=max_round)
+    if active_diff_paths:
+        for diff_path in active_diff_paths:
+            stripped = diff_path.strip()
+            if stripped:
+                entries.append(stripped)
+    return entries
 
 
 def render_manifest_md(entries: list[str], max_chars: int) -> str:

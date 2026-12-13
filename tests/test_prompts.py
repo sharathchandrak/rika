@@ -10,6 +10,7 @@ import pytest
 
 from rika.prompts import (
     SessionDecision,
+    build_bakeoff_prompt,
     build_discussion_prompt,
     evaluate_session_resume,
 )
@@ -406,3 +407,20 @@ def test_prompts_forbid_shell_commands_in_fresh_and_resumed() -> None:
     )
     assert "do NOT run shell/terminal commands" in fresh
     assert "do NOT run shell/terminal commands" in resumed
+
+
+def test_build_bakeoff_prompt_includes_decisions_spec_and_no_commit_rule() -> None:
+    prompt = build_bakeoff_prompt(
+        brief_md="BRIEF_X",
+        decisions_md="DECISION_Y",
+        spec_addendum="ADDENDUM_Z",
+    )
+    assert prompt.index("BRIEF_X") < prompt.index("DECISION_Y") < prompt.index("ADDENDUM_Z")
+    assert "git commit" in prompt and ".rika/" in prompt
+    no_addendum = build_bakeoff_prompt(
+        brief_md="",
+        decisions_md="",
+        spec_addendum="   ",
+    )
+    assert "Spec Addendum" not in no_addendum and "(empty)" in no_addendum
+

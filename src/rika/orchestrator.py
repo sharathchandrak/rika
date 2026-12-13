@@ -20,6 +20,7 @@ from rika.adapters import BaseAdapter, StreamEvent, TurnResult, get_adapter
 from rika.adapters.base import resolve_adapter_binary
 from rika.blackboard import (
     atomic_write_text,
+    collect_round_manifest_entries,
     get_staging_root,
     redact_secrets,
     render_manifest_md,
@@ -36,9 +37,9 @@ from rika.db import UTC_FORMAT, Database, LeaseError, PhaseTransitionError
 from rika.proc import get_process_create_time, reap_process_tree
 from rika.prompts import build_discussion_prompt, evaluate_session_resume
 
-_ARTIFACT_NAME_RE = re.compile(r"^r(\d+)_(.+)\.md$")
 _HEARTBEAT_INTERVAL_SEC = 15.0
 _LEASE_TTL_SEC = 60
+_collect_manifest_entries = collect_round_manifest_entries
 
 
 class OrchestrationError(RuntimeError):
@@ -121,26 +122,6 @@ def _read_optional_text(path: Path) -> str:
     if not path.is_file():
         return ""
     return path.read_text(encoding="utf-8")
-
-
-def _collect_manifest_entries(rika_dir: Path, *, max_round: int) -> list[str]:
-    if max_round < 1:
-        return []
-    artifacts_dir = rika_dir / "artifacts"
-    if not artifacts_dir.is_dir():
-        return []
-    matched: list[tuple[int, str, str]] = []
-    for item in artifacts_dir.iterdir():
-        if not item.is_file():
-            continue
-        match = _ARTIFACT_NAME_RE.match(item.name)
-        if not match:
-            continue
-        round_idx = int(match.group(1))
-        if round_idx <= max_round:
-            matched.append((round_idx, match.group(2), f".rika/artifacts/{item.name}"))
-    matched.sort(key=lambda entry: (entry[0], entry[1]))
-    return [entry[2] for entry in matched]
 
 
 def _prepare_council_plan(
@@ -1239,7 +1220,7 @@ def _publish_and_finalize_round(
     delta_abs = repo_root / delta_rel
     atomic_write_text(delta_abs, delta_md)
 
-    manifest_entries = _collect_manifest_entries(rika_dir, max_round=plan.round_no)
+    manifest_entries = collect_round_manifest_entries(rika_dir, max_round=plan.round_no)
     manifest_content = render_manifest_md(manifest_entries, cfg.budgets.manifest_max_chars)
     atomic_write_text(rika_dir / "MANIFEST.md", manifest_content)
 
@@ -1399,7 +1380,7 @@ def _run_orchestrated_round(
         decisions_md = _read_optional_text(rika_dir / "DECISIONS.md")
 
         if use_isolated_retry:
-            manifest_entries = _collect_manifest_entries(
+            manifest_entries = collect_round_manifest_entries(
                 rika_dir, max_round=plan.round_no - 1
             )
             manifest_md = render_manifest_md(

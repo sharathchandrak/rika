@@ -632,3 +632,84 @@ def test_log_event_resolves_current_round_and_redacts_secrets_and_archive_all(
     assert db.archive_all_sessions(tok) == 0
     assert db.get_active_session("agy") is None
     assert db.get_active_session("codex") is None
+
+
+def test_worktree_crud_events_list_and_room_state(tmp_path: Path) -> None:
+    db = Database(tmp_path / "state.sqlite")
+    db.init_schema()
+    db.ensure_default_room()
+    tok = db.acquire_lease("bakeoff", os.getpid(), None)
+    with pytest.raises(PhaseTransitionError):
+        db.set_room_state(phase="BAKEOFF", lease_token=tok)
+    with pytest.raises(ValueError, match="status"):
+        db.set_room_state(status="INVALID", lease_token=tok)  # type: ignore[arg-type]
+
+    db.create_round(1, 1, "COUNCIL", 2, tok)
+    db.finish_round(1, "COMPLETED", 2, tok, new_phase="COUNCIL", current_round=1)
+    db.lock_decision("Use SQLite", "WAL mode", None, tok)
+    db.set_room_state(phase="BAKEOFF", status="RUNNING", lease_token=tok)
+    assert db.get_room()["phase"] == "BAKEOFF"
+    assert db.get_room()["status"] == "RUNNING"
+
+    # Partial updates preserve the omitted field.
+    db.set_room_state(phase=None, status="IDLE", lease_token=tok)
+    assert db.get_room()["phase"] == "BAKEOFF"
+    assert db.get_room()["status"] == "IDLE"
+    db.set_room_state(phase="LOCKED", status=None, lease_token=tok)
+    assert db.get_room()["phase"] == "LOCKED"
+    assert db.get_room()["status"] == "IDLE"
+
+    wt_id = db.create_worktree(
+        "20261213T000000Z-abc123",
+        "agy",
+        "rika/run/agy",
+        str(tmp_path / "wt"),
+        "deadbeef",
+        tok,
+    )
+    db.update_worktree_result(
+        wt_id, "FAILED", 1, "Authorization: Bearer sk-secret-1234", tok
+    )
+    row = db.get_worktree(wt_id)
+    assert row is not None
+    assert row["status"] == "FAILED"
+    assert row["cleaned_at"] is None
+    assert "sk-secret-1234" not in (row["check_summary"] or "")
+    assert "[REDACTED]" in (row["check_summary"] or "")
+
+    db.mark_worktree_cleaned(wt_id, tok)
+    cleaned_row = db.get_worktree(wt_id)
+    assert cleaned_row is not None
+    assert cleaned_row["status"] == "CLEANED"
+    assert cleaned_row["cleaned_at"] is not None
+
+    wt2_id = db.create_worktree(
+        "20261213T000000Z-abc123",
+        "codex",
+        "rika/run/codex",
+        str(tmp_path / "wt2"),
+        "deadbeef",
+        tok,
+    )
+    db.update_worktree_result(wt2_id, "CLEANED", 0, None, tok)
+    wt2_row = db.get_worktree(wt2_id)
+    assert wt2_row is not None
+    assert wt2_row["status"] == "CLEANED"
+    assert wt2_row["cleaned_at"] is not None
+
+    assert db.get_worktree(999) is None
+    with pytest.raises(LookupError):
+        db.update_worktree_result(999, "PASSED", 0, "ok", tok)
+    with pytest.raises(LookupError):
+        db.mark_worktree_cleaned(999, tok)
+
+    db.log_event(1, "rika", "BAKEOFF_CHECK", "first", lease_token=tok)
+    db.log_event(1, "rika", "BAKEOFF_CHECK", "second", lease_token=tok)
+    events = db.list_events(limit=10)
+    assert any(e["type"] == "DECISION_LOCKED" for e in events)
+    assert [e["seq"] for e in events] == sorted(e["seq"] for e in events)
+    latest_two = db.list_events(limit=2)
+    assert len(latest_two) == 2
+    assert [e["summary_md"] for e in latest_two] == ["first", "second"]
+    assert len(db.list_rounds()) == 1
+
