@@ -13,6 +13,7 @@ from rika.blackboard import (
     atomic_write_text,
     compute_repo_hash,
     ensure_gitignore,
+    format_decisions_doc,
     get_staging_root,
     init_blackboard,
     redact_secrets,
@@ -264,3 +265,19 @@ def test_init_blackboard_creates_layout_and_is_idempotent(tmp_path: Path) -> Non
     assert (rika_dir / "DECISIONS.md").read_text(encoding="utf-8") == "custom decisions\n"
     assert (rika_dir / "MANIFEST.md").read_text(encoding="utf-8") == "custom manifest\n"
     assert (rika_dir / "config.toml").read_text(encoding="utf-8") == "# custom\n"
+
+
+def test_format_decisions_doc_measures_without_archiving_or_truncating(tmp_path: Path) -> None:
+    doc = format_decisions_doc(
+        [
+            {
+                "id": 1,
+                "title": "Big",
+                "body": "x" * 5000,
+                "supersedes_id": None,
+                "locked_at": "2026-12-13T00:00:00Z",
+            }
+        ]
+    )
+    assert len(doc) > 5000
+    assert "[archived]" not in doc

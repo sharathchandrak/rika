@@ -160,6 +160,11 @@ def _assemble_decisions_doc(
     return f"{header}\n\n" + "\n\n".join(blocks) + "\n"
 
 
+def format_decisions_doc(decisions: list[dict[str, Any]]) -> str:
+    """Render the unarchived `# Locked Decisions` document without disk or archive side effects."""
+    return _assemble_decisions_doc(decisions, set())
+
+
 def render_decisions_md(
     decisions: list[dict[str, Any]],
     max_chars: int,

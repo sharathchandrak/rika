@@ -9,7 +9,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import psutil
 
@@ -161,6 +161,19 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
 
 class LeaseError(RuntimeError):
     """Raised when a room lease cannot be acquired, renewed, released, or verified."""
+
+
+class PhaseTransitionError(ValueError):
+    """Raised when a room phase transition is not permitted."""
+
+
+ALLOWED_PHASE_TRANSITIONS: dict[str, frozenset[str]] = {
+    "INIT": frozenset({"COUNCIL"}),
+    "COUNCIL": frozenset({"CRITIQUE", "LOCKED"}),
+    "CRITIQUE": frozenset({"CRITIQUE", "LOCKED"}),
+    "LOCKED": frozenset({"LOCKED", "CRITIQUE", "BAKEOFF"}),
+    "BAKEOFF": frozenset({"LOCKED", "BAKEOFF"}),
+}
 
 
 def _utc_now() -> datetime:
@@ -684,6 +697,23 @@ class Database:
             ).fetchone()
         return _row_to_dict(row) if row is not None else None
 
+    def _archive_all_sessions(
+        self,
+        conn: sqlite3.Connection,
+        room_id: str,
+        archived_at: str,
+    ) -> int:
+        """Mark all active sessions for `room_id` as archived within an open transaction."""
+        cur = conn.execute(
+            """
+            UPDATE agent_sessions
+            SET is_active = 0, archived_at = ?
+            WHERE room_id = ? AND is_active = 1
+            """,
+            (archived_at, room_id),
+        )
+        return cur.rowcount
+
     def archive_session(
         self,
         agent_name: str,
@@ -701,6 +731,340 @@ class Database:
                 """,
                 (archived_at, room_id, agent_name),
             )
+
+    def archive_all_sessions(
+        self,
+        lease_token: str,
+        room_id: str = "default",
+    ) -> int:
+        """Mark all active sessions for `room_id` as archived and return the count."""
+        archived_at = _format_utc(_utc_now())
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            return self._archive_all_sessions(conn, room_id, archived_at)
+
+    def create_round(
+        self,
+        round_no: int,
+        attempt_no: int,
+        mode: Literal["COUNCIL", "CRITIQUE"],
+        quorum_required: int,
+        lease_token: str,
+        room_id: str = "default",
+    ) -> int:
+        """Create or retry a `rounds` row and mark `rooms.status = 'RUNNING'`."""
+        if round_no < 1:
+            raise ValueError(f"round_no must be >= 1, got {round_no}")
+        if attempt_no < 1:
+            raise ValueError(f"attempt_no must be >= 1, got {attempt_no}")
+        if quorum_required < 1:
+            raise ValueError(f"quorum_required must be >= 1, got {quorum_required}")
+        if mode not in ("COUNCIL", "CRITIQUE"):
+            raise ValueError(f"Invalid round mode: {mode}")
+
+        now_str = _format_utc(_utc_now())
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            room_row = conn.execute(
+                "SELECT id FROM rooms WHERE id = ?",
+                (room_id,),
+            ).fetchone()
+            if room_row is None:
+                raise KeyError(f"Room not found: {room_id}")
+
+            existing = conn.execute(
+                "SELECT id, attempt_no, status FROM rounds WHERE room_id = ? AND round_no = ?",
+                (room_id, round_no),
+            ).fetchone()
+
+            if existing is None:
+                cur = conn.execute(
+                    """
+                    INSERT INTO rounds (
+                        room_id, round_no, attempt_no, mode, status,
+                        quorum_required, succeeded_count, started_at, finished_at
+                    ) VALUES (?, ?, ?, ?, 'RUNNING', ?, 0, ?, NULL)
+                    """,
+                    (room_id, round_no, attempt_no, mode, quorum_required, now_str),
+                )
+                assert cur.lastrowid is not None
+                round_id = int(cur.lastrowid)
+            else:
+                if (
+                    existing["status"] not in ("FAILED", "QUORUM_NOT_MET", "PARTIAL_OK")
+                    or attempt_no <= int(existing["attempt_no"])
+                ):
+                    raise ValueError(
+                        f"Cannot rerun round {round_no} (status={existing['status']}, "
+                        f"existing_attempt={existing['attempt_no']}, requested_attempt={attempt_no})"
+                    )
+                round_id = int(existing["id"])
+                conn.execute(
+                    """
+                    UPDATE rounds
+                    SET attempt_no = ?,
+                        mode = ?,
+                        quorum_required = ?,
+                        status = 'RUNNING',
+                        succeeded_count = 0,
+                        started_at = ?,
+                        finished_at = NULL
+                    WHERE id = ?
+                    """,
+                    (attempt_no, mode, quorum_required, now_str, round_id),
+                )
+
+            conn.execute(
+                "UPDATE rooms SET status = 'RUNNING', updated_at = ? WHERE id = ?",
+                (now_str, room_id),
+            )
+            return round_id
+
+    def finish_round(
+        self,
+        round_no: int,
+        status: Literal["PARTIAL_OK", "COMPLETED", "QUORUM_NOT_MET", "FAILED"],
+        succeeded_count: int,
+        lease_token: str,
+        room_status: Literal["IDLE", "ERROR"] = "IDLE",
+        new_phase: str | None = None,
+        current_round: int | None = None,
+        room_id: str = "default",
+    ) -> None:
+        """Finalize a round row and update room status, phase, and `current_round`."""
+        now_str = _format_utc(_utc_now())
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            round_row = conn.execute(
+                "SELECT id FROM rounds WHERE room_id = ? AND round_no = ?",
+                (room_id, round_no),
+            ).fetchone()
+            if round_row is None:
+                raise LookupError(f"Round {round_no} not found for room '{room_id}'")
+
+            room_row = conn.execute(
+                "SELECT phase, current_round FROM rooms WHERE id = ?",
+                (room_id,),
+            ).fetchone()
+            if room_row is None:
+                raise KeyError(f"Room not found: {room_id}")
+
+            current_phase = str(room_row["phase"])
+            if new_phase is not None and new_phase != current_phase:
+                allowed = ALLOWED_PHASE_TRANSITIONS.get(current_phase, frozenset())
+                if new_phase not in allowed:
+                    raise PhaseTransitionError(
+                        f"Cannot transition room '{room_id}' from {current_phase} to {new_phase}"
+                    )
+
+            conn.execute(
+                """
+                UPDATE rounds
+                SET status = ?, succeeded_count = ?, finished_at = ?
+                WHERE id = ?
+                """,
+                (status, succeeded_count, now_str, int(round_row["id"])),
+            )
+
+            target_phase = new_phase if new_phase is not None else current_phase
+            target_round = (
+                current_round if current_round is not None else int(room_row["current_round"])
+            )
+            conn.execute(
+                """
+                UPDATE rooms
+                SET status = ?, phase = ?, current_round = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (room_status, target_phase, target_round, now_str, room_id),
+            )
+
+    def record_round_delta(
+        self,
+        round_no: int,
+        attempt_no: int,
+        delta_path: str,
+        content_md: str,
+        lease_token: str,
+        room_id: str = "default",
+    ) -> int:
+        """Insert a compiled round delta row and return its `seq`."""
+        created_at = _format_utc(_utc_now())
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO round_deltas (
+                    room_id, round_no, attempt_no, delta_path, content_md, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (room_id, round_no, attempt_no, delta_path, content_md, created_at),
+            )
+            assert cur.lastrowid is not None
+            return int(cur.lastrowid)
+
+    def get_unread_deltas(
+        self,
+        last_seen_seq: int,
+        room_id: str = "default",
+    ) -> list[dict[str, Any]]:
+        """Return deltas with `seq > last_seen_seq`, deduplicated to latest attempt per round."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT rd.*
+                FROM round_deltas rd
+                INNER JOIN (
+                    SELECT round_no, MAX(attempt_no) AS max_attempt
+                    FROM round_deltas
+                    WHERE room_id = ? AND seq > ?
+                    GROUP BY round_no
+                ) latest
+                  ON rd.round_no = latest.round_no AND rd.attempt_no = latest.max_attempt
+                WHERE rd.room_id = ? AND rd.seq > ?
+                ORDER BY rd.round_no ASC
+                """,
+                (room_id, last_seen_seq, room_id, last_seen_seq),
+            ).fetchall()
+        return [_row_to_dict(row) for row in rows]
+
+    def get_round_delta(
+        self,
+        round_no: int,
+        room_id: str = "default",
+    ) -> dict[str, Any] | None:
+        """Return the latest `attempt_no` delta row for `round_no`, or `None`."""
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT * FROM round_deltas
+                WHERE room_id = ? AND round_no = ?
+                ORDER BY attempt_no DESC
+                LIMIT 1
+                """,
+                (room_id, round_no),
+            ).fetchone()
+        return _row_to_dict(row) if row is not None else None
+
+    def list_round_agent_outcomes(
+        self,
+        round_no: int,
+        room_id: str = "default",
+    ) -> dict[str, dict[str, Any]]:
+        """Return the latest turn outcome event per non-`rika` agent for `round_no`."""
+        with self.connect() as conn:
+            rows = conn.execute(
+                """
+                SELECT e.*
+                FROM events e
+                INNER JOIN (
+                    SELECT author, MAX(seq) AS max_seq
+                    FROM events
+                    WHERE room_id = ?
+                      AND round_no = ?
+                      AND author != 'rika'
+                      AND type IN (
+                          'TURN_OK', 'TURN_RATE_LIMITED', 'TURN_TIMEOUT',
+                          'TURN_ERROR', 'COOLDOWN_SKIPPED'
+                      )
+                    GROUP BY author
+                ) latest
+                  ON e.seq = latest.max_seq
+                ORDER BY e.seq ASC
+                """,
+                (room_id, round_no),
+            ).fetchall()
+        return {str(row["author"]): _row_to_dict(row) for row in rows}
+
+    def has_prior_turn_ok(
+        self,
+        agent_name: str,
+        before_round_no: int,
+        room_id: str = "default",
+    ) -> bool:
+        """Return whether `agent_name` succeeded in any round strictly before `before_round_no`."""
+        with self.connect() as conn:
+            row = conn.execute(
+                """
+                SELECT 1 FROM events
+                WHERE room_id = ? AND author = ? AND type = 'TURN_OK' AND round_no < ?
+                LIMIT 1
+                """,
+                (room_id, agent_name, before_round_no),
+            ).fetchone()
+        return row is not None
+
+    def lock_decision(
+        self,
+        title: str,
+        body: str,
+        supersedes_id: int | None,
+        lease_token: str,
+        room_id: str = "default",
+    ) -> tuple[int, int, list[dict[str, Any]]]:
+        """Lock a decision atomically, transition phase to `LOCKED`, and archive sessions."""
+        now_str = _format_utc(_utc_now())
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            room_row = conn.execute(
+                "SELECT phase, decisions_rev FROM rooms WHERE id = ?",
+                (room_id,),
+            ).fetchone()
+            if room_row is None:
+                raise KeyError(f"Room not found: {room_id}")
+
+            current_phase = str(room_row["phase"])
+            if current_phase != "LOCKED" and "LOCKED" not in ALLOWED_PHASE_TRANSITIONS.get(
+                current_phase, frozenset()
+            ):
+                raise PhaseTransitionError(
+                    f"Cannot lock decision while room '{room_id}' is in phase {current_phase}"
+                )
+
+            if supersedes_id is not None:
+                if supersedes_id < 1:
+                    raise LookupError(f"Invalid supersedes_id: {supersedes_id}")
+                target = conn.execute(
+                    "SELECT id FROM decisions WHERE id = ? AND room_id = ?",
+                    (supersedes_id, room_id),
+                ).fetchone()
+                if target is None:
+                    raise LookupError(
+                        f"Superseded decision D-{supersedes_id} not found in room '{room_id}'"
+                    )
+
+            cur = conn.execute(
+                """
+                INSERT INTO decisions (room_id, title, body, supersedes_id, locked_at)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (room_id, title, body, supersedes_id, now_str),
+            )
+            assert cur.lastrowid is not None
+            decision_id = int(cur.lastrowid)
+
+            new_rev = int(room_row["decisions_rev"]) + 1
+            conn.execute(
+                """
+                UPDATE rooms
+                SET phase = 'LOCKED', decisions_rev = ?, updated_at = ?
+                WHERE id = ?
+                """,
+                (new_rev, now_str, room_id),
+            )
+
+            self._archive_all_sessions(conn, room_id, now_str)
+            self._insert_event(
+                conn,
+                round_no=None,
+                author="rika",
+                event_type="DECISION_LOCKED",
+                summary_md=f"Locked D-{decision_id}: {title}",
+                room_id=room_id,
+                created_at=now_str,
+            )
+
+            rows = conn.execute(
+                "SELECT * FROM decisions WHERE room_id = ? ORDER BY id ASC",
+                (room_id,),
+            ).fetchall()
+            decisions = [_row_to_dict(row) for row in rows]
+            return decision_id, new_rev, decisions
 
     def get_latest_round(self, room_id: str = "default") -> dict[str, Any] | None:
         """Return the highest-numbered round for `room_id`, or `None`."""
@@ -729,9 +1093,62 @@ class Database:
             ).fetchall()
         return [_row_to_dict(row) for row in rows]
 
+    def _insert_event(
+        self,
+        conn: sqlite3.Connection,
+        round_no: int | None,
+        author: str,
+        event_type: str,
+        summary_md: str | None = None,
+        artifact_path: str | None = None,
+        exit_code: int | None = None,
+        duration_ms: int | None = None,
+        room_id: str = "default",
+        created_at: str | None = None,
+    ) -> int:
+        """Insert an event inside an open transaction, redacting secrets from `summary_md`."""
+        resolved_round_no = round_no
+        if resolved_round_no is None:
+            room_row = conn.execute(
+                "SELECT current_round FROM rooms WHERE id = ?",
+                (room_id,),
+            ).fetchone()
+            if room_row is None:
+                raise KeyError(f"Room not found: {room_id}")
+            resolved_round_no = int(room_row["current_round"])
+
+        redacted_summary = summary_md
+        if redacted_summary is not None:
+            from rika.blackboard import redact_secrets
+
+            redacted_summary = redact_secrets(redacted_summary)
+
+        timestamp = created_at if created_at is not None else _format_utc(_utc_now())
+        cur = conn.execute(
+            """
+            INSERT INTO events (
+                room_id, round_no, author, type, summary_md,
+                artifact_path, exit_code, duration_ms, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                room_id,
+                resolved_round_no,
+                author,
+                event_type,
+                redacted_summary,
+                artifact_path,
+                exit_code,
+                duration_ms,
+                timestamp,
+            ),
+        )
+        assert cur.lastrowid is not None
+        return int(cur.lastrowid)
+
     def log_event(
         self,
-        round_no: int,
+        round_no: int | None,
         author: str,
         event_type: str,
         summary_md: str | None = None,
@@ -742,29 +1159,18 @@ class Database:
         room_id: str = "default",
     ) -> int:
         """Append an event to `events` and return its sequence ID."""
-        created_at = _format_utc(_utc_now())
         with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
-            cur = conn.execute(
-                """
-                INSERT INTO events (
-                    room_id, round_no, author, type, summary_md,
-                    artifact_path, exit_code, duration_ms, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    room_id,
-                    round_no,
-                    author,
-                    event_type,
-                    summary_md,
-                    artifact_path,
-                    exit_code,
-                    duration_ms,
-                    created_at,
-                ),
+            return self._insert_event(
+                conn,
+                round_no=round_no,
+                author=author,
+                event_type=event_type,
+                summary_md=summary_md,
+                artifact_path=artifact_path,
+                exit_code=exit_code,
+                duration_ms=duration_ms,
+                room_id=room_id,
             )
-            assert cur.lastrowid is not None
-            return int(cur.lastrowid)
 
     def _reap_unowned_processes(
         self,

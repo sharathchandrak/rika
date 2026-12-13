@@ -10,7 +10,7 @@ from pathlib import Path
 import psutil
 import pytest
 
-from rika.db import Database, LeaseError
+from rika.db import Database, LeaseError, PhaseTransitionError
 
 
 def _setup_db(tmp_path: Path) -> Database:
@@ -478,3 +478,157 @@ def test_process_unregister_and_list_decisions(tmp_path: Path) -> None:
     decisions = db.list_decisions()
     assert len(decisions) == 1
     assert decisions[0]["title"] == "Use WAL"
+
+
+def test_unread_deltas_deduplicates_retry_attempts_by_round(tmp_path: Path) -> None:
+    db = Database(tmp_path / "state.sqlite")
+    db.init_schema()
+    db.ensure_default_room()
+    tok = db.acquire_lease("council", os.getpid(), None)
+    seq1 = db.record_round_delta(1, 1, ".rika/deltas/r1_delta.md", "attempt 1", tok)
+    seq2 = db.record_round_delta(1, 2, ".rika/deltas/r1_delta.md", "attempt 2", tok)
+    seq3 = db.record_round_delta(2, 1, ".rika/deltas/r2_delta.md", "round 2", tok)
+    unread_all = db.get_unread_deltas(0)
+    assert [(r["round_no"], r["attempt_no"], r["seq"]) for r in unread_all] == [
+        (1, 2, seq2),
+        (2, 1, seq3),
+    ]
+    assert db.get_unread_deltas(seq1) == unread_all
+    assert db.get_unread_deltas(seq3) == []
+    latest_r1 = db.get_round_delta(1)
+    assert latest_r1 is not None and latest_r1["attempt_no"] == 2
+    assert db.get_round_delta(99) is None
+
+
+def test_create_round_allows_rerun_after_failed_or_quorum_not_met_and_filters_rika_outcomes(
+    tmp_path: Path,
+) -> None:
+    db = Database(tmp_path / "state.sqlite")
+    db.init_schema()
+    db.ensure_default_room()
+    tok = db.acquire_lease("council", os.getpid(), None)
+    r_id1 = db.create_round(1, 1, "COUNCIL", 2, tok)
+    assert r_id1 > 0
+    assert db.get_room()["status"] == "RUNNING"
+
+    # Cannot overwrite an active RUNNING round
+    with pytest.raises(ValueError):
+        db.create_round(1, 2, "COUNCIL", 2, tok)
+
+    db.log_event(1, "rika", "TURN_ERROR", "system note", lease_token=tok)
+    db.log_event(1, "agy", "TURN_RATE_LIMITED", "429", lease_token=tok)
+    db.log_event(1, "agy", "TURN_OK", "ok", artifact_path="staged.md", lease_token=tok)
+    outcomes = db.list_round_agent_outcomes(1)
+    assert list(outcomes.keys()) == ["agy"]
+    assert outcomes["agy"]["type"] == "TURN_OK"
+
+    db.finish_round(1, "QUORUM_NOT_MET", 1, tok)
+    assert db.get_room()["status"] == "IDLE"
+
+    # Cannot rerun with same or lower attempt_no
+    with pytest.raises(ValueError):
+        db.create_round(1, 1, "COUNCIL", 2, tok)
+
+    r_id2 = db.create_round(1, 2, "COUNCIL", 2, tok)
+    assert r_id2 == r_id1
+    latest = db.get_latest_round()
+    assert latest is not None
+    assert latest["attempt_no"] == 2
+    assert latest["status"] == "RUNNING"
+
+    # Cannot rerun a COMPLETED round
+    db.finish_round(1, "COMPLETED", 2, tok, new_phase="COUNCIL", current_round=1)
+    with pytest.raises(ValueError):
+        db.create_round(1, 3, "COUNCIL", 2, tok)
+
+
+def test_finish_round_validates_round_existence_and_phase_transitions(tmp_path: Path) -> None:
+    db = _setup_db(tmp_path)
+    tok = db.acquire_lease("council", os.getpid(), None)
+
+    with pytest.raises(LookupError):
+        db.finish_round(1, "FAILED", 0, tok)
+
+    db.create_round(1, 1, "COUNCIL", 2, tok)
+    with pytest.raises(PhaseTransitionError):
+        db.finish_round(1, "COMPLETED", 2, tok, new_phase="BAKEOFF")
+
+    db.finish_round(1, "COMPLETED", 2, tok, new_phase="COUNCIL", current_round=1)
+    assert db.get_room()["phase"] == "COUNCIL"
+    assert db.get_room()["current_round"] == 1
+    assert db.has_prior_turn_ok("agy", before_round_no=2) is False
+
+    db.log_event(1, "agy", "TURN_OK", "ok", lease_token=tok)
+    assert db.has_prior_turn_ok("agy", before_round_no=1) is False
+    assert db.has_prior_turn_ok("agy", before_round_no=2) is True
+
+
+def test_lock_decision_validates_phase_supersedes_and_archives_sessions(tmp_path: Path) -> None:
+    db = Database(tmp_path / "state.sqlite")
+    db.init_schema()
+    db.ensure_default_room()
+    tok = db.acquire_lease("council", os.getpid(), None)
+    with pytest.raises(PhaseTransitionError):
+        db.lock_decision("Too early", "Still in INIT", None, tok)
+    db.create_round(1, 1, "COUNCIL", 2, tok)
+    db.finish_round(1, "COMPLETED", 2, tok, new_phase="COUNCIL", current_round=1)
+    db.upsert_session("agy", "sess-1", 1, 1, 0, str(tmp_path), "OK", "2026-12-13T00:00:00Z", tok)
+    db.set_agent_health(
+        "codex",
+        "RATE_LIMITED",
+        cooldown_until="2099-01-01T00:00:00Z",
+        last_error="429",
+        lease_token=tok,
+    )
+    with pytest.raises(LookupError):
+        db.lock_decision("Bad ref", "Missing target", 99, tok)
+    with pytest.raises(LookupError):
+        db.lock_decision("Zero ref", "Invalid id", 0, tok)
+
+    d_id, rev, decisions = db.lock_decision("Use WAL", "Canonical SQLite", None, tok)
+    assert d_id == 1 and rev == 1 and len(decisions) == 1
+    assert db.get_room()["phase"] == "LOCKED"
+    assert db.get_active_session("agy") is None
+    assert db.get_agent_health("codex")["status"] == "RATE_LIMITED"
+
+    # LOCKED -> LOCKED with valid supersedes_id works
+    d_id2, rev2, decisions2 = db.lock_decision("Use WAL v2", "Updated", d_id, tok)
+    assert d_id2 == 2 and rev2 == 2 and len(decisions2) == 2
+    assert decisions2[1]["supersedes_id"] == 1
+
+    with db.connect() as conn:
+        lock_events = conn.execute(
+            "SELECT * FROM events WHERE type = 'DECISION_LOCKED' ORDER BY seq ASC"
+        ).fetchall()
+        assert len(lock_events) == 2
+        assert all(row["round_no"] == 1 and row["author"] == "rika" for row in lock_events)
+
+
+def test_log_event_resolves_current_round_and_redacts_secrets_and_archive_all(
+    tmp_path: Path,
+) -> None:
+    db = _setup_db(tmp_path)
+    tok = db.acquire_lease("council", os.getpid(), None)
+    db.create_round(1, 1, "COUNCIL", 2, tok)
+    db.finish_round(1, "COMPLETED", 2, tok, new_phase="COUNCIL", current_round=1)
+
+    seq = db.log_event(
+        None,
+        "rika",
+        "ROUND_COMPILED",
+        summary_md="Authorization: Bearer sk-live-secret987654",
+        lease_token=tok,
+    )
+    with db.connect() as conn:
+        row = conn.execute("SELECT * FROM events WHERE seq = ?", (seq,)).fetchone()
+        assert row is not None
+        assert row["round_no"] == 1
+        assert "sk-live-secret987654" not in row["summary_md"]
+        assert "[REDACTED]" in row["summary_md"]
+
+    db.upsert_session("agy", "s1", 1, 1, 0, str(tmp_path), "OK", "2026-12-13T00:00:00Z", tok)
+    db.upsert_session("codex", "s2", 1, 1, 0, str(tmp_path), "OK", "2026-12-13T00:00:00Z", tok)
+    assert db.archive_all_sessions(tok) == 2
+    assert db.archive_all_sessions(tok) == 0
+    assert db.get_active_session("agy") is None
+    assert db.get_active_session("codex") is None
