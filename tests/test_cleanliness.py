@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import subprocess
 from pathlib import Path
 
@@ -216,3 +217,57 @@ def test_cleanliness_non_git_when_git_binary_missing(
     snap = capture_cleanliness_snapshot(nongit)
     assert snap.is_git_repo is False
     assert "notes.txt" in snap.worktree_hashes
+
+
+def test_cleanliness_detects_new_and_modified_symlinks_in_nongit_and_rika(
+    tmp_path: Path,
+) -> None:
+    # 1) Non-git directory: file symlink and directory symlink added/modified/deleted
+    nongit = tmp_path / "nongit_sym"
+    nongit.mkdir()
+    target_a = tmp_path / "outside_a.txt"
+    target_a.write_text("outside A\n", encoding="utf-8")
+    target_b = tmp_path / "outside_b.txt"
+    target_b.write_text("outside B\n", encoding="utf-8")
+    outside_dir = tmp_path / "outside_dir"
+    outside_dir.mkdir()
+
+    (nongit / "keep.txt").write_text("keep\n", encoding="utf-8")
+    before = capture_cleanliness_snapshot(nongit)
+    assert verify_cleanliness_unchanged(before, nongit) == []
+
+    file_link = nongit / "rogue_file_link"
+    dir_link = nongit / "rogue_dir_link"
+    os.symlink(target_a, file_link)
+    os.symlink(outside_dir, dir_link, target_is_directory=True)
+
+    drift_added = verify_cleanliness_unchanged(before, nongit)
+    assert any("rogue_file_link" in item for item in drift_added)
+    assert any("rogue_dir_link" in item for item in drift_added)
+
+    snap_with_links = capture_cleanliness_snapshot(nongit)
+    assert snap_with_links.worktree_hashes["rogue_file_link"].startswith("SYMLINK:")
+    assert snap_with_links.worktree_hashes["rogue_dir_link"].startswith("SYMLINK:")
+
+    file_link.unlink()
+    os.symlink(target_b, file_link)
+    drift_retargeted = verify_cleanliness_unchanged(snap_with_links, nongit)
+    assert any("modified: rogue_file_link" in item for item in drift_retargeted)
+
+    # 2) Git repo `.rika/` symlink detection
+    repo = tmp_path / "git_sym"
+    _init_git_repo(repo)
+    (repo / "README.md").write_text("hi\n", encoding="utf-8")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-m", "init")
+    rika_dir = repo / ".rika"
+    rika_dir.mkdir()
+    (rika_dir / "BRIEF.md").write_text("# Brief\n", encoding="utf-8")
+
+    repo_before = capture_cleanliness_snapshot(repo, include_rika=True)
+    os.symlink(target_a, rika_dir / "rogue_rika_link")
+    os.symlink(outside_dir, rika_dir / "rogue_rika_dir_link", target_is_directory=True)
+    drift_rika = verify_cleanliness_unchanged(repo_before, repo, include_rika=True)
+    assert any(".rika/rogue_rika_link" in item for item in drift_rika)
+    assert any(".rika/rogue_rika_dir_link" in item for item in drift_rika)
+

@@ -79,7 +79,7 @@ def _validate_title(title: str | None) -> str:
 
 def parse_lock_edit_template(text: str) -> tuple[str, int | None, str]:
     """Parse `title`, `supersedes_id`, and Markdown `body` from an edit template."""
-    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    normalized = text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     lines = normalized.split("\n")
 
     sep_idx: int | None = None
@@ -179,7 +179,7 @@ def launch_editor_for_lock(initial_content: str) -> str:
         except (OSError, subprocess.SubprocessError) as exc:
             raise LockError(f"Editor command failed: {exc}") from exc
 
-        return tmp_path.read_text(encoding="utf-8")
+        return tmp_path.read_text(encoding="utf-8-sig")
     finally:
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)

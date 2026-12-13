@@ -36,9 +36,13 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-def _is_regular_non_symlink(path: Path) -> bool:
-    """Return True if path exists as a regular file and is not a symlink."""
-    return path.is_file() and not path.is_symlink()
+def _entry_digest(path: Path) -> str | None:
+    """Return a SHA-256 digest for a regular file or `SYMLINK:<target>` for a symlink."""
+    if path.is_symlink():
+        return f"SYMLINK:{os.readlink(path)}"
+    if path.is_file():
+        return _sha256_file(path)
+    return None
 
 
 def _is_rika_rel_path(rel_posix: str) -> bool:
@@ -129,51 +133,57 @@ def _capture_git_worktree(workspace_root: Path) -> tuple[list[str], dict[str, st
             if _is_rika_rel_path(rel_posix):
                 continue
             target = workspace_root / rel_path
-            if _is_regular_non_symlink(target):
-                worktree_hashes[rel_posix] = _sha256_file(target)
+            if (digest := _entry_digest(target)) is not None:
+                worktree_hashes[rel_posix] = digest
 
     return status_lines, worktree_hashes
 
 
-def _capture_non_git_worktree(workspace_root: Path) -> dict[str, str]:
-    """Walk non-git directory skipping ignored subtrees and hash all regular files."""
-    worktree_hashes: dict[str, str] = {}
-    for dirpath, dirnames, filenames in os.walk(workspace_root, followlinks=False):
+def _walk_hash_tree(
+    root: Path,
+    *,
+    skip_dirs: frozenset[str] = frozenset(),
+    skip_rel_files: frozenset[str] = frozenset(),
+) -> dict[str, str]:
+    """Walk `root` without following symlinks and map relative POSIX paths to digests."""
+    hashes: dict[str, str] = {}
+    for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
         current = Path(dirpath)
-        dirnames[:] = sorted(
-            name
-            for name in dirnames
-            if name not in _NON_GIT_SKIP_DIRS and not (current / name).is_symlink()
-        )
+        kept_dirs: list[str] = []
+        for name in sorted(dirnames):
+            if name in skip_dirs:
+                continue
+            candidate = current / name
+            if candidate.is_symlink():
+                rel_posix = candidate.relative_to(root).as_posix()
+                hashes[rel_posix] = f"SYMLINK:{os.readlink(candidate)}"
+            else:
+                kept_dirs.append(name)
+        dirnames[:] = kept_dirs
+
         for name in sorted(filenames):
             candidate = current / name
-            if _is_regular_non_symlink(candidate):
-                rel_posix = candidate.relative_to(workspace_root).as_posix()
-                worktree_hashes[rel_posix] = _sha256_file(candidate)
-    return worktree_hashes
+            rel_posix = candidate.relative_to(root).as_posix()
+            if rel_posix in skip_rel_files and not candidate.is_symlink():
+                continue
+            if (digest := _entry_digest(candidate)) is not None:
+                hashes[rel_posix] = digest
+    return hashes
+
+
+def _capture_non_git_worktree(workspace_root: Path) -> dict[str, str]:
+    """Walk non-git directory skipping ignored subtrees and hash regular files/symlinks."""
+    return _walk_hash_tree(workspace_root, skip_dirs=_NON_GIT_SKIP_DIRS)
 
 
 def _capture_rika_hashes(workspace_root: Path) -> dict[str, str]:
-    """Hash all regular files under `.rika/` except mutable SQLite state files."""
+    """Hash regular files and symlinks under `.rika/` except mutable SQLite state files."""
     rika_dir = workspace_root / ".rika"
-    if not rika_dir.is_dir() or rika_dir.is_symlink():
+    if rika_dir.is_symlink():
+        return {".": f"SYMLINK:{os.readlink(rika_dir)}"}
+    if not rika_dir.is_dir():
         return {}
-
-    rika_hashes: dict[str, str] = {}
-    for dirpath, dirnames, filenames in os.walk(rika_dir, followlinks=False):
-        current = Path(dirpath)
-        dirnames[:] = sorted(
-            name for name in dirnames if not (current / name).is_symlink()
-        )
-        for name in sorted(filenames):
-            candidate = current / name
-            if not _is_regular_non_symlink(candidate):
-                continue
-            rel_posix = candidate.relative_to(rika_dir).as_posix()
-            if rel_posix in _RIKA_SQLITE_FILES:
-                continue
-            rika_hashes[rel_posix] = _sha256_file(candidate)
-    return rika_hashes
+    return _walk_hash_tree(rika_dir, skip_rel_files=_RIKA_SQLITE_FILES)
 
 
 def _diff_hash_maps(

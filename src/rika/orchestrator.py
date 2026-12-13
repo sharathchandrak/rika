@@ -14,7 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, NoReturn
 
 from rika.adapters import BaseAdapter, StreamEvent, TurnResult, get_adapter
 from rika.adapters.base import resolve_adapter_binary
@@ -328,6 +328,10 @@ def _prepare_retry_plan(
             f"All enabled agents already succeeded in round {round_no}; nothing to retry."
         )
 
+    repo_root = rika_dir.parent
+    for name, outcome in prior_ok_outcomes.items():
+        _read_prior_turn_text(repo_root, rika_dir, round_no, name, outcome)
+
     brief_md = _read_optional_text(rika_dir / "BRIEF.md")
     return _RoundPlan(
         command_name="retry",
@@ -638,6 +642,23 @@ def _cancel_pending_tasks(
             task.cancel()
 
 
+async def _abort_on_heartbeat_done(
+    heartbeat_task: asyncio.Task[None],
+    pending_tasks: set[asyncio.Task[TurnResult]],
+    all_agent_tasks: list[asyncio.Task[TurnResult]],
+) -> NoReturn:
+    for task in pending_tasks:
+        if not task.done():
+            task.cancel()
+    await asyncio.gather(*all_agent_tasks, return_exceptions=True)
+    if heartbeat_task.cancelled():
+        raise asyncio.CancelledError()
+    hb_exc = heartbeat_task.exception()
+    raise OrchestrationError(
+        f"Room lease lost during round execution: {hb_exc}"
+    ) from hb_exc
+
+
 async def _execute_round_async(
     *,
     turns: list[_PreparedTurn],
@@ -684,6 +705,11 @@ async def _execute_round_async(
 
     try:
         while pending_tasks:
+            if heartbeat_task.done():
+                await _abort_on_heartbeat_done(
+                    heartbeat_task, pending_tasks, all_agent_tasks
+                )
+
             now_loop = loop.time()
             active_deadline = (
                 min(grace_deadline, round_deadline)
@@ -692,15 +718,14 @@ async def _execute_round_async(
             )
             timeout = active_deadline - now_loop
             if timeout <= 0.0:
-                if grace_deadline is not None and grace_deadline <= round_deadline:
+                if grace_deadline is not None and grace_deadline < round_deadline:
                     _cancel_pending_tasks(pending_tasks, task_to_agent, grace_killed)
                 else:
                     _cancel_pending_tasks(pending_tasks, task_to_agent, deadline_killed)
                 break
 
             watch_set: set[asyncio.Task[Any]] = set(pending_tasks)
-            if not heartbeat_task.done():
-                watch_set.add(heartbeat_task)
+            watch_set.add(heartbeat_task)
 
             done, _ = await asyncio.wait(
                 watch_set,
@@ -709,21 +734,16 @@ async def _execute_round_async(
             )
 
             if not done:
-                if grace_deadline is not None and grace_deadline <= round_deadline:
+                if grace_deadline is not None and grace_deadline < round_deadline:
                     _cancel_pending_tasks(pending_tasks, task_to_agent, grace_killed)
                 else:
                     _cancel_pending_tasks(pending_tasks, task_to_agent, deadline_killed)
                 break
 
             if heartbeat_task in done:
-                hb_exc = None if heartbeat_task.cancelled() else heartbeat_task.exception()
-                for task in pending_tasks:
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(*all_agent_tasks, return_exceptions=True)
-                raise OrchestrationError(
-                    f"Room lease lost during round execution: {hb_exc}"
-                ) from hb_exc
+                await _abort_on_heartbeat_done(
+                    heartbeat_task, pending_tasks, all_agent_tasks
+                )
 
             for task in done:
                 if task not in task_to_agent:
@@ -769,7 +789,10 @@ async def _execute_round_async(
                     round_deadline,
                 )
                 if grace_deadline <= loop.time():
-                    _cancel_pending_tasks(pending_tasks, task_to_agent, grace_killed)
+                    killed = (
+                        grace_killed if grace_deadline < round_deadline else deadline_killed
+                    )
+                    _cancel_pending_tasks(pending_tasks, task_to_agent, killed)
                     break
 
         await asyncio.gather(*all_agent_tasks, return_exceptions=True)
@@ -926,7 +949,12 @@ def _read_prior_turn_text(
 ) -> str:
     published_path = rika_dir / "artifacts" / f"r{round_no}_{agent_name}.md"
     if published_path.is_file():
-        return published_path.read_text(encoding="utf-8")
+        try:
+            return published_path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError) as exc:
+            raise OrchestrationError(
+                f"Unreadable prior TURN_OK artifact for '{agent_name}' in round {round_no}: {exc}"
+            ) from exc
 
     raw_art = outcome.get("artifact_path")
     if raw_art:
@@ -934,7 +962,12 @@ def _read_prior_turn_text(
         if not art_path.is_absolute():
             art_path = repo_root / art_path
         if art_path.is_file():
-            return art_path.read_text(encoding="utf-8")
+            try:
+                return art_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as exc:
+                raise OrchestrationError(
+                    f"Unreadable prior TURN_OK artifact for '{agent_name}' in round {round_no}: {exc}"
+                ) from exc
 
     raise OrchestrationError(
         f"Missing prior TURN_OK artifact for '{agent_name}' in round {round_no}."
@@ -980,7 +1013,7 @@ def _record_turn_ok_updates(
         else:
             db.upsert_session(
                 agent_name=name,
-                cli_session_id=res.cli_session_id,
+                cli_session_id=res.cli_session_id or turn.session_id,
                 last_seen_seq=turn.delivered_seq,
                 turn_count=turn.prev_turn_count + 1,
                 decisions_rev=plan.room_decisions_rev,
@@ -1046,6 +1079,29 @@ def _finalize_unmet_round(
     )
 
 
+def _fail_round_cleanliness(
+    db: Database,
+    round_no: int,
+    summary: str,
+    lease_token: str,
+) -> None:
+    db.archive_all_sessions(lease_token)
+    db.log_event(
+        round_no,
+        "rika",
+        "TURN_ERROR",
+        summary_md=summary,
+        lease_token=lease_token,
+    )
+    db.finish_round(
+        round_no,
+        "FAILED",
+        0,
+        lease_token,
+        room_status="ERROR",
+    )
+
+
 def _publish_and_finalize_round(
     *,
     repo_root: Path,
@@ -1068,25 +1124,13 @@ def _publish_and_finalize_round(
         if use_isolated_retry and wt_snapshot is not None and wt_dir is not None:
             drift.extend(verify_cleanliness_unchanged(wt_snapshot, wt_dir, include_rika=True))
     except CleanlinessError as exc:
-        raise OrchestrationError(f"Cleanliness verification failed: {exc}") from exc
+        summary = f"Cleanliness verification failed: {exc}"
+        _fail_round_cleanliness(db, plan.round_no, summary, lease_token)
+        raise OrchestrationError(summary) from exc
 
     if drift:
-        db.archive_all_sessions(lease_token)
         summary = "Read-only cleanliness violation detected: " + "; ".join(drift[:5])
-        db.log_event(
-            plan.round_no,
-            "rika",
-            "TURN_ERROR",
-            summary_md=summary,
-            lease_token=lease_token,
-        )
-        db.finish_round(
-            plan.round_no,
-            "FAILED",
-            0,
-            lease_token,
-            room_status="ERROR",
-        )
+        _fail_round_cleanliness(db, plan.round_no, summary, lease_token)
         raise OrchestrationError(summary)
 
     attempt_succeeded = [name for name, res in results.items() if res.status == "OK"]
@@ -1252,7 +1296,7 @@ def _publish_and_finalize_round(
     )
 
     all_ok = (
-        len(ordered_ok_agents) == len(plan.enabled_agents)
+        all(name in peer_texts for name in plan.enabled_agents)
         and not failed_results
         and not skipped_cooldowns
     )

@@ -880,3 +880,561 @@ print(json.dumps({{"type": "result", "is_error": False, "result": {claude_reply!
     finally:
         monkeypatch.setattr(Database, "renew_lease", orig_renew)
 
+
+def test_post_round_cleanliness_error_marks_failed_and_error_for_repo_and_retry_workspace(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _setup_cache_env(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    (repo / "src.py").write_text("x = 1\n", encoding="utf-8")
+    _git(repo, "add", "src.py")
+    _git(repo, "commit", "-m", "init")
+    init_blackboard(repo)
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-m", "gitignore")
+
+    claude_mode = tmp_path / "claude_mode.txt"
+    claude_mode.write_text("OK", encoding="utf-8")
+    ok_reply = _brief_reply("Keep clean", "Safe")
+
+    fake_agy = _make_agy_script(
+        tmp_path,
+        f"""
+print(json.dumps({{"event": "init", "conversation_id": session_id}}), flush=True)
+print(json.dumps({{"event": "result", "result": {{"conversation_id": session_id, "status": "SUCCESS", "response": {ok_reply!r}}}}}), flush=True)
+""",
+    )
+    fake_codex = _make_codex_script(
+        tmp_path,
+        f"""
+out_path.write_text({ok_reply!r}, encoding="utf-8")
+print(json.dumps({{"type": "thread.started", "thread_id": session_id}}), flush=True)
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": {ok_reply!r}}}}}), flush=True)
+print(json.dumps({{"type": "turn.completed"}}), flush=True)
+""",
+    )
+    fake_claude = _make_claude_script(
+        tmp_path,
+        f"""
+if Path({repr(str(claude_mode))}).read_text(encoding="utf-8").strip() == "FAIL":
+    sys.exit(1)
+print(json.dumps({{"type": "result", "is_error": False, "result": {ok_reply!r}, "session_id": session_id}}), flush=True)
+""",
+    )
+    _patch_fake_binaries(
+        monkeypatch,
+        {"agy": fake_agy, "codex": fake_codex, "claude": fake_claude},
+    )
+
+    import rika.orchestrator as orch
+    from rika.cleanliness import CleanlinessError
+
+    # 1) CleanlinessError on repo_root post-round check
+    def _boom_repo(*args, **kwargs):
+        del args, kwargs
+        raise CleanlinessError("simulated post-round git failure")
+
+    monkeypatch.setattr(orch, "verify_cleanliness_unchanged", _boom_repo)
+    with pytest.raises(OrchestrationError, match="Cleanliness verification failed"):
+        run_council(repo, task="Check CleanlinessError")
+
+    db = Database(repo / ".rika" / "state.sqlite")
+    assert db.get_latest_round()["status"] == "FAILED"
+    assert db.get_room()["status"] == "ERROR"
+    assert db.get_active_session("agy") is None
+    with db.connect() as conn:
+        err_rows = conn.execute(
+            "SELECT summary_md FROM events WHERE author = 'rika' AND type = 'TURN_ERROR'"
+        ).fetchall()
+        assert len(err_rows) == 1
+        assert "Cleanliness verification failed" in err_rows[0]["summary_md"]
+
+    # 2) CleanlinessError on isolated retry_workspace post-round check
+    monkeypatch.undo()
+    _setup_cache_env(tmp_path, monkeypatch)
+    _patch_fake_binaries(
+        monkeypatch,
+        {"agy": fake_agy, "codex": fake_codex, "claude": fake_claude},
+    )
+    claude_mode.write_text("FAIL", encoding="utf-8")
+    r1 = run_council(repo, task="Check retry CleanlinessError")
+    assert r1.status == "PARTIAL_OK"
+
+    orig_verify = orch.verify_cleanliness_unchanged
+    calls = 0
+
+    def _boom_on_retry_ws(before, workspace_root, include_rika=True):
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise CleanlinessError("simulated retry workspace failure")
+        return orig_verify(before, workspace_root, include_rika=include_rika)
+
+    monkeypatch.setattr(orch, "verify_cleanliness_unchanged", _boom_on_retry_ws)
+    claude_mode.write_text("OK", encoding="utf-8")
+    with pytest.raises(OrchestrationError, match="Cleanliness verification failed"):
+        run_retry(repo)
+
+    assert db.get_latest_round()["status"] == "FAILED"
+    assert db.get_room()["status"] == "ERROR"
+    assert db.get_active_session("agy") is None
+    assert db.get_active_session("codex") is None
+
+
+def test_retry_missing_prior_turn_ok_artifact_fails_before_create_round_or_spawn(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _setup_cache_env(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    init_blackboard(repo)
+
+    spawned_marker = tmp_path / "agent_spawned.txt"
+    codex_mode = tmp_path / "codex_mode.txt"
+    codex_mode.write_text("FAIL", encoding="utf-8")
+
+    agy_reply = _brief_reply("Agy stance", "Fast path")
+    codex_reply = _brief_reply("Codex stance", "Safe path")
+
+    fake_agy = _make_agy_script(
+        tmp_path,
+        f"""
+print(json.dumps({{"event": "init", "conversation_id": session_id}}), flush=True)
+print(json.dumps({{"event": "result", "result": {{"conversation_id": session_id, "status": "SUCCESS", "response": {agy_reply!r}}}}}), flush=True)
+""",
+    )
+    fake_codex = _make_codex_script(
+        tmp_path,
+        f"""
+if Path({repr(str(codex_mode))}).read_text(encoding="utf-8").strip() == "FAIL":
+    sys.exit(1)
+Path({repr(str(spawned_marker))}).write_text("codex", encoding="utf-8")
+out_path.write_text({codex_reply!r}, encoding="utf-8")
+print(json.dumps({{"type": "thread.started", "thread_id": session_id}}), flush=True)
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": {codex_reply!r}}}}}), flush=True)
+print(json.dumps({{"type": "turn.completed"}}), flush=True)
+""",
+    )
+    fake_claude = _make_claude_script(
+        tmp_path,
+        f"""
+if Path({repr(str(codex_mode))}).read_text(encoding="utf-8").strip() == "FAIL":
+    sys.exit(1)
+Path({repr(str(spawned_marker))}).write_text("claude", encoding="utf-8")
+sys.exit(1)
+""",
+    )
+    _patch_fake_binaries(
+        monkeypatch,
+        {"agy": fake_agy, "codex": fake_codex, "claude": fake_claude},
+    )
+
+    with pytest.raises(OrchestrationError, match="QUORUM_NOT_MET"):
+        run_council(repo, task="Missing artifact precheck")
+
+    db = Database(repo / ".rika" / "state.sqlite")
+    outcomes = db.list_round_agent_outcomes(1)
+    staged_path = Path(outcomes["agy"]["artifact_path"])
+    assert staged_path.is_file()
+    staged_path.unlink()
+
+    codex_mode.write_text("OK", encoding="utf-8")
+    with pytest.raises(OrchestrationError, match="Missing prior TURN_OK artifact"):
+        run_retry(repo)
+
+    assert not spawned_marker.exists()
+    latest = db.get_latest_round()
+    assert latest is not None
+    assert latest["attempt_no"] == 1
+    assert latest["status"] == "QUORUM_NOT_MET"
+    assert db.get_room()["status"] == "IDLE"
+
+
+def test_resumed_turn_without_cli_session_id_preserves_prior_session_id(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _setup_cache_env(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    init_blackboard(repo)
+
+    agy_r1 = _brief_reply("Agy R1", "Initial")
+    agy_r2 = _brief_reply("Agy R2", "Resumed")
+    codex_r1 = _brief_reply("Codex R1", "Initial")
+    codex_r2 = _brief_reply("Codex R2", "Resumed")
+    claude_r1 = _brief_reply("Claude R1", "Initial")
+    claude_r2 = _brief_reply("Claude R2", "Resumed")
+
+    fake_agy = _make_agy_script(
+        tmp_path,
+        f"""
+if is_resume:
+    print(json.dumps({{"event": "init"}}), flush=True)
+    print(json.dumps({{"event": "result", "result": {{"status": "SUCCESS", "response": {agy_r2!r}}}}}), flush=True)
+else:
+    print(json.dumps({{"event": "init", "conversation_id": session_id}}), flush=True)
+    print(json.dumps({{"event": "result", "result": {{"conversation_id": session_id, "status": "SUCCESS", "response": {agy_r1!r}}}}}), flush=True)
+""",
+    )
+    fake_codex = _make_codex_script(
+        tmp_path,
+        f"""
+resp = {codex_r2!r} if is_resume else {codex_r1!r}
+out_path.write_text(resp, encoding="utf-8")
+if not is_resume:
+    print(json.dumps({{"type": "thread.started", "thread_id": session_id}}), flush=True)
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": resp}}}}), flush=True)
+print(json.dumps({{"type": "turn.completed"}}), flush=True)
+""",
+    )
+    fake_claude = _make_claude_script(
+        tmp_path,
+        f"""
+resp = {claude_r2!r} if is_resume else {claude_r1!r}
+payload = {{"type": "result", "is_error": False, "result": resp}}
+if not is_resume:
+    payload["session_id"] = session_id
+print(json.dumps(payload), flush=True)
+""",
+    )
+    _patch_fake_binaries(
+        monkeypatch,
+        {"agy": fake_agy, "codex": fake_codex, "claude": fake_claude},
+    )
+
+    r1 = run_council(repo, task="Session ID preservation")
+    assert r1.status == "COMPLETED"
+
+    r2 = run_critique(repo)
+    assert r2.status == "COMPLETED"
+
+    db = Database(repo / ".rika" / "state.sqlite")
+    agy_sess = db.get_active_session("agy")
+    codex_sess = db.get_active_session("codex")
+    claude_sess = db.get_active_session("claude")
+    assert agy_sess is not None
+    assert agy_sess["cli_session_id"] == "agy-sess-1"
+    assert agy_sess["turn_count"] == 2
+    assert codex_sess is not None
+    assert codex_sess["cli_session_id"] == "codex-sess-1"
+    assert codex_sess["turn_count"] == 2
+    assert claude_sess is not None
+    assert claude_sess["cli_session_id"] == "claude-sess-1"
+    assert claude_sess["turn_count"] == 2
+
+
+def test_partial_ok_retry_in_round2_critique_filters_manifest_and_injects_r1_delta(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _setup_cache_env(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    (repo / "app.py").write_text("ok = True\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "init")
+    init_blackboard(repo)
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-m", "gitignore")
+
+    claude_mode = tmp_path / "claude_mode.txt"
+    claude_mode.write_text("OK", encoding="utf-8")
+    claude_retry_capture = tmp_path / "claude_r2_retry.json"
+
+    agy_r1 = _brief_reply("Agy R1 unique stance", "Choice R1A")
+    agy_r2 = _brief_reply("Agy R2 critique", "Choice R2A")
+    codex_r1 = _brief_reply("Codex R1 unique stance", "Choice R1B")
+    codex_r2 = _brief_reply("Codex R2 critique", "Choice R2B")
+    claude_r1 = _brief_reply("Claude R1 unique stance", "Choice R1C")
+    claude_r2 = _brief_reply("Claude R2 retry critique", "Choice R2C")
+
+    fake_agy = _make_agy_script(
+        tmp_path,
+        f"""
+resp = {agy_r2!r} if is_resume else {agy_r1!r}
+print(json.dumps({{"event": "init", "conversation_id": session_id}}), flush=True)
+print(json.dumps({{"event": "result", "result": {{"conversation_id": session_id, "status": "SUCCESS", "response": resp}}}}), flush=True)
+""",
+    )
+    fake_codex = _make_codex_script(
+        tmp_path,
+        f"""
+resp = {codex_r2!r} if is_resume else {codex_r1!r}
+out_path.write_text(resp, encoding="utf-8")
+print(json.dumps({{"type": "thread.started", "thread_id": session_id}}), flush=True)
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": resp}}}}), flush=True)
+print(json.dumps({{"type": "turn.completed"}}), flush=True)
+""",
+    )
+    fake_claude = _make_claude_script(
+        tmp_path,
+        f"""
+mode = Path({repr(str(claude_mode))}).read_text(encoding="utf-8").strip()
+if mode == "FAIL":
+    sys.exit(1)
+if mode == "CAPTURE_R2":
+    Path({repr(str(claude_retry_capture))}).write_text(
+        json.dumps({{"prompt": prompt, "cwd": os.getcwd()}}),
+        encoding="utf-8",
+    )
+    resp = {claude_r2!r}
+else:
+    resp = {claude_r1!r}
+print(json.dumps({{"type": "result", "is_error": False, "result": resp, "session_id": session_id}}), flush=True)
+""",
+    )
+    _patch_fake_binaries(
+        monkeypatch,
+        {"agy": fake_agy, "codex": fake_codex, "claude": fake_claude},
+    )
+
+    r1 = run_council(repo, task="Design architecture")
+    assert r1.status == "COMPLETED"
+
+    claude_mode.write_text("FAIL", encoding="utf-8")
+    r2 = run_critique(repo)
+    assert r2.round_no == 2
+    assert r2.status == "PARTIAL_OK"
+    assert (repo / ".rika" / "artifacts" / "r2_agy.md").is_file()
+    assert (repo / ".rika" / "artifacts" / "r2_codex.md").is_file()
+
+    claude_mode.write_text("CAPTURE_R2", encoding="utf-8")
+    r2_retry = run_retry(repo)
+    assert r2_retry.round_no == 2
+    assert r2_retry.status == "COMPLETED"
+    assert r2_retry.succeeded_agents == ["agy", "codex", "claude"]
+
+    captured = json.loads(claude_retry_capture.read_text(encoding="utf-8"))
+    prompt_text = captured["prompt"]
+    assert ".rika/artifacts/r1_agy.md" in prompt_text
+    assert ".rika/artifacts/r1_codex.md" in prompt_text
+    assert ".rika/artifacts/r1_claude.md" in prompt_text
+    assert "r2_agy.md" not in prompt_text
+    assert "r2_codex.md" not in prompt_text
+    assert "Agy R1 unique stance" in prompt_text
+    assert "Codex R1 unique stance" in prompt_text
+
+
+@pytest.mark.parametrize("use_unborn_git", [True, False])
+def test_partial_ok_retry_in_unborn_head_and_non_git_dir(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    use_unborn_git: bool,
+) -> None:
+    _setup_cache_env(tmp_path, monkeypatch)
+    repo = tmp_path / ("unborn_repo" if use_unborn_git else "nongit_dir")
+    if use_unborn_git:
+        _init_git_repo(repo)
+    else:
+        repo.mkdir()
+    (repo / "notes.txt").write_text("hello\n", encoding="utf-8")
+    init_blackboard(repo)
+
+    claude_mode = tmp_path / "claude_mode.txt"
+    claude_mode.write_text("FAIL", encoding="utf-8")
+    capture_file = tmp_path / "retry_cwd.json"
+
+    agy_reply = _brief_reply("Agy design", "Choice A")
+    codex_reply = _brief_reply("Codex design", "Choice B")
+    claude_reply = _brief_reply("Claude design", "Choice C")
+
+    fake_agy = _make_agy_script(
+        tmp_path,
+        f"""
+print(json.dumps({{"event": "init", "conversation_id": session_id}}), flush=True)
+print(json.dumps({{"event": "result", "result": {{"conversation_id": session_id, "status": "SUCCESS", "response": {agy_reply!r}}}}}), flush=True)
+""",
+    )
+    fake_codex = _make_codex_script(
+        tmp_path,
+        f"""
+out_path.write_text({codex_reply!r}, encoding="utf-8")
+print(json.dumps({{"type": "thread.started", "thread_id": session_id}}), flush=True)
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": {codex_reply!r}}}}}), flush=True)
+print(json.dumps({{"type": "turn.completed"}}), flush=True)
+""",
+    )
+    fake_claude = _make_claude_script(
+        tmp_path,
+        f"""
+if Path({repr(str(claude_mode))}).read_text(encoding="utf-8").strip() == "FAIL":
+    sys.exit(1)
+cwd_path = Path(os.getcwd())
+Path({repr(str(capture_file))}).write_text(
+    json.dumps({{"cwd": str(cwd_path), "has_rika": (cwd_path / ".rika").exists()}}),
+    encoding="utf-8",
+)
+print(json.dumps({{"type": "result", "is_error": False, "result": {claude_reply!r}, "session_id": session_id}}), flush=True)
+""",
+    )
+    _patch_fake_binaries(
+        monkeypatch,
+        {"agy": fake_agy, "codex": fake_codex, "claude": fake_claude},
+    )
+
+    s1 = run_council(repo, task="Test unborn/non-git retry")
+    assert s1.status == "PARTIAL_OK"
+
+    claude_mode.write_text("OK", encoding="utf-8")
+    s2 = run_retry(repo)
+    assert s2.status == "COMPLETED"
+    assert s2.succeeded_agents == ["agy", "codex", "claude"]
+
+    captured = json.loads(capture_file.read_text(encoding="utf-8"))
+    assert Path(captured["cwd"]).resolve() != repo.resolve()
+    assert captured["has_rika"] is False
+
+
+def test_deadline_kill_attribution_and_mid_round_disabled_agent_completion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _setup_cache_env(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    init_blackboard(repo)
+    _update_room_config(
+        repo,
+        {
+            "round_timeout_sec = 300": "round_timeout_sec = 1",
+            "straggler_grace_sec = 45": "straggler_grace_sec = 30",
+        },
+    )
+
+    claude_mode = tmp_path / "claude_mode.txt"
+    claude_mode.write_text("SLEEP", encoding="utf-8")
+
+    agy_reply = _brief_reply("Agy fast", "Option A")
+    codex_reply = _brief_reply("Codex fast", "Option B")
+    claude_reply = _brief_reply("Claude recovered", "Option C")
+
+    fake_agy = _make_agy_script(
+        tmp_path,
+        f"""
+print(json.dumps({{"event": "init", "conversation_id": session_id}}), flush=True)
+print(json.dumps({{"event": "result", "result": {{"conversation_id": session_id, "status": "SUCCESS", "response": {agy_reply!r}}}}}), flush=True)
+""",
+    )
+    fake_codex = _make_codex_script(
+        tmp_path,
+        f"""
+out_path.write_text({codex_reply!r}, encoding="utf-8")
+print(json.dumps({{"type": "thread.started", "thread_id": session_id}}), flush=True)
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": {codex_reply!r}}}}}), flush=True)
+print(json.dumps({{"type": "turn.completed"}}), flush=True)
+""",
+    )
+    fake_claude = _make_claude_script(
+        tmp_path,
+        f"""
+if Path({repr(str(claude_mode))}).read_text(encoding="utf-8").strip() == "SLEEP":
+    time.sleep(30)
+print(json.dumps({{"type": "result", "is_error": False, "result": {claude_reply!r}, "session_id": session_id}}), flush=True)
+""",
+    )
+    _patch_fake_binaries(
+        monkeypatch,
+        {"agy": fake_agy, "codex": fake_codex, "claude": fake_claude},
+    )
+
+    # round_timeout_sec (1s) < straggler_grace_sec (30s) -> claude must be deadline_killed
+    r1 = run_council(repo, task="Deadline attribution")
+    assert r1.status == "PARTIAL_OK"
+    db = Database(repo / ".rika" / "state.sqlite")
+    with db.connect() as conn:
+        timeout_ev = conn.execute(
+            "SELECT summary_md FROM events WHERE author = 'claude' AND type = 'TURN_TIMEOUT'"
+        ).fetchone()
+        assert timeout_ev is not None
+        assert "round_timeout_sec" in timeout_ev["summary_md"]
+
+    # Disable codex (which already succeeded in attempt 1) mid-round, then retry claude -> COMPLETED
+    cfg_path = repo / ".rika" / "config.toml"
+    cfg_text = cfg_path.read_text(encoding="utf-8")
+    cfg_text = cfg_text.replace(
+        '[agents.codex]\nadapter = "codex"\nenabled = true',
+        '[agents.codex]\nadapter = "codex"\nenabled = false',
+    )
+    cfg_path.write_text(cfg_text, encoding="utf-8", newline="\n")
+    _update_room_config(repo, {"round_timeout_sec = 1": "round_timeout_sec = 30"})
+    claude_mode.write_text("OK", encoding="utf-8")
+
+    r1_retry = run_retry(repo)
+    assert r1_retry.status == "COMPLETED"
+    assert db.get_latest_round()["status"] == "COMPLETED"
+
+
+def test_cancelled_heartbeat_task_reraises_cancelled_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    import rika.orchestrator as orch
+    from rika.adapters import get_adapter
+    from rika.config import load_config
+
+    _setup_cache_env(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    init_blackboard(repo)
+    cfg = load_config(repo / ".rika")
+    db = Database(repo / ".rika" / "state.sqlite")
+
+    fake_claude = _make_claude_script(tmp_path, "time.sleep(30)\n")
+    _patch_fake_binaries(monkeypatch, {"claude": fake_claude})
+
+    async def _cancelled_heartbeat(db_arg: Database, token: str) -> None:
+        del db_arg, token
+        raise asyncio.CancelledError()
+
+    monkeypatch.setattr(orch, "_heartbeat_loop", _cancelled_heartbeat)
+
+    adapter = get_adapter("claude", cfg.agents["claude"], default_cooldown_sec=cfg.room.default_cooldown_sec)
+    turn = orch._PreparedTurn(
+        agent_name="claude",
+        adapter=adapter,
+        prompt="hello",
+        session_id=None,
+        delivered_seq=0,
+        prev_turn_count=0,
+        executable="claude",
+        stream_log_path=tmp_path / "stream.ndjson",
+    )
+    plan = orch._RoundPlan(
+        command_name="council",
+        mode="COUNCIL",
+        round_no=1,
+        attempt_no=1,
+        prior_status=None,
+        prior_ok_outcomes={},
+        candidate_agents=["claude"],
+        enabled_agents=["claude"],
+        effective_quorum=1,
+        brief_md="test",
+        warnings=[],
+        is_retry=False,
+        force=False,
+        allow_partial=False,
+        fresh=True,
+        room_decisions_rev=0,
+    )
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(
+            orch._execute_round_async(
+                turns=[turn],
+                plan=plan,
+                cfg=cfg,
+                db=db,
+                lease_token="tok",
+                execution_cwd=repo,
+                staging_dir=tmp_path,
+                on_event=None,
+            )
+        )
+
+
+

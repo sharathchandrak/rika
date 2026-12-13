@@ -372,3 +372,44 @@ def test_parse_helpers_and_secret_redaction(tmp_path: Path) -> None:
     md_text = res.decisions_md_path.read_text(encoding="utf-8")
     assert "sk-live-secret1234" not in md_text
     assert "ghp_1234567890abcdef" not in md_text
+
+
+def test_lock_edit_tolerates_utf8_bom_in_template_and_editor_output(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    title, sup_id, body = parse_lock_edit_template(
+        "\ufefftitle: BOM Title\r\n"
+        "supersedes_id:\r\n"
+        "---\r\n"
+        "BOM body content\r\n"
+    )
+    assert title == "BOM Title"
+    assert sup_id is None
+    assert body == "BOM body content"
+
+    db = _init_council_completed_room(tmp_path)
+    monkeypatch.setenv("VISUAL", "")
+    monkeypatch.setenv("EDITOR", "bom-editor")
+    monkeypatch.setattr("rika.lock.shutil.which", lambda exe: exe)
+
+    def _fake_run(argv: list[str], *, check: bool = False) -> subprocess.CompletedProcess[str]:
+        assert check is True
+        Path(argv[-1]).write_bytes(
+            b"\xef\xbb\xbf"
+            + (
+                "title: Notepad BOM Decision\r\n"
+                "supersedes_id:\r\n"
+                "---\r\n"
+                "Saved with BOM.\r\n"
+            ).encode("utf-8")
+        )
+        return subprocess.CompletedProcess(argv, 0)
+
+    monkeypatch.setattr("rika.lock.subprocess.run", _fake_run)
+    res = run_lock(tmp_path, edit=True)
+    assert res.decision_id == 1
+    decisions = db.list_decisions()
+    assert decisions[0]["title"] == "Notepad BOM Decision"
+    assert decisions[0]["body"] == "Saved with BOM."
+
