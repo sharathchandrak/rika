@@ -1,0 +1,181 @@
+"""Tests for Rika configuration and binary discovery."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from rika.config import (
+    AgentProfileConfig,
+    UiConfig,
+    load_config,
+    resolve_binary,
+    write_default_config,
+)
+
+
+def test_ui_host_rejects_non_loopback() -> None:
+    with pytest.raises(ValidationError):
+        UiConfig(host="0.0.0.0")
+    with pytest.raises(ValidationError):
+        UiConfig(host="localhost")
+    cfg = UiConfig(host="127.0.0.1")
+    assert cfg.host == "127.0.0.1"
+
+
+def test_default_config_roundtrip(tmp_path: Path) -> None:
+    cfg_path = write_default_config(tmp_path)
+    cfg = load_config(tmp_path)
+    assert cfg_path == tmp_path / "config.toml"
+    assert cfg.room.min_quorum == 2
+    assert cfg.room.round_timeout_sec == 300
+    assert cfg.room.straggler_grace_sec == 45
+    assert cfg.room.default_cooldown_sec == 300
+    assert cfg.room.session_cache_ttl_sec == 270
+    assert cfg.room.max_session_turns == 6
+    assert cfg.budgets.brief_max_chars == 2000
+    assert cfg.budgets.decisions_max_chars == 4000
+    assert cfg.budgets.manifest_max_chars == 1200
+    assert cfg.budgets.delta_per_agent_max_chars == 1200
+    assert cfg.bakeoff.test_parallel is False
+    assert cfg.bakeoff.command_timeout_sec == 300
+    assert cfg.ui.host == "127.0.0.1"
+    assert cfg.ui.port == 0
+    assert list(cfg.agents.keys()) == ["agy", "codex", "claude"]
+
+
+def test_load_config_missing_raises(tmp_path: Path) -> None:
+    with pytest.raises(FileNotFoundError):
+        load_config(tmp_path)
+
+
+def test_load_config_merges_partial_agent_overrides(tmp_path: Path) -> None:
+    config_toml = tmp_path / "config.toml"
+    config_toml.write_text(
+        """
+[agents.codex]
+enabled = false
+
+[agents.codex_alt]
+adapter = "codex"
+enabled = true
+binary = "/custom/codex"
+""".strip()
+        + "\n",
+        encoding="utf-8",
+    )
+
+    cfg = load_config(tmp_path)
+    assert list(cfg.agents.keys()) == ["agy", "codex", "claude", "codex_alt"]
+    assert cfg.agents["codex"].adapter == "codex"
+    assert cfg.agents["codex"].enabled is False
+    assert cfg.agents["codex"].binary == ""
+    assert cfg.agents["agy"].enabled is True
+    assert cfg.agents["claude"].enabled is True
+    assert cfg.agents["codex_alt"].adapter == "codex"
+    assert cfg.agents["codex_alt"].binary == "/custom/codex"
+
+
+def test_resolve_codex_picks_newest_numeric_vscode_extension(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    ext_root = tmp_path / ".vscode" / "extensions"
+    if sys.platform == "win32":
+        rel_bin = Path("bin") / "windows-x86_64" / "codex.exe"
+        older_ext = ext_root / "openai.chatgpt-26.900.1-win32-x64"
+        newer_ext = ext_root / "openai.chatgpt-26.1209.41427-win32-x64"
+    else:
+        rel_bin = Path("bin") / "linux-x86_64" / "codex"
+        older_ext = ext_root / "openai.chatgpt-26.900.1-linux-x64"
+        newer_ext = ext_root / "openai.chatgpt-26.1209.41427-linux-x64"
+
+    older_codex = older_ext / rel_bin
+    newer_codex = newer_ext / rel_bin
+    older_codex.parent.mkdir(parents=True)
+    newer_codex.parent.mkdir(parents=True)
+    older_codex.write_text("old", encoding="utf-8")
+    newer_codex.write_text("new", encoding="utf-8")
+
+    profile = AgentProfileConfig(adapter="codex", enabled=True, binary="")
+    resolved = resolve_binary(profile)
+    assert resolved == [str(newer_codex)]
+
+
+def test_resolve_windows_cmd_shim_extracts_node_entrypoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    npm_dir = tmp_path / "npm"
+    npm_dir.mkdir()
+    other_dir = tmp_path / "other"
+    other_dir.mkdir()
+
+    node_exe = npm_dir / "node.exe"
+    node_exe.write_text("node", encoding="utf-8")
+    other_node = other_dir / "node.exe"
+    other_node.write_text("other-node", encoding="utf-8")
+
+    cli_js = npm_dir / "node_modules" / "@anthropic-ai" / "claude-code" / "cli.js"
+    cli_js.parent.mkdir(parents=True)
+    cli_js.write_text("console.log('claude');", encoding="utf-8")
+
+    claude_cmd = npm_dir / "claude.cmd"
+    claude_cmd.write_text(
+        '@ECHO off\n"%_prog%" "%dp0%\\node_modules\\@anthropic-ai\\claude-code\\cli.js" %*\n',
+        encoding="utf-8",
+    )
+
+    monkeypatch.setenv("PATH", f"{other_dir};{npm_dir}")
+    monkeypatch.setenv("PATHEXT", ".CMD;.EXE")
+
+    profile = AgentProfileConfig(
+        adapter="claude",
+        enabled=True,
+        binary=str(claude_cmd) if sys.platform != "win32" else "",
+    )
+    resolved = resolve_binary(profile)
+    assert resolved == [str(node_exe), str(cli_js)]
+
+
+def test_resolve_agy_platform_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    if sys.platform == "win32":
+        agy_bin = tmp_path / ".gemini" / "bin" / "agy.exe"
+    else:
+        agy_bin = tmp_path / ".local" / "bin" / "agy"
+    agy_bin.parent.mkdir(parents=True)
+    agy_bin.write_text("agy", encoding="utf-8")
+
+    profile = AgentProfileConfig(adapter="agy", enabled=True, binary="")
+    assert resolve_binary(profile) == [str(agy_bin)]
+
+
+def test_resolve_explicit_override_and_missing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PATH", "")
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    explicit = tmp_path / "custom-agent.exe"
+    explicit.write_text("bin", encoding="utf-8")
+    assert resolve_binary(AgentProfileConfig(adapter="agy", binary=str(explicit))) == [
+        str(explicit)
+    ]
+
+    assert (
+        resolve_binary(AgentProfileConfig(adapter="agy", binary=str(tmp_path / "missing.exe")))
+        is None
+    )
+    assert resolve_binary(AgentProfileConfig(adapter="unknown_cli", binary="")) is None
