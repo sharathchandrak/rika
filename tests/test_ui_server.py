@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import signal
 import socket
 import sqlite3
@@ -19,7 +20,7 @@ from starlette.applications import Starlette
 
 from rika.bakeoff import BakeoffCandidateResult, BakeoffRunSummary, CleanSummary
 from rika.blackboard import atomic_write_text, get_staging_root, init_blackboard
-from rika.db import Database, LeaseError
+from rika.db import Database, LeaseError, ReadOnlyDatabase
 from rika.lock import run_lock
 from rika.orchestrator import RoundRunSummary
 from rika.proc import get_process_create_time
@@ -979,20 +980,22 @@ def test_ui_stream_trailing_slash_csrf_handle_exit_and_sqlite_errors(
 
     # 2) sqlite3.Error in state_endpoint and worktree_diff_endpoint returns 500 with security headers
     bearer_hdr = {"Authorization": f"Bearer {bearer_token}"}
-    orig_get_room = Database.get_room
-    orig_get_worktree = Database.get_worktree
+    orig_get_room = ReadOnlyDatabase.get_room
+    orig_get_worktree = ReadOnlyDatabase.get_worktree
 
-    def _raise_room_sqlite(self: Database, room_id: str = "default") -> dict[str, Any]:
+    def _raise_room_sqlite(
+        self: ReadOnlyDatabase, room_id: str = "default"
+    ) -> dict[str, Any]:
         del self, room_id
         raise sqlite3.OperationalError("simulated state sqlite error")
 
     def _raise_wt_sqlite(
-        self: Database, worktree_id: int, room_id: str = "default"
+        self: ReadOnlyDatabase, worktree_id: int, room_id: str = "default"
     ) -> dict[str, Any] | None:
         del self, worktree_id, room_id
         raise sqlite3.OperationalError("simulated worktree sqlite error")
 
-    monkeypatch.setattr(Database, "get_room", _raise_room_sqlite)
+    monkeypatch.setattr(ReadOnlyDatabase, "get_room", _raise_room_sqlite)
     try:
         state_err = _asgi_request(
             app,
@@ -1005,9 +1008,9 @@ def test_ui_stream_trailing_slash_csrf_handle_exit_and_sqlite_errors(
         assert "simulated state sqlite error" in state_err.json()["error"]
         _assert_security_headers(state_err.headers)
     finally:
-        monkeypatch.setattr(Database, "get_room", orig_get_room)
+        monkeypatch.setattr(ReadOnlyDatabase, "get_room", orig_get_room)
 
-    monkeypatch.setattr(Database, "get_worktree", _raise_wt_sqlite)
+    monkeypatch.setattr(ReadOnlyDatabase, "get_worktree", _raise_wt_sqlite)
     try:
         diff_err = _asgi_request(
             app,
@@ -1019,7 +1022,7 @@ def test_ui_stream_trailing_slash_csrf_handle_exit_and_sqlite_errors(
         assert diff_err.status_code == 500
         _assert_security_headers(diff_err.headers)
     finally:
-        monkeypatch.setattr(Database, "get_worktree", orig_get_worktree)
+        monkeypatch.setattr(ReadOnlyDatabase, "get_worktree", orig_get_worktree)
 
     # 3) _ReadyNotifyingServer.handle_exit sets handle.stop_event immediately, proxy_headers=False, non-inheritable socket
     ready_event = threading.Event()
@@ -1237,5 +1240,94 @@ def test_ui_artifact_endpoint_requires_registered_round_and_agent(
         )
         assert sym_resp.status_code == 403
         _assert_security_headers(sym_resp.headers)
+
+
+def test_ui_state_and_diff_reject_escaped_symlinks_with_403(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_cache_env(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    db, wt_passed, _ = _init_council_room(repo)
+    rika_dir = repo / ".rika"
+
+    lease = db.acquire_lease("test", os.getpid(), get_process_create_time(os.getpid()))
+    try:
+        db.lock_decision("Canonical UI Decision", "Canonical SQLite body.", None, lease)
+    finally:
+        db.release_lease(lease)
+
+    # Disk DECISIONS.md diverges, but /api/state returns canonical SQLite projection.
+    (rika_dir / "DECISIONS.md").write_text("# STALE DISK DECISIONS\n", encoding="utf-8")
+
+    from rika.ui_server import create_ui_app
+
+    app, _, bearer_token = create_ui_app(repo, bound_port=43217)
+    bearer_hdr = {"Authorization": f"Bearer {bearer_token}"}
+
+    async def _get(path: str) -> httpx.Response:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://127.0.0.1:43217",
+            trust_env=False,
+        ) as client:
+            return await client.get(path, headers=bearer_hdr)
+
+    state_ok = anyio.run(_get, "/api/state")
+    assert state_ok.status_code == 200
+    _assert_security_headers(state_ok.headers)
+    decisions_md = state_ok.json()["decisions_md"]
+    assert "### D-1: Canonical UI Decision" in decisions_md
+    assert "STALE DISK DECISIONS" not in decisions_md
+
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_secret = outside_dir / "secret.txt"
+    outside_secret.write_text("TOP SECRET", encoding="utf-8")
+
+    # Symlink BRIEF.md -> ForbiddenPathError -> 403 JSON on /api/state
+    brief_path = rika_dir / "BRIEF.md"
+    orig_brief = brief_path.read_text(encoding="utf-8")
+    brief_path.unlink()
+    try:
+        os.symlink(outside_secret, brief_path)
+    except (OSError, NotImplementedError):
+        pytest.skip("OS does not allow symlink creation")
+
+    brief_sym_resp = anyio.run(_get, "/api/state")
+    assert brief_sym_resp.status_code == 403
+    assert "error" in brief_sym_resp.json()
+    _assert_security_headers(brief_sym_resp.headers)
+
+    brief_path.unlink()
+    atomic_write_text(brief_path, orig_brief)
+
+    # Symlink individual worktree diff -> ForbiddenPathError -> 403 text on /api/worktrees/<id>/diff
+    diff_path = rika_dir / "artifacts" / "bakeoff_20261213T120000Z-abc123_agy.diff"
+    orig_diff = diff_path.read_text(encoding="utf-8")
+    diff_path.unlink()
+    os.symlink(outside_secret, diff_path)
+    diff_sym_resp = anyio.run(_get, f"/api/worktrees/{wt_passed}/diff")
+    assert diff_sym_resp.status_code == 403
+    assert diff_sym_resp.headers["content-type"].startswith("text/plain")
+    _assert_security_headers(diff_sym_resp.headers)
+
+    diff_path.unlink()
+    atomic_write_text(diff_path, orig_diff)
+
+    # Symlink .rika/artifacts directory -> ForbiddenPathError -> 403 on both /api/state and /api/worktrees/<id>/diff
+    artifacts_dir = rika_dir / "artifacts"
+    shutil.rmtree(artifacts_dir)
+    os.symlink(outside_dir, artifacts_dir, target_is_directory=True)
+
+    art_state_resp = anyio.run(_get, "/api/state")
+    assert art_state_resp.status_code == 403
+    assert "error" in art_state_resp.json()
+    _assert_security_headers(art_state_resp.headers)
+
+    art_diff_resp = anyio.run(_get, f"/api/worktrees/{wt_passed}/diff")
+    assert art_diff_resp.status_code == 403
+    assert art_diff_resp.headers["content-type"].startswith("text/plain")
+    _assert_security_headers(art_diff_resp.headers)
 
 

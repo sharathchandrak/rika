@@ -16,6 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal, NoReturn
 
+from rika import queries
 from rika.adapters import BaseAdapter, StreamEvent, TurnResult, get_adapter
 from rika.adapters.base import resolve_adapter_binary
 from rika.blackboard import (
@@ -36,6 +37,7 @@ from rika.config import RikaConfig, load_config
 from rika.db import UTC_FORMAT, Database, LeaseError, PhaseTransitionError
 from rika.proc import get_process_create_time, reap_process_tree
 from rika.prompts import build_discussion_prompt, evaluate_session_resume
+from rika.queries import QueryError
 
 _HEARTBEAT_INTERVAL_SEC = 15.0
 _LEASE_TTL_SEC = 60
@@ -118,10 +120,15 @@ def _compute_quorum(cfg: RikaConfig, enabled_agents: list[str]) -> tuple[int, li
     return effective, warnings
 
 
-def _read_optional_text(path: Path) -> str:
-    if not path.is_file():
-        return ""
-    return path.read_text(encoding="utf-8")
+def _read_contained_rika_doc(rika_dir: Path, filename: str) -> str:
+    try:
+        return queries.read_contained_text(
+            rika_dir / filename,
+            rika_dir,
+            missing_is_ok=True,
+        )
+    except QueryError as exc:
+        raise OrchestrationError(str(exc)) from exc
 
 
 def _prepare_council_plan(
@@ -246,7 +253,7 @@ def _prepare_critique_plan(
     else:
         attempt_no = 1
 
-    brief_md = _read_optional_text(rika_dir / "BRIEF.md")
+    brief_md = _read_contained_rika_doc(rika_dir, "BRIEF.md")
     return _RoundPlan(
         command_name="critique",
         mode="CRITIQUE",
@@ -313,7 +320,7 @@ def _prepare_retry_plan(
     for name, outcome in prior_ok_outcomes.items():
         _read_prior_turn_text(repo_root, rika_dir, round_no, name, outcome)
 
-    brief_md = _read_optional_text(rika_dir / "BRIEF.md")
+    brief_md = _read_contained_rika_doc(rika_dir, "BRIEF.md")
     return _RoundPlan(
         command_name="retry",
         mode=mode,
@@ -1343,7 +1350,14 @@ def _run_orchestrated_round(
 
         try:
             plan = plan_factory(rika_dir, cfg, db)
-        except (KeyError, ValueError, OSError, PhaseTransitionError, LeaseError) as exc:
+        except (
+            KeyError,
+            ValueError,
+            OSError,
+            QueryError,
+            PhaseTransitionError,
+            LeaseError,
+        ) as exc:
             raise OrchestrationError(str(exc)) from exc
 
         now_utc = _utc_now()
@@ -1377,7 +1391,7 @@ def _run_orchestrated_round(
         staging_root = get_staging_root(repo_root)
         staging_dir = staging_root / f"r{plan.round_no}_a{plan.attempt_no}"
         staging_dir.mkdir(parents=True, exist_ok=True)
-        decisions_md = _read_optional_text(rika_dir / "DECISIONS.md")
+        decisions_md = _read_contained_rika_doc(rika_dir, "DECISIONS.md")
 
         if use_isolated_retry:
             manifest_entries = collect_round_manifest_entries(
@@ -1387,7 +1401,7 @@ def _run_orchestrated_round(
                 manifest_entries, cfg.budgets.manifest_max_chars
             )
         else:
-            manifest_md = _read_optional_text(rika_dir / "MANIFEST.md")
+            manifest_md = _read_contained_rika_doc(rika_dir, "MANIFEST.md")
 
         ws_ctx = (
             _IsolatedRetryWorkspace(repo_root, plan.round_no)

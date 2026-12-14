@@ -36,14 +36,23 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
+from rika import queries
 from rika.bakeoff import BakeoffError, run_bakeoff, run_clean
-from rika.blackboard import collect_round_manifest_entries, get_staging_root, redact_secrets
+from rika.blackboard import get_staging_root, redact_secrets
 from rika.cleanliness import CleanlinessError
-from rika.config import RikaConfig, load_config
+from rika.config import load_config
 from rika.db import Database, LeaseError, PhaseTransitionError
 from rika.lock import LockError, run_lock
 from rika.orchestrator import OrchestrationError, run_council, run_critique, run_retry
 from rika.proc import reap_process_tree
+from rika.queries import (
+    ArtifactNotFoundError,
+    ForbiddenPathError,
+    InvalidQueryParamError,
+    QueryError,
+    RepoScopeError,
+    RoomNotInitializedError,
+)
 
 _COOKIE_NAME = "rika_session"
 _CSP_VALUE = (
@@ -58,9 +67,6 @@ _SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
 _SECURITY_HEADER_NAMES = frozenset(name for name, _ in _SECURITY_HEADERS)
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
 
-_ARTIFACT_FILE_RE = re.compile(r"^r(\d+)_([A-Za-z0-9_-]+)\.md$")
-_AGENT_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
-_SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 _ENCODED_TRAVERSAL_RE = re.compile(r"%2f|%5c|%2e%2e", re.IGNORECASE)
 
 _HEARTBEAT_INTERVAL_SEC = 15.0
@@ -332,165 +338,59 @@ def _close_leaked_bind_socket(exc: BaseException) -> None:
         tb = tb.tb_next
 
 
-def _load_optional_config(rika_dir: Path) -> RikaConfig:
-    config_path = rika_dir / "config.toml"
-    if config_path.is_file():
-        return load_config(rika_dir)
-    return RikaConfig()
+_STATE_QUERY_ERRORS = (
+    QueryError,
+    FileNotFoundError,
+    KeyError,
+    ValueError,
+    tomllib.TOMLDecodeError,
+    sqlite3.Error,
+    OSError,
+)
+_TEXT_QUERY_ERRORS = (
+    QueryError,
+    FileNotFoundError,
+    ValueError,
+    tomllib.TOMLDecodeError,
+    sqlite3.Error,
+    OSError,
+)
+_SSE_POLL_ERRORS = (
+    QueryError,
+    UiServerError,
+    FileNotFoundError,
+    KeyError,
+    ValueError,
+    tomllib.TOMLDecodeError,
+    sqlite3.Error,
+    OSError,
+)
 
 
-def _read_optional_text(path: Path) -> str:
-    if not path.is_file():
-        return ""
-    return path.read_text(encoding="utf-8", errors="replace")
+def _query_error_status(exc: Exception) -> int:
+    if isinstance(exc, ForbiddenPathError):
+        return 403
+    if isinstance(
+        exc,
+        (InvalidQueryParamError, RepoScopeError, ValueError, tomllib.TOMLDecodeError),
+    ):
+        return 400
+    if isinstance(
+        exc,
+        (RoomNotInitializedError, ArtifactNotFoundError, FileNotFoundError, KeyError),
+    ):
+        return 404
+    return 500
 
 
-def _is_registered_artifact(repo_root: Path, round_no: int, agent_name: str) -> bool:
-    if not agent_name or agent_name == "rika":
-        return False
-    rika_dir = repo_root / ".rika"
-    db = Database(rika_dir / "state.sqlite")
-    if db.get_round(round_no) is None:
-        return False
-    cfg = _load_optional_config(rika_dir)
-    return agent_name in cfg.agents or db.has_round_agent(round_no, agent_name)
-
-
-def _collect_room_state(repo_root: Path) -> dict[str, Any]:
-    """Assemble the full room state JSON payload for `/api/state` and SSE snapshots."""
-    rika_dir = repo_root / ".rika"
-    db_path = rika_dir / "state.sqlite"
-    if not db_path.is_file():
-        raise UiServerError(
-            "Rika room is not initialized (missing .rika/state.sqlite). Run 'rika init' first."
-        )
-
-    cfg = _load_optional_config(rika_dir)
-    db = Database(db_path)
-    room = db.get_room()
-
-    enabled_agents = [name for name, prof in cfg.agents.items() if prof.enabled]
-    min_quorum = int(cfg.room.min_quorum)
-    effective_quorum = min(min_quorum, len(enabled_agents)) if enabled_agents else 0
-
-    brief_md = _read_optional_text(rika_dir / "BRIEF.md")
-    decisions_md = _read_optional_text(rika_dir / "DECISIONS.md")
-    manifest_md = _read_optional_text(rika_dir / "MANIFEST.md")
-
-    decisions = db.list_decisions()
-    rounds = db.list_rounds()
-    events = db.list_events()
-
-    health_rows = db.list_agent_health()
-    health_by_name = {row["agent_name"]: row for row in health_rows}
-    ordered_agents = list(cfg.agents.keys()) + [
-        row["agent_name"]
-        for row in health_rows
-        if row["agent_name"] not in cfg.agents
-    ]
-    agents: list[dict[str, Any]] = []
-    for name in ordered_agents:
-        row = health_by_name.get(name)
-        profile = cfg.agents.get(name)
-        session = db.get_active_session(name)
-        turns = int(session["turn_count"]) if session is not None else 0
-        agents.append(
-            {
-                "name": name,
-                "adapter": profile.adapter if profile is not None else name,
-                "enabled": bool(profile.enabled) if profile is not None else False,
-                "status": str(row["status"]) if row is not None else "READY",
-                "turns": turns,
-                "cooldown_until": row.get("cooldown_until") if row is not None else None,
-                "last_error": row.get("last_error") if row is not None else None,
-            }
-        )
-
-    artifacts_dir = rika_dir / "artifacts"
-    real_artifacts_dir = Path(os.path.realpath(artifacts_dir))
-    registered_rounds = {int(r["round_no"]) for r in rounds}
-    round_event_authors = {
-        (int(ev["round_no"]), str(ev["author"]))
-        for ev in events
-        if ev.get("round_no") is not None and str(ev.get("author") or "") != "rika"
-    }
-    artifacts: list[dict[str, Any]] = []
-    if artifacts_dir.is_dir():
-        for rel_entry in collect_round_manifest_entries(rika_dir, max_round=sys.maxsize):
-            filename = Path(rel_entry).name
-            match = _ARTIFACT_FILE_RE.fullmatch(filename)
-            if match is None:
-                continue
-            round_no = int(match.group(1))
-            agent_name = match.group(2)
-            if round_no < 1 or round_no not in registered_rounds:
-                continue
-            if agent_name == "rika" or (
-                agent_name not in cfg.agents
-                and (round_no, agent_name) not in round_event_authors
-            ):
-                continue
-            candidate = artifacts_dir / filename
-            real_candidate = Path(os.path.realpath(candidate))
-            if (
-                not real_candidate.is_relative_to(real_artifacts_dir)
-                or not real_candidate.is_file()
-            ):
-                continue
-            artifacts.append(
-                {
-                    "round_no": round_no,
-                    "agent_name": agent_name,
-                    "path": rel_entry,
-                }
-            )
-
-    worktrees: list[dict[str, Any]] = []
-    for wt in db.list_worktrees():
-        wt_dict = dict(wt)
-        diff_path: str | None = None
-        has_diff = False
-        if wt_dict.get("status") != "CLEANED":
-            run_id = str(wt_dict.get("run_id") or "")
-            agent_name = str(wt_dict.get("agent_name") or "")
-            if (
-                run_id
-                and agent_name
-                and _SAFE_ID_RE.fullmatch(run_id)
-                and _SAFE_ID_RE.fullmatch(agent_name)
-                and ".." not in run_id
-                and ".." not in agent_name
-                and artifacts_dir.is_dir()
-            ):
-                diff_filename = f"bakeoff_{run_id}_{agent_name}.diff"
-                diff_abs = artifacts_dir / diff_filename
-                real_diff = Path(os.path.realpath(diff_abs))
-                if (
-                    real_diff.is_relative_to(real_artifacts_dir)
-                    and real_diff.is_file()
-                ):
-                    diff_path = f".rika/artifacts/{diff_filename}"
-                    has_diff = True
-        wt_dict["diff_path"] = diff_path
-        wt_dict["has_diff"] = has_diff
-        worktrees.append(wt_dict)
-
-    return {
-        "room": room,
-        "quorum": {
-            "min_quorum": min_quorum,
-            "effective_quorum": effective_quorum,
-        },
-        "brief_md": brief_md,
-        "decisions_md": decisions_md,
-        "manifest_md": manifest_md,
-        "decisions": decisions,
-        "agents": agents,
-        "rounds": rounds,
-        "events": events,
-        "artifacts": artifacts,
-        "worktrees": worktrees,
-    }
+async def _run_plain_text_query(action: Callable[[], dict[str, Any]]) -> Response:
+    try:
+        result = await anyio.to_thread.run_sync(action)
+    except _TEXT_QUERY_ERRORS as exc:
+        return PlainTextResponse(str(exc), status_code=_query_error_status(exc))
+    return PlainTextResponse(
+        result["content"], status_code=200, media_type="text/plain; charset=utf-8"
+    )
 
 
 def _redact_json_value(value: Any) -> Any:
@@ -741,13 +641,11 @@ def create_ui_app(
     async def state_endpoint(request: Request) -> Response:
         del request
         try:
-            state = await anyio.to_thread.run_sync(_collect_room_state, resolved_repo)
-        except (UiServerError, FileNotFoundError, KeyError) as exc:
-            return JSONResponse({"error": str(exc)}, status_code=404)
-        except (ValueError, tomllib.TOMLDecodeError) as exc:
-            return JSONResponse({"error": str(exc)}, status_code=400)
-        except sqlite3.Error as exc:
-            return JSONResponse({"error": str(exc)}, status_code=500)
+            state = await anyio.to_thread.run_sync(
+                queries.collect_room_state, resolved_repo
+            )
+        except _STATE_QUERY_ERRORS as exc:
+            return JSONResponse({"error": str(exc)}, status_code=_query_error_status(exc))
         return JSONResponse(state, status_code=200, headers={"Cache-Control": "no-store"})
 
     async def artifact_endpoint(request: Request) -> Response:
@@ -758,47 +656,11 @@ def create_ui_app(
         round_no = int(raw_round)
         if round_no < 1 or str(round_no) != raw_round:
             return PlainTextResponse("round_no must be >= 1", status_code=400)
-        if not _AGENT_NAME_RE.fullmatch(raw_agent):
-            return PlainTextResponse("Invalid agent_name", status_code=400)
 
-        filename = f"r{round_no}_{raw_agent}.md"
-        if _ARTIFACT_FILE_RE.fullmatch(filename) is None:
-            return PlainTextResponse("Invalid artifact identifier", status_code=400)
-
-        db_path = resolved_repo / ".rika" / "state.sqlite"
-        if not db_path.is_file():
-            return PlainTextResponse("Room not initialized", status_code=404)
-
-        try:
-            registered = await anyio.to_thread.run_sync(
-                _is_registered_artifact, resolved_repo, round_no, raw_agent
+        return await _run_plain_text_query(
+            lambda: queries.read_registered_artifact(
+                resolved_repo, round_no, raw_agent, max_chars=None
             )
-        except (ValueError, tomllib.TOMLDecodeError) as exc:
-            return PlainTextResponse(f"Invalid configuration: {exc}", status_code=400)
-        except (sqlite3.Error, OSError) as exc:
-            return PlainTextResponse(f"Database error: {exc}", status_code=500)
-        if not registered:
-            return PlainTextResponse("Artifact not found", status_code=404)
-
-        artifacts_dir = resolved_repo / ".rika" / "artifacts"
-        if not artifacts_dir.is_dir():
-            return PlainTextResponse("Artifact not found", status_code=404)
-
-        real_artifacts = Path(os.path.realpath(artifacts_dir))
-        candidate = artifacts_dir / filename
-        real_candidate = Path(os.path.realpath(candidate))
-        if not real_candidate.is_relative_to(real_artifacts):
-            return PlainTextResponse("Forbidden artifact path", status_code=403)
-        if not real_candidate.is_file():
-            return PlainTextResponse("Artifact not found", status_code=404)
-
-        text = await anyio.to_thread.run_sync(
-            lambda: redact_secrets(
-                real_candidate.read_text(encoding="utf-8", errors="replace")
-            )
-        )
-        return PlainTextResponse(
-            text, status_code=200, media_type="text/plain; charset=utf-8"
         )
 
     async def worktree_diff_endpoint(request: Request) -> Response:
@@ -809,48 +671,10 @@ def create_ui_app(
         if wt_id < 1:
             return PlainTextResponse("Invalid worktree_id", status_code=400)
 
-        db_path = resolved_repo / ".rika" / "state.sqlite"
-        if not db_path.is_file():
-            return PlainTextResponse("Room not initialized", status_code=404)
-
-        try:
-            wt = await anyio.to_thread.run_sync(lambda: Database(db_path).get_worktree(wt_id))
-        except sqlite3.Error as exc:
-            return PlainTextResponse(f"Database error: {exc}", status_code=500)
-        if wt is None or wt.get("status") == "CLEANED":
-            return PlainTextResponse("Worktree diff not found", status_code=404)
-
-        run_id = str(wt.get("run_id") or "")
-        agent_name = str(wt.get("agent_name") or "")
-        if (
-            not run_id
-            or not agent_name
-            or not _SAFE_ID_RE.fullmatch(run_id)
-            or not _SAFE_ID_RE.fullmatch(agent_name)
-            or ".." in run_id
-            or ".." in agent_name
-        ):
-            return PlainTextResponse("Invalid worktree diff path", status_code=403)
-
-        artifacts_dir = resolved_repo / ".rika" / "artifacts"
-        if not artifacts_dir.is_dir():
-            return PlainTextResponse("Worktree diff not found", status_code=404)
-
-        real_artifacts = Path(os.path.realpath(artifacts_dir))
-        diff_candidate = artifacts_dir / f"bakeoff_{run_id}_{agent_name}.diff"
-        real_diff = Path(os.path.realpath(diff_candidate))
-        if not real_diff.is_relative_to(real_artifacts):
-            return PlainTextResponse("Forbidden diff path", status_code=403)
-        if not real_diff.is_file():
-            return PlainTextResponse("Worktree diff not found", status_code=404)
-
-        text = await anyio.to_thread.run_sync(
-            lambda: redact_secrets(
-                real_diff.read_text(encoding="utf-8", errors="replace")
+        return await _run_plain_text_query(
+            lambda: queries.read_worktree_diff(
+                resolved_repo, wt_id, max_chars=None
             )
-        )
-        return PlainTextResponse(
-            text, status_code=200, media_type="text/plain; charset=utf-8"
         )
 
     async def stream_endpoint(request: Request) -> Response:
@@ -860,11 +684,11 @@ def create_ui_app(
         async def event_generator():
             try:
                 state = await anyio.to_thread.run_sync(
-                    _collect_room_state, resolved_repo
+                    queries.collect_room_state, resolved_repo
                 )
                 last_snapshot_json = json.dumps(state)
                 yield f"event: snapshot\ndata: {last_snapshot_json}\n\n"
-            except (UiServerError, FileNotFoundError, KeyError, ValueError, sqlite3.Error) as exc:
+            except _SSE_POLL_ERRORS as exc:
                 yield f"event: error\ndata: {json.dumps({'error': str(exc)})}\n\n"
                 return
 
@@ -909,7 +733,7 @@ def create_ui_app(
                     last_state_check = now
                     try:
                         state = await anyio.to_thread.run_sync(
-                            _collect_room_state, resolved_repo
+                            queries.collect_room_state, resolved_repo
                         )
                         snapshot_json = json.dumps(state)
                         if snapshot_json != last_snapshot_json:
@@ -917,7 +741,7 @@ def create_ui_app(
                             yield f"event: snapshot\ndata: {snapshot_json}\n\n"
                             emitted = True
                             last_emit = time.monotonic()
-                    except (UiServerError, FileNotFoundError, KeyError, ValueError, sqlite3.Error):
+                    except _SSE_POLL_ERRORS:
                         pass
 
                 if not emitted and (now - last_emit) >= _HEARTBEAT_INTERVAL_SEC:

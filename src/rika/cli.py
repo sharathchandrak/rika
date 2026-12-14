@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import sqlite3
 import subprocess
 import sys
 import tomllib
@@ -13,6 +14,7 @@ from typing import Annotated
 
 import typer
 
+from rika import queries
 from rika.adapters import AdapterHealth, get_adapter
 from rika.bakeoff import (
     BakeoffError,
@@ -23,7 +25,7 @@ from rika.bakeoff import (
 )
 from rika.blackboard import init_blackboard
 from rika.cleanliness import CleanlinessError
-from rika.config import AgentProfileConfig, RikaConfig, load_config
+from rika.config import AgentProfileConfig, RikaConfig
 from rika.db import Database, LeaseError, PhaseTransitionError
 from rika.lock import LockError, LockResult, run_lock
 from rika.orchestrator import (
@@ -34,6 +36,7 @@ from rika.orchestrator import (
     run_retry,
 )
 from rika.proc import get_process_create_time, reap_process_tree
+from rika.queries import QueryError
 from rika.ui_server import UiServerError, UiServerHandle, serve_ui
 
 app = typer.Typer(
@@ -41,13 +44,6 @@ app = typer.Typer(
     help="Rika — Deterministic multi-agent orchestration room.",
     no_args_is_help=True,
 )
-
-
-def _load_optional_config(rika_dir: Path) -> RikaConfig:
-    config_path = rika_dir / "config.toml"
-    if config_path.is_file():
-        return load_config(rika_dir)
-    return RikaConfig()
 
 
 def _check_git_version() -> tuple[bool, str]:
@@ -158,8 +154,8 @@ def doctor(
     """Verify git and configured agent CLI binaries without mutating room state."""
     rika_dir = Path.cwd() / ".rika"
     try:
-        cfg = _load_optional_config(rika_dir)
-    except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
+        cfg = queries.load_optional_config(rika_dir)
+    except (QueryError, OSError, ValueError, tomllib.TOMLDecodeError) as exc:
         typer.echo(f"Failed to load configuration: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
@@ -209,34 +205,36 @@ def status(
     ),
 ) -> None:
     """Display room phase, latest round, active worktrees, and agent health."""
-    rika_dir = Path.cwd() / ".rika"
-    db_path = rika_dir / "state.sqlite"
-    if not db_path.is_file():
-        typer.echo(
-            "Rika room is not initialized (missing .rika/state.sqlite). Run 'rika init' first.",
-            err=True,
-        )
-        raise typer.Exit(code=1)
-
-    try:
-        cfg = _load_optional_config(rika_dir)
-    except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
-        typer.echo(f"Failed to load configuration: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
-
-    db = Database(db_path)
-    db.reconcile_startup_recovery(reap_process_tree)
-
-    try:
-        room = db.get_room()
-    except KeyError as exc:
-        typer.echo(f"Room state error: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
-
-    health_rows = db.list_agent_health()
-    known_agents = set(cfg.agents.keys()) | {row["agent_name"] for row in health_rows}
+    repo_root = Path.cwd()
 
     if clear_cooldown is not None:
+        rika_dir = repo_root / ".rika"
+        db_path = rika_dir / "state.sqlite"
+        if not db_path.is_file():
+            typer.echo(
+                "Rika room is not initialized (missing .rika/state.sqlite). Run 'rika init' first.",
+                err=True,
+            )
+            raise typer.Exit(code=1)
+
+        try:
+            cfg = queries.load_optional_config(rika_dir)
+        except (QueryError, OSError, ValueError, tomllib.TOMLDecodeError) as exc:
+            typer.echo(f"Failed to load configuration: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+
+        db = Database(db_path)
+        try:
+            db.reconcile_startup_recovery(reap_process_tree)
+            db.get_room()
+            health_rows = db.list_agent_health()
+        except (KeyError, sqlite3.Error, OSError) as exc:
+            typer.echo(f"Room state error: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+
+        known_agents = set(cfg.agents.keys()) | {
+            row["agent_name"] for row in health_rows
+        }
         if clear_cooldown != "all" and clear_cooldown not in known_agents:
             known_list = ", ".join(sorted(known_agents)) if known_agents else "none"
             typer.echo(
@@ -273,11 +271,24 @@ def status(
         typer.echo(
             f"Cleared cooldown for '{clear_cooldown}' ({cleared_count} record(s) updated)."
         )
-        health_rows = db.list_agent_health()
 
-    latest_round = db.get_latest_round()
-    worktrees = db.list_worktrees()
-    non_cleaned_worktrees = [wt for wt in worktrees if wt["status"] != "CLEANED"]
+    try:
+        summary = queries.read_room_summary(repo_root)
+    except (
+        QueryError,
+        ValueError,
+        tomllib.TOMLDecodeError,
+        sqlite3.Error,
+        OSError,
+        KeyError,
+    ) as exc:
+        typer.echo(f"Room state error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    room = summary["room"]
+    latest_round = summary["latest_round"]
+    non_cleaned_worktrees = summary["active_worktrees"]
+    agents = summary["agents"]
 
     typer.echo(
         f"Room: phase={room['phase']} status={room['status']} "
@@ -310,27 +321,15 @@ def status(
                 wt_parts.append(f"detail={check_summary}")
             typer.echo(" ".join(wt_parts))
 
-    health_by_name = {row["agent_name"]: row for row in health_rows}
-    ordered_agents = list(cfg.agents.keys()) + [
-        row["agent_name"]
-        for row in health_rows
-        if row["agent_name"] not in cfg.agents
-    ]
-
     typer.echo("Agents:")
-    for name in ordered_agents:
-        row = health_by_name.get(name)
-        agent_status = row["status"] if row is not None else "READY"
-        session = db.get_active_session(name)
-        turns = session["turn_count"] if session is not None else 0
-        parts = [f"  {name}: {agent_status}", f"turns={turns}"]
-        profile = cfg.agents.get(name)
-        if profile is not None and not profile.enabled:
+    for agent in agents:
+        parts = [f"  {agent['name']}: {agent['status']}", f"turns={agent['turns']}"]
+        if not agent["enabled"]:
             parts.append("(disabled)")
-        if row is not None and row.get("cooldown_until"):
-            parts.append(f"cooldown_until={row['cooldown_until']}")
-        if row is not None and row.get("last_error"):
-            parts.append(f"last_error={row['last_error']}")
+        if agent.get("cooldown_until"):
+            parts.append(f"cooldown_until={agent['cooldown_until']}")
+        if agent.get("last_error"):
+            parts.append(f"last_error={agent['last_error']}")
         typer.echo(" ".join(parts))
 
 

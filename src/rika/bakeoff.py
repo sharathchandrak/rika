@@ -18,6 +18,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal, NoReturn
 
+from rika import queries
 from rika.adapters import BaseAdapter, StreamEvent, TurnResult, get_adapter
 from rika.adapters.base import resolve_adapter_binary
 from rika.blackboard import (
@@ -29,7 +30,7 @@ from rika.blackboard import (
     render_manifest_md,
 )
 from rika.cleanliness import non_rika_status_lines
-from rika.config import RikaConfig, load_config
+from rika.config import AGENT_NAME_RE, RikaConfig, load_config
 from rika.db import UTC_FORMAT, Database, LeaseError
 from rika.proc import (
     RunOutput,
@@ -38,18 +39,18 @@ from rika.proc import (
     run_subprocess,
 )
 from rika.prompts import build_bakeoff_prompt
+from rika.queries import ForbiddenPathError, QueryError
 
 _HEARTBEAT_INTERVAL_SEC = 15.0
 _LEASE_TTL_SEC = 60
 _SNIPPET_MAX_CHARS = 500
 _CHECK_SUMMARY_MAX_CHARS = 2000
 _STAGING_LOG_EXPIRY_SEC: float = 86400.0
-_AGENT_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _ROUND_STAGING_DIR_RE = re.compile(r"^r\d+_a\d+$")
 
 
 def _validate_agent_name(agent_name: str) -> None:
-    if not _AGENT_NAME_RE.fullmatch(agent_name):
+    if not AGENT_NAME_RE.fullmatch(agent_name):
         raise BakeoffError(
             f"Invalid agent name '{agent_name}' in .rika/config.toml: "
             "must match ^[A-Za-z0-9_-]+$."
@@ -126,12 +127,6 @@ def _utc_now() -> datetime:
 
 def _format_utc(dt: datetime) -> str:
     return dt.astimezone(timezone.utc).strftime(UTC_FORMAT)
-
-
-def _read_optional_text(path: Path) -> str:
-    if not path.is_file():
-        return ""
-    return path.read_text(encoding="utf-8")
 
 
 def _truncate_snippet(text: str, max_chars: int = _SNIPPET_MAX_CHARS) -> str:
@@ -897,14 +892,14 @@ async def _run_candidate(
             check_summary=summary,
         )
 
-    artifacts_dir = rika_dir / "artifacts"
-    diff_filename = f"bakeoff_{run_id}_{candidate.agent_name}.diff"
-    diff_rel = f".rika/artifacts/{diff_filename}"
-    diff_abs = _ensure_within_root(
-        artifacts_dir / diff_filename,
-        artifacts_dir,
-        f"Diff artifact path for '{candidate.agent_name}'",
-    )
+    try:
+        diff_rel, diff_abs = queries.resolve_worktree_diff_path(
+            rika_dir.parent,
+            run_id,
+            candidate.agent_name,
+        )
+    except QueryError as exc:
+        raise BakeoffError(str(exc)) from exc
     diff_ok, diff_err = await _capture_and_publish_diff(
         wt_path=candidate.worktree_path,
         base_commit=base_commit,
@@ -1068,20 +1063,22 @@ def _rebuild_manifest(
     room = db.get_room()
     active_diff_paths: list[str] = []
     if include_active_diffs:
-        artifacts_dir = rika_dir / "artifacts"
-        real_artifacts = Path(os.path.realpath(artifacts_dir))
+        repo_root = rika_dir.parent
         for wt in db.list_worktrees():
             if wt["status"] == "CLEANED":
                 continue
             run_id = str(wt.get("run_id") or "")
             agent_name = str(wt.get("agent_name") or "")
-            if not run_id or not _AGENT_NAME_RE.fullmatch(agent_name):
+            try:
+                diff_rel, diff_abs = queries.resolve_worktree_diff_path(
+                    repo_root, run_id, agent_name
+                )
+            except ForbiddenPathError:
                 continue
-            diff_filename = f"bakeoff_{run_id}_{agent_name}.diff"
-            diff_abs = artifacts_dir / diff_filename
-            real_diff = Path(os.path.realpath(diff_abs))
-            if real_diff.is_relative_to(real_artifacts) and real_diff.is_file():
-                active_diff_paths.append(f".rika/artifacts/{diff_filename}")
+            except QueryError as exc:
+                raise BakeoffError(str(exc)) from exc
+            if diff_abs.is_file():
+                active_diff_paths.append(diff_rel)
 
     entries = build_manifest_entries(
         rika_dir,
@@ -1250,8 +1247,19 @@ def run_bakeoff(
                 check_summary="COOLDOWN_SKIPPED",
             )
 
-        brief_md = _read_optional_text(rika_dir / "BRIEF.md")
-        decisions_md = _read_optional_text(rika_dir / "DECISIONS.md")
+        try:
+            brief_md = queries.read_contained_text(
+                rika_dir / "BRIEF.md",
+                rika_dir,
+                missing_is_ok=True,
+            )
+            decisions_md = queries.read_contained_text(
+                rika_dir / "DECISIONS.md",
+                rika_dir,
+                missing_is_ok=True,
+            )
+        except QueryError as exc:
+            raise BakeoffError(str(exc)) from exc
         prompt = build_bakeoff_prompt(
             brief_md=brief_md,
             decisions_md=decisions_md,

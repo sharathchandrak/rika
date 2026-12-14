@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import sqlite3
 import subprocess
 from pathlib import Path
 
@@ -407,17 +408,16 @@ def test_init_idempotent_and_status_and_clear_cooldown(
     assert db.get_agent_health("legacy_agent")["status"] == "READY"
 
 
-def test_status_runs_reconcile_startup_recovery(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.chdir(tmp_path)
+def _seed_stale_recovery_room(tmp_path: Path) -> Path:
     runner = CliRunner()
     assert runner.invoke(app, ["init"]).exit_code == 0
 
-    db = Database(tmp_path / ".rika" / "state.sqlite")
+    db_path = tmp_path / ".rika" / "state.sqlite"
+    db = Database(db_path)
     with db._write_tx() as conn:
-        conn.execute("UPDATE rooms SET phase = 'COUNCIL', status = 'RUNNING', current_round = 1 WHERE id = 'default'")
+        conn.execute(
+            "UPDATE rooms SET phase = 'COUNCIL', status = 'RUNNING', current_round = 1 WHERE id = 'default'"
+        )
         conn.execute(
             """
             INSERT INTO leases (
@@ -441,10 +441,64 @@ def test_status_runs_reconcile_startup_recovery(
             ) VALUES ('default', 'run-crash', 'codex', 'rika/run-crash/codex', '/tmp/wt/codex', 'abc123', 'ACTIVE', '2026-01-01T00:00:00Z')
             """
         )
+        conn.execute(
+            """
+            INSERT INTO agent_health (
+                room_id, agent_name, status, cooldown_until, last_error, updated_at
+            ) VALUES ('default', 'codex', 'RATE_LIMITED', '2020-01-01T00:00:00Z', '429 expired', '2020-01-01T00:00:00Z')
+            """
+        )
+    return db_path
 
-    res = runner.invoke(app, ["status"])
+
+def test_status_is_read_only_and_does_not_run_startup_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    db_path = _seed_stale_recovery_room(tmp_path)
+
+    res = CliRunner().invoke(app, ["status"])
+    assert res.exit_code == 0
+    assert "codex: READY" in res.output
+    assert "cooldown_until=2020-01-01T00:00:00Z" not in res.output
+    assert "429 expired" not in res.output
+
+    conn = sqlite3.connect(db_path)
+    conn.row_factory = sqlite3.Row
+    try:
+        room = conn.execute("SELECT status FROM rooms WHERE id = 'default'").fetchone()
+        assert room is not None and room["status"] == "RUNNING"
+        lease = conn.execute("SELECT lease_token FROM leases WHERE room_id = 'default'").fetchone()
+        assert lease is not None and lease["lease_token"] == "stale-tok"
+        latest_round = conn.execute(
+            "SELECT status FROM rounds WHERE room_id = 'default' AND round_no = 1"
+        ).fetchone()
+        assert latest_round is not None and latest_round["status"] == "RUNNING"
+        wt = conn.execute("SELECT status FROM worktrees WHERE room_id = 'default'").fetchone()
+        assert wt is not None and wt["status"] == "ACTIVE"
+        health = conn.execute(
+            "SELECT status, cooldown_until, last_error FROM agent_health WHERE room_id = 'default' AND agent_name = 'codex'"
+        ).fetchone()
+        assert health is not None
+        assert health["status"] == "RATE_LIMITED"
+        assert health["cooldown_until"] == "2020-01-01T00:00:00Z"
+        assert health["last_error"] == "429 expired"
+    finally:
+        conn.close()
+
+
+def test_status_clear_cooldown_runs_reconcile_startup_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    db_path = _seed_stale_recovery_room(tmp_path)
+
+    res = CliRunner().invoke(app, ["status", "--clear-cooldown", "all"])
     assert res.exit_code == 0
 
+    db = Database(db_path)
     room = db.get_room()
     assert room["status"] == "IDLE"
     latest_round = db.get_latest_round()
@@ -455,6 +509,13 @@ def test_status_runs_reconcile_startup_recovery(
     with db.connect() as conn:
         lease = conn.execute("SELECT * FROM leases WHERE room_id = 'default'").fetchone()
         assert lease is None
+        health = conn.execute(
+            "SELECT status, cooldown_until, last_error FROM agent_health WHERE room_id = 'default' AND agent_name = 'codex'"
+        ).fetchone()
+        assert health is not None
+        assert health["status"] == "READY"
+        assert health["cooldown_until"] is None
+        assert health["last_error"] is None
 
 
 def test_status_clear_cooldown_respects_live_lease_and_releases_lease(
