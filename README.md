@@ -87,6 +87,22 @@ rika clean --all
 | `rika bakeoff [spec] [--allow-dirty]` | Run parallel out-of-tree `git worktree` bake-off across enabled agents; `[spec]` appends an implementation addendum; `--allow-dirty` snapshots `HEAD` with uncommitted changes. |
 | `rika clean [--all]` | Remove bake-off worktrees, `rika/*` branches, and expired (`>24h`) staging logs; `--all` prunes all staging stream logs and scratch directories regardless of age. |
 | `rika ui [--port PORT]` | Serve the authenticated localhost web UI on `127.0.0.1` (`--port 0` binds an ephemeral port) and print the one-time login URL. |
+| `rika mcp [--repo PATH] [--print-config]` | Run the read-only stdio JSON-RPC 2.0 MCP server (`rika_status`, `rika_hot_context`, `rika_get_delta`, `rika_get_artifact`, `rika_get_worktree_diff`), or print `mcpServers.rika` config JSON and exit. |
+| `rika skill [--install project\|global] [--target agents\|gemini\|claude] [--output PATH] [--force]` | Print the bundled `SKILL.md` guide to stdout, install it to project or global agent skill directories, or write it to `--output` (`--force` overwrites existing files). |
+
+## IDE Interop (`rika mcp` & `SKILL.md`)
+
+Rika exposes an IDE-agnostic read-only MCP server (`rika mcp`) and a bundled agent skill (`rika skill`) so external IDE agents can inspect room state safely without reading raw `.rika/` files directly:
+
+- **Read-Only Stdio MCP (`rika mcp`):**
+  - Generate client configuration with `rika mcp --print-config` (global multi-repo mode where tools accept an optional absolute `repo_path`) or `rika mcp --repo <path> --print-config` (pinned to a single repository).
+  - Exposes 5 strictly read-only tools (`readOnlyHint: true`, no resources or mutating tools): `rika_status`, `rika_hot_context`, `rika_get_delta`, `rika_get_artifact`, and `rika_get_worktree_diff`.
+  - Reads `.rika/state.sqlite` in `?mode=ro` (`query_only=ON`), applies `redact_secrets()`, enforces symlink/containment checks, caps stdio JSON-RPC lines at `1 MiB`, and routes diagnostics to `stderr`.
+  - When `RIKA_NESTED=1` is set (automatically injected into Rika child turns), `rika mcp` completes an empty-tool (`tools: []`) handshake and blocks `tools/call` so globally registered MCP configs start safely without leaking nested tools.
+- **Bundled Skill (`rika skill`):**
+  - Print the bundled guide to stdout (`rika skill`), install per-project or globally, or export to a custom path (`--output PATH [--force]`):
+    - Project: `rika skill --install project --target agents|gemini|claude` (writes `.agents/skills/rika/SKILL.md`, `.gemini/skills/rika/SKILL.md`, or `.claude/skills/rika/SKILL.md`).
+    - Global: `rika skill --install global --target agents|gemini|claude` (writes `~/.agents/skills/rika/SKILL.md`, `~/.gemini/config/skills/rika/SKILL.md`, or `~/.claude/skills/rika/SKILL.md`).
 
 ## Architecture & Blackboard Layout
 

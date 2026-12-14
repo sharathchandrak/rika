@@ -1,7 +1,7 @@
 # Adapter Verification Notes — Project Rika
 
 **Verified On:** Windows 11 (`PowerShell 5.1`, `Python 3.14.3`, `uv 0.9.30`, `git 2.56.1.windows.2`)  
-**Scope:** Live non-mutating capability spike, Python 3.14.3 wheel check, Win32 Job Object process-tree verification (Wave 0), live `READ_ONLY` dogfood fix (Wave 2), and bounded `WORKTREE_WRITE` git worktree spikes (Wave 3).
+**Scope:** Live non-mutating capability spike, Python 3.14.3 wheel check, Win32 Job Object process-tree verification (Wave 0), live `READ_ONLY` dogfood fix (Wave 2), bounded `WORKTREE_WRITE` git worktree spikes (Wave 3), and live `--help` MCP-suppression flag audit (Wave 4).
 
 ---
 
@@ -50,6 +50,9 @@ Verified via `C:\Python314\python.exe` `ctypes` spike spawning `cmd.exe /c pytho
   - **Headless `"command"` Tool Auto-Denial (Verified Live in Wave 2 Dogfood):** Under `--print="" --mode plan --sandbox`, if `agy` attempts to run a shell command, headless mode auto-denies it and emits `stderr`: `jetski: no output produced — a tool required the "command" permission that headless mode cannot prompt for, so it was auto-denied...`, while still returning `result.status: "SUCCESS"` and `response: ""` (`EXIT=0`). Rika guards against this in two layers: (1) `prompts.py` explicitly forbids shell/terminal commands during `READ_ONLY` rounds, and (2) `AgyAdapter` maps empty response + `"no output produced"` in `stderr` to `TurnResult.status = "ERROR"`.
   - `WORKTREE_WRITE` (**Verified Live in Wave 3**): `--mode accept-edits --sandbox`
     - Tested in an isolated git worktree (`--print="" --input-format stream-json --output-format stream-json --mode accept-edits --sandbox --print-timeout 60s`): `EXIT=0`, `STDERR=""`, `result.status="SUCCESS"`. Agent created `spike_agy.txt` (`AGY_WRITE_OK`) directly via its `write_file` tool (and verified via `read_file`) without prompting or touching git commits. Note that `init` still reports `"permission_mode": "request-review"`, so file edits succeed under `--mode accept-edits --sandbox` while unpromptable shell commands auto-deny with `jetski: no output produced` (`EXIT=0`). Live v1 end-to-end bake-off dogfood (`76632ce`) confirmed `build_bakeoff_prompt` explicitly forbids running shell/test/linter verification commands so `agy` uses direct file read/edit tools and passes `test_cmd` alongside `codex`.
+- **MCP Suppression & Nested Child-Turn Guard (Verified Wave 4 via `agy.exe --help`):**
+  - `C:\Users\admin\.gemini\bin\agy.exe --help` (`1.5.30`) exposes **no** `--strict-mcp-config`, `--no-mcp`, or `--mcp-config` flag (available flags relevant to configuration are `--settings` for per-session `settings.json` overrides and `--disable-slash-commands`, plus the `mcp` management subcommand).
+  - Because global MCP configs remain loaded during child turns, Rika relies on `CliAdapterBase.run_turn()` setting `RIKA_NESTED=1` in the child environment: `rika mcp` detects `RIKA_NESTED=1` and returns a valid empty-tool (`tools: []`) MCP handshake instead of crashing or exposing Rika tools inside child turns.
 
 ### `codex` (`codex-cli 0.177.4`)
 - **Discovery:** Not on `$env:PATH`. Found at `C:\Users\admin\.vscode\extensions\openai.chatgpt-26.1209.41427-win32-x64\bin\windows-x86_64\codex.exe`. Discovery order: `config.toml` override -> `shutil.which("codex")` -> sorted newest match of `%USERPROFILE%\.vscode\extensions\openai.chatgpt-*\bin\windows-x86_64\codex.exe` (and `win32-arm64` / `~/.vscode/extensions` on POSIX).
@@ -70,6 +73,9 @@ Verified via `C:\Python314\python.exe` `ctypes` spike spawning `cmd.exe /c pytho
   - `READ_ONLY`: `-s read-only --config approval_policy="never" --config sandbox_mode="read-only"`
   - `WORKTREE_WRITE` (**Verified Live in Wave 3**): `-s workspace-write --config approval_policy="never" --config sandbox_mode="workspace-write"`
     - Tested in an isolated git worktree (`-a never exec -s workspace-write --config approval_policy="never" --config sandbox_mode="workspace-write" -C <wt_codex> --color never --skip-git-repo-check --json -o <raw_out> -`): `EXIT=0`, `STDERR=""`, `turn.completed`, and `-o <raw_out>` written cleanly. Agent executed PowerShell (`Set-Content`) inside the Windows `workspace-write` sandbox to create `spike_codex.txt` (`CODEX_WRITE_OK`) without touching git commits or files outside the worktree.
+- **MCP Suppression & Nested Child-Turn Guard (Verified Wave 4 via `codex.exe --help`, `codex.exe exec --help`, `codex.exe exec resume --help`):**
+  - `codex.exe` (`codex-cli 0.177.4`) exposes **no** `--strict-mcp-config` or `--no-mcp` flag (`mcp` is a top-level management subcommand).
+  - `codex exec --help` and `codex exec resume --help` expose `--ignore-user-config` ("Do not load `$CODEX_HOME/config.toml`; auth still uses `CODEX_HOME`"), deprecated `-c, --config <key=value>`, and `--disable <FEATURE>`. Rika intentionally does **not** pass `--ignore-user-config` so user model/provider configuration in `config.toml` stays intact; instead, `RIKA_NESTED=1` triggers `rika mcp`'s empty-tool (`tools: []`) handshake, guaranteeing safe non-crashing child startup even when global MCP configs remain loaded.
 
 ### `claude` (`2.1.77 (Claude Code)`)
 - **Discovery & Windows Shim Resolution:** On `$env:PATH` as `C:\Users\admin\AppData\Roaming\npm\claude.cmd` / `claude.ps1`. Inspected `claude.cmd`: delegates via `"%_prog%" "%dp0%\node_modules\@anthropic-ai\claude-code\cli.js" %*`. On Windows, resolve `.cmd` to `[node_exe, "<npm_dir>/node_modules/@anthropic-ai/claude-code/cli.js"]` so `create_subprocess_exec` bypasses `cmd.exe` completely.

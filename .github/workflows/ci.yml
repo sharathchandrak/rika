@@ -34,14 +34,19 @@ jobs:
           assert len(wheels) == 1, f"Expected 1 wheel, found {wheels}"
           with zipfile.ZipFile(wheels[0]) as zf:
               names = set(zf.namelist())
+              dist_infos = [n for n in names if n.endswith(".dist-info/METADATA")]
+              assert len(dist_infos) == 1, f"Expected 1 METADATA entry, found {dist_infos}"
+              meta_path = dist_infos[0]
+              dist_info = meta_path.removesuffix("METADATA")
               for required in (
                   "rika/static/index.html",
                   "rika/static/styles.css",
                   "rika/static/app.js",
-                  "rika-0.1.0.dist-info/licenses/LICENSE",
+                  "rika/skills/rika/SKILL.md",
+                  f"{dist_info}licenses/LICENSE",
               ):
                   assert required in names, f"Missing {required} in wheel"
-              meta = zf.read("rika-0.1.0.dist-info/METADATA").decode("utf-8")
+              meta = zf.read(meta_path).decode("utf-8")
               assert "License-Expression: MIT" in meta, "Missing License-Expression: MIT"
               assert "Requires-Dist: anyio>=4.16.0" in meta, "Missing Requires-Dist: anyio>=4.16.0"
           PY

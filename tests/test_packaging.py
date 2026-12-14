@@ -18,6 +18,8 @@ CLI_COMMANDS = (
     "bakeoff",
     "clean",
     "ui",
+    "mcp",
+    "skill",
 )
 
 
@@ -63,6 +65,35 @@ def test_kickoff_prompt_archived_and_removed_from_root() -> None:
     assert not root_path.exists()
 
 
+def test_bundled_skill_exists_and_has_valid_frontmatter() -> None:
+    skill_path = REPO_ROOT / "src" / "rika" / "skills" / "rika" / "SKILL.md"
+    assert skill_path.is_file()
+    lines = skill_path.read_text(encoding="utf-8").splitlines()
+    assert lines and lines[0].strip() == "---", "SKILL.md must start with '---'"
+    end_idx = next(
+        (idx for idx, line in enumerate(lines[1:], start=1) if line.strip() == "---"),
+        None,
+    )
+    assert end_idx is not None, "SKILL.md frontmatter missing closing '---'"
+
+    frontmatter: dict[str, str] = {}
+    for line in lines[1:end_idx]:
+        if not line.strip():
+            continue
+        assert ":" in line, f"Expected single-line 'key: value' frontmatter entry, got {line!r}"
+        key, raw_val = line.split(":", 1)
+        val = raw_val.strip()
+        if len(val) >= 2 and val[0] == val[-1] and val[0] in ('"', "'"):
+            val = val[1:-1]
+        frontmatter[key.strip()] = val
+
+    assert frontmatter.get("name") == "rika"
+    description = frontmatter.get("description", "")
+    assert description.startswith("Use when"), (
+        f"SKILL.md description must start with 'Use when', got {description!r}"
+    )
+
+
 def test_ci_workflow_present_with_required_matrix_and_steps() -> None:
     ci_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
     assert ci_path.is_file()
@@ -78,6 +109,11 @@ def test_ci_workflow_present_with_required_matrix_and_steps() -> None:
         "uv lock --check",
         "pytest -v -W error",
         "uv build --wheel",
+        "rika/skills/rika/SKILL.md",
+        "dist-info/",
     )
     for snippet in required_snippets:
         assert snippet in content, f".github/workflows/ci.yml missing {snippet!r}"
+    assert "rika-0.1.0.dist-info" not in content, (
+        ".github/workflows/ci.yml must discover *.dist-info/ dynamically instead of hardcoding version"
+    )
