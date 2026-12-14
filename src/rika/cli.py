@@ -47,6 +47,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "RikaConfig": ("rika.config", "RikaConfig"),
     "_home_dir": ("rika.config", "_home_dir"),
     "Database": ("rika.db", "Database"),
+    "ReadOnlyDatabase": ("rika.db", "ReadOnlyDatabase"),
     "LeaseError": ("rika.db", "LeaseError"),
     "PhaseTransitionError": ("rika.db", "PhaseTransitionError"),
     "LockError": ("rika.lock", "LockError"),
@@ -282,14 +283,18 @@ def status(
     query_error_cls = queries_mod.QueryError
 
     if clear_cooldown is not None:
-        rika_dir = repo_root / ".rika"
+        room_not_init_cls = queries_mod.RoomNotInitializedError
+        try:
+            resolved_root = queries_mod.resolve_repo_root(pinned_repo=repo_root)
+        except room_not_init_cls as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from exc
+        except query_error_cls as exc:
+            typer.echo(f"Room state error: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+
+        rika_dir = resolved_root / ".rika"
         db_path = rika_dir / "state.sqlite"
-        if not db_path.is_file():
-            typer.echo(
-                "Rika room is not initialized (missing .rika/state.sqlite). Run 'rika init' first.",
-                err=True,
-            )
-            raise typer.Exit(code=1)
 
         try:
             cfg = queries_mod.load_optional_config(rika_dir)
@@ -297,17 +302,18 @@ def status(
             typer.echo(f"Failed to load configuration: {exc}", err=True)
             raise typer.Exit(code=1) from exc
 
+        ro_db_cls = _lazy("ReadOnlyDatabase")
         db_cls = _lazy("Database")
         lease_error_cls = _lazy("LeaseError")
         reap_fn = _lazy("reap_process_tree")
         create_time_fn = _lazy("get_process_create_time")
 
-        db = db_cls(db_path)
+        ro_db = ro_db_cls(db_path)
         try:
-            db.reconcile_startup_recovery(reap_fn)
-            db.get_room()
-            health_rows = db.list_agent_health()
-        except (KeyError, sqlite3.Error, OSError) as exc:
+            with ro_db.snapshot():
+                ro_db.get_room()
+                health_rows = ro_db.list_agent_health()
+        except (KeyError, sqlite3.Error, OSError, ValueError) as exc:
             typer.echo(f"Room state error: {exc}", err=True)
             raise typer.Exit(code=1) from exc
 
@@ -321,6 +327,13 @@ def status(
                 err=True,
             )
             raise typer.Exit(code=1)
+
+        db = db_cls(db_path)
+        try:
+            db.reconcile_startup_recovery(reap_fn)
+        except (sqlite3.Error, OSError) as exc:
+            typer.echo(f"Room state error: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
 
         try:
             lease_token = db.acquire_lease(

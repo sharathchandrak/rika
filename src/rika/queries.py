@@ -375,7 +375,8 @@ def _prepare_db_access(repo_root: Path) -> tuple[Path, Path, Path, Path]:
         missing_is_ok=False,
         missing_exc=RoomNotInitializedError,
     )
-    assert db_path is not None
+    if db_path is None:
+        raise RoomNotInitializedError(_UNINIT_MSG)
     return repo_root, rika_dir, real_rika, db_path
 
 

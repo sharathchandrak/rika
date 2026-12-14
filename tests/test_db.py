@@ -988,5 +988,3 @@ def test_is_process_alive_zombie_exception_before_access_denied(
     assert rika_db._is_process_alive(1234, None) is True
     assert rika_db._is_process_alive(1234, 100.0) is False
 
-
-

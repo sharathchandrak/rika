@@ -1331,3 +1331,55 @@ def test_ui_state_and_diff_reject_escaped_symlinks_with_403(
     _assert_security_headers(art_diff_resp.headers)
 
 
+def test_ui_stream_once_handles_query_error_cleanly(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_cache_env(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    _init_council_room(repo)
+    brief_path = repo / ".rika" / "BRIEF.md"
+
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_secret = outside_dir / "secret.txt"
+    outside_secret.write_text("TOP SECRET", encoding="utf-8")
+
+    brief_path.unlink()
+    try:
+        os.symlink(outside_secret, brief_path)
+    except (OSError, NotImplementedError):
+        brief_path.mkdir()
+
+    from rika.ui_server import create_ui_app
+
+    app, _, bearer_token = create_ui_app(repo, bound_port=43218)
+
+    async def _fetch_once() -> httpx.Response:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://127.0.0.1:43218",
+            trust_env=False,
+        ) as client:
+            return await client.get(
+                "/api/stream?once=1",
+                headers={"Authorization": f"Bearer {bearer_token}"},
+            )
+
+    resp = anyio.run(_fetch_once)
+    assert resp.status_code == 200
+    assert resp.headers["content-type"].startswith("text/event-stream")
+    assert resp.headers.get("cache-control") == "no-store"
+    _assert_security_headers(resp.headers)
+    assert "event: snapshot\n" not in resp.text
+    assert "event: error\n" in resp.text
+    data_lines = [
+        line.removeprefix("data: ")
+        for line in resp.text.splitlines()
+        if line.startswith("data: ")
+    ]
+    assert len(data_lines) == 1
+    payload = json.loads(data_lines[0])
+    assert "error" in payload and payload["error"]
+    assert "TOP SECRET" not in resp.text
+

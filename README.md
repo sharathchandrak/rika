@@ -13,6 +13,7 @@ Rika acts as an external, persistent storage and orchestration layer over `.rika
 - Blind Council (`rika council`, `rika critique`, `rika retry`, `rika lock`) in strict read-only mode.
 - Parallel out-of-tree `git worktree` implementation bake-offs (`rika bakeoff`, `rika clean`).
 - Graceful rate-limit cooldowns, quorum handling, and an authenticated localhost web UI (`rika ui`) built with Starlette/Uvicorn, SSE, and vanilla HTML/CSS/JS.
+- Read-only stdio MCP server (`rika mcp`) and bundled `SKILL.md` installer (`rika skill`) for external IDE agents.
 
 **Explicit v1 non-goals:**
 - No local LLMs / Ollama, no 4th-LLM autonomous moderators, and no 1-shot LLM self-repair turns on `RIKA:BRIEF`.

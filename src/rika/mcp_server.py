@@ -405,8 +405,7 @@ class McpStdioServer:
         except (
             QueryError,
             sqlite3.Error,
-            tomllib.TOMLDecodeError,
-            ValidationError,
+            ValueError,
             KeyError,
             OSError,
         ) as exc:

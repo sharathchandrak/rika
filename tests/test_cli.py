@@ -322,8 +322,18 @@ def test_status_before_init_exits_nonzero(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.chdir(tmp_path)
-    res = CliRunner().invoke(app, ["status"])
+    runner = CliRunner()
+    res = runner.invoke(app, ["status"])
     assert res.exit_code != 0
+
+    res_clear = runner.invoke(app, ["status", "--clear-cooldown", "codex"])
+    assert res_clear.exit_code == 1
+    assert "not initialized" in res_clear.output.lower()
+
+    (tmp_path / ".rika").write_text("not a dir", encoding="utf-8")
+    res_bad_rika = runner.invoke(app, ["status", "--clear-cooldown", "codex"])
+    assert res_bad_rika.exit_code == 1
+    assert "room state error" in res_bad_rika.output.lower()
 
 
 def test_init_idempotent_and_status_and_clear_cooldown(
@@ -560,6 +570,61 @@ def test_status_clear_cooldown_respects_live_lease_and_releases_lease(
     assert db.get_agent_health("codex")["status"] == "READY"
     with db.connect() as conn:
         assert conn.execute("SELECT * FROM leases WHERE room_id = 'default'").fetchone() is None
+
+
+def test_status_clear_cooldown_live_lease_leaves_expired_cooldown_untouched(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    assert runner.invoke(app, ["init"]).exit_code == 0
+
+    db_path = tmp_path / ".rika" / "state.sqlite"
+    db = Database(db_path)
+    db.set_agent_health(
+        "codex",
+        "RATE_LIMITED",
+        cooldown_until="2020-01-01T00:00:00Z",
+        last_error="429 expired",
+    )
+
+    holder = subprocess.Popen(
+        [sys.executable, "-c", "import time; time.sleep(30)"],
+        stdin=subprocess.DEVNULL,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    live_token: str | None = None
+    try:
+        live_token = db.acquire_lease(
+            "council",
+            holder.pid,
+            get_process_create_time(holder.pid),
+            ttl_sec=60,
+        )
+        res = runner.invoke(app, ["status", "--clear-cooldown", "codex"])
+        assert res.exit_code == 1
+        assert "lease" in res.output.lower()
+
+        conn = sqlite3.connect(db_path)
+        conn.row_factory = sqlite3.Row
+        try:
+            row = conn.execute(
+                "SELECT status, cooldown_until, last_error FROM agent_health "
+                "WHERE room_id = 'default' AND agent_name = 'codex'"
+            ).fetchone()
+            assert row is not None
+            assert row["status"] == "RATE_LIMITED"
+            assert row["cooldown_until"] == "2020-01-01T00:00:00Z"
+            assert row["last_error"] == "429 expired"
+        finally:
+            conn.close()
+    finally:
+        if live_token is not None:
+            db.release_lease(live_token)
+        holder.terminate()
+        holder.wait(timeout=5)
 
 
 def test_status_omits_blank_branch_and_path_for_cooldown_skipped_worktrees(

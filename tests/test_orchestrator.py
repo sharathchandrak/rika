@@ -1437,4 +1437,28 @@ def test_cancelled_heartbeat_task_reraises_cancelled_error(
         )
 
 
+def test_prepare_council_plan_validates_contained_brief_md(tmp_path: Path) -> None:
+    import rika.orchestrator as orch
+    from rika.config import load_config
+
+    repo = tmp_path / "repo"
+    init_blackboard(repo)
+    rika_dir = repo / ".rika"
+    cfg = load_config(rika_dir)
+    db = Database(rika_dir / "state.sqlite")
+
+    brief_path = rika_dir / "BRIEF.md"
+    brief_path.unlink()
+    with pytest.raises(OrchestrationError, match=r"Missing \.rika/BRIEF\.md"):
+        orch._prepare_council_plan(rika_dir, cfg, db, task=None, allow_partial=False)
+
+    outside = tmp_path / "outside.md"
+    outside.write_text("Secret brief", encoding="utf-8")
+    try:
+        os.symlink(outside, brief_path)
+    except (OSError, NotImplementedError):
+        brief_path.mkdir()
+
+    with pytest.raises(OrchestrationError):
+        orch._prepare_council_plan(rika_dir, cfg, db, task=None, allow_partial=False)
 

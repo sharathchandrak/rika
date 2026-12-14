@@ -822,3 +822,86 @@ def test_mcp_server_tool_validation_bounds_query_errors_and_main_print_config(
         assert mcp_main(["--print-config"]) == 0
     cli_cfg = json.loads(cli_buf.getvalue())
     assert cli_cfg["mcpServers"]["rika"]["args"] == ["-m", "rika.mcp_server"]
+
+
+def test_subprocess_mcp_malformed_config_or_timestamp_returns_is_error_and_stays_alive(
+    tmp_path: Path,
+) -> None:
+    repo = tmp_path / "bad_cfg_repo"
+    _setup_mcp_test_repo(repo)
+    (repo / ".rika" / "config.toml").write_text('agents = "bad"\n', encoding="utf-8")
+
+    async def _exercise_bad_config() -> None:
+        proc = await asyncio.create_subprocess_exec(
+            sys.executable,
+            "-m",
+            "rika.mcp_server",
+            "--repo",
+            str(repo),
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+
+        await _send_json_line(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {"protocolVersion": "2025-06-18"},
+            },
+        )
+        init_resp = await _read_json_line(proc)
+        assert init_resp["id"] == 1
+
+        await _send_json_line(
+            proc,
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "rika_status"},
+            },
+        )
+        err_resp = await _read_json_line(proc)
+        assert err_resp["id"] == 2
+        assert err_resp["result"]["isError"] is True
+        assert "structuredContent" not in err_resp["result"]
+        assert "[agents]" in err_resp["result"]["content"][0]["text"]
+
+        await _send_json_line(proc, {"jsonrpc": "2.0", "id": 3, "method": "ping"})
+        ping_resp = await _read_json_line(proc)
+        assert ping_resp == {"jsonrpc": "2.0", "id": 3, "result": {}}
+
+        proc.stdin.close()
+        assert await asyncio.wait_for(proc.wait(), timeout=10.0) == 0
+        assert await proc.stderr.read() == b""
+
+    asyncio.run(_exercise_bad_config())
+
+    # Malformed cooldown_until timestamp in state.sqlite (plain ValueError) also returns isError=True.
+    bad_ts_repo = tmp_path / "bad_ts_repo"
+    _setup_mcp_test_repo(bad_ts_repo)
+    db = Database(bad_ts_repo / ".rika" / "state.sqlite")
+    db.set_agent_health(
+        "codex",
+        "RATE_LIMITED",
+        cooldown_until="not-a-timestamp",
+        last_error="429",
+    )
+    server = McpStdioServer(pinned_repo=bad_ts_repo, nested=False)
+    status_raw = server.handle_line(
+        b'{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"rika_status"}}\n'
+    )
+    assert status_raw is not None
+    status_resp = json.loads(status_raw.decode("utf-8"))
+    assert status_resp["id"] == 10
+    assert status_resp["result"]["isError"] is True
+    assert "structuredContent" not in status_resp["result"]
+
+    ping_raw = server.handle_line(b'{"jsonrpc":"2.0","id":11,"method":"ping"}\n')
+    assert ping_raw is not None
+    assert json.loads(ping_raw.decode("utf-8")) == {"jsonrpc": "2.0", "id": 11, "result": {}}
+

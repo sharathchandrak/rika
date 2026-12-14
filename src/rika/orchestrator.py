@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import os
-import re
 import shutil
 import sqlite3
 import subprocess
@@ -37,7 +36,7 @@ from rika.config import RikaConfig, load_config
 from rika.db import UTC_FORMAT, Database, LeaseError, PhaseTransitionError
 from rika.proc import get_process_create_time, reap_process_tree
 from rika.prompts import build_discussion_prompt, evaluate_session_resume
-from rika.queries import QueryError
+from rika.queries import ArtifactNotFoundError, QueryError
 
 _HEARTBEAT_INTERVAL_SEC = 15.0
 _LEASE_TTL_SEC = 60
@@ -183,11 +182,18 @@ def _prepare_council_plan(
         atomic_write_text(brief_path, task)
         brief_md = task
     else:
-        if not brief_path.is_file():
+        try:
+            brief_md = queries.read_contained_text(
+                brief_path,
+                rika_dir,
+                missing_is_ok=False,
+            )
+        except ArtifactNotFoundError as exc:
             raise OrchestrationError(
                 "Missing .rika/BRIEF.md; pass a task to 'rika council' or create BRIEF.md."
-            )
-        brief_md = brief_path.read_text(encoding="utf-8")
+            ) from exc
+        except QueryError as exc:
+            raise OrchestrationError(str(exc)) from exc
         if not brief_md.strip():
             raise OrchestrationError(
                 "Task brief in .rika/BRIEF.md is empty; pass a task to 'rika council'."
