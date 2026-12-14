@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import os
+import re
 import sqlite3
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -16,6 +19,12 @@ from rika.cli import app
 from rika.config import AgentProfileConfig
 from rika.db import Database
 from rika.proc import get_process_create_time
+
+_ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+def _strip_ansi(text: str) -> str:
+    return _ANSI_ESCAPE_RE.sub("", text)
 
 
 def _patch_fake_health(
@@ -588,4 +597,81 @@ def test_status_omits_blank_branch_and_path_for_cooldown_skipped_worktrees(
     assert "claude: status=ERROR detail=COOLDOWN_SKIPPED" in res.output
     assert "branch= " not in res.output
     assert not any(line.rstrip().endswith("path=") for line in res.output.splitlines())
+
+
+def test_rika_nested_blocks_guarded_commands_with_exit_2_and_exempts_help_print_config_skill_stdout_and_mcp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("RIKA_NESTED", "1")
+    runner = CliRunner()
+    for args in (
+        ["init"],
+        ["doctor"],
+        ["status"],
+        ["council", "x"],
+        ["critique"],
+        ["retry"],
+        ["lock", "--title", "t", "--body", "b"],
+        ["bakeoff"],
+        ["clean"],
+        ["ui"],
+        ["skill", "--install", "project"],
+        ["skill", "--output", "x.md"],
+        ["skill", "--target", "claude"],
+    ):
+        res = runner.invoke(app, args)
+        assert res.exit_code == 2, f"Expected exit 2 for {args}, got {res.exit_code}: {res.output}"
+        assert "RIKA_NESTED" in res.output
+
+    assert runner.invoke(app, ["--help"]).exit_code == 0
+    assert runner.invoke(app, ["council", "--help"]).exit_code == 0
+    assert runner.invoke(app, ["mcp", "--print-config"]).exit_code == 0
+    assert runner.invoke(app, ["skill"]).exit_code == 0
+
+    proc = subprocess.run(
+        [sys.executable, "-m", "rika.cli", "mcp"],
+        input=(
+            b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}\n'
+            b'{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n'
+            b'{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"rika_status"}}\n'
+        ),
+        capture_output=True,
+        env={**os.environ, "RIKA_NESTED": "1"},
+    )
+    assert proc.returncode == 0
+    out_lines = [json.loads(line) for line in proc.stdout.decode("utf-8").splitlines()]
+    assert out_lines[1]["result"] == {"tools": []}
+    assert out_lines[2]["result"]["isError"] is True
+
+
+def test_python_m_rika_and_cli_lazy_imports() -> None:
+    help_proc = subprocess.run(
+        [sys.executable, "-m", "rika", "--help"],
+        capture_output=True,
+        text=True,
+    )
+    assert help_proc.returncode == 0 and "council" in _strip_ansi(help_proc.stdout)
+
+    lazy_proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import rika.cli, sys; "
+                "eager = {"
+                "'starlette','uvicorn','anyio',"
+                "'rika.adapters','rika.bakeoff','rika.blackboard',"
+                "'rika.cleanliness','rika.lock','rika.orchestrator',"
+                "'rika.proc','rika.ui_server','rika.queries','rika.mcp_server'"
+                "} & set(sys.modules); "
+                "print(','.join(sorted(eager)))"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert lazy_proc.stdout.strip() == ""
 

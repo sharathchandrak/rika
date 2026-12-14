@@ -1,8 +1,10 @@
-"""Rika CLI entrypoint (`init`, `doctor`, `status`, `council`, `critique`, `retry`, `lock`, `bakeoff`, `clean`, `ui`)."""
+"""Rika CLI entrypoint (`init`, `doctor`, `status`, `council`, `critique`, `retry`, `lock`, `bakeoff`, `clean`, `ui`, `mcp`, `skill`)."""
 
 from __future__ import annotations
 
 import asyncio
+import importlib
+import importlib.resources
 import os
 import sqlite3
 import subprocess
@@ -10,40 +12,103 @@ import sys
 import tomllib
 from collections.abc import Callable
 from pathlib import Path
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated, Any
 
 import typer
 
-from rika import queries
-from rika.adapters import AdapterHealth, get_adapter
-from rika.bakeoff import (
-    BakeoffError,
-    BakeoffRunSummary,
-    CleanSummary,
-    run_bakeoff,
-    run_clean,
-)
-from rika.blackboard import init_blackboard
-from rika.cleanliness import CleanlinessError
-from rika.config import AgentProfileConfig, RikaConfig
-from rika.db import Database, LeaseError, PhaseTransitionError
-from rika.lock import LockError, LockResult, run_lock
-from rika.orchestrator import (
-    OrchestrationError,
-    RoundRunSummary,
-    run_council,
-    run_critique,
-    run_retry,
-)
-from rika.proc import get_process_create_time, reap_process_tree
-from rika.queries import QueryError
-from rika.ui_server import UiServerError, UiServerHandle, serve_ui
+if TYPE_CHECKING:
+    from rika.adapters import AdapterHealth
+    from rika.bakeoff import BakeoffRunSummary, CleanSummary
+    from rika.config import AgentProfileConfig, RikaConfig
+    from rika.lock import LockResult
+    from rika.orchestrator import RoundRunSummary
+    from rika.ui_server import UiServerHandle
 
 app = typer.Typer(
     name="rika",
     help="Rika — Deterministic multi-agent orchestration room.",
     no_args_is_help=True,
 )
+
+_LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
+    "queries": ("rika.queries", None),
+    "QueryError": ("rika.queries", "QueryError"),
+    "AdapterHealth": ("rika.adapters", "AdapterHealth"),
+    "get_adapter": ("rika.adapters", "get_adapter"),
+    "BakeoffError": ("rika.bakeoff", "BakeoffError"),
+    "BakeoffRunSummary": ("rika.bakeoff", "BakeoffRunSummary"),
+    "CleanSummary": ("rika.bakeoff", "CleanSummary"),
+    "run_bakeoff": ("rika.bakeoff", "run_bakeoff"),
+    "run_clean": ("rika.bakeoff", "run_clean"),
+    "atomic_write_text": ("rika.blackboard", "atomic_write_text"),
+    "init_blackboard": ("rika.blackboard", "init_blackboard"),
+    "CleanlinessError": ("rika.cleanliness", "CleanlinessError"),
+    "AgentProfileConfig": ("rika.config", "AgentProfileConfig"),
+    "RikaConfig": ("rika.config", "RikaConfig"),
+    "_home_dir": ("rika.config", "_home_dir"),
+    "Database": ("rika.db", "Database"),
+    "LeaseError": ("rika.db", "LeaseError"),
+    "PhaseTransitionError": ("rika.db", "PhaseTransitionError"),
+    "LockError": ("rika.lock", "LockError"),
+    "LockResult": ("rika.lock", "LockResult"),
+    "run_lock": ("rika.lock", "run_lock"),
+    "OrchestrationError": ("rika.orchestrator", "OrchestrationError"),
+    "RoundRunSummary": ("rika.orchestrator", "RoundRunSummary"),
+    "run_council": ("rika.orchestrator", "run_council"),
+    "run_critique": ("rika.orchestrator", "run_critique"),
+    "run_retry": ("rika.orchestrator", "run_retry"),
+    "get_process_create_time": ("rika.proc", "get_process_create_time"),
+    "reap_process_tree": ("rika.proc", "reap_process_tree"),
+    "UiServerError": ("rika.ui_server", "UiServerError"),
+    "UiServerHandle": ("rika.ui_server", "UiServerHandle"),
+    "serve_ui": ("rika.ui_server", "serve_ui"),
+    "run_stdio_server": ("rika.mcp_server", "run_stdio_server"),
+}
+
+_HANDLED_ERROR_SPECS: tuple[tuple[str, str, bool], ...] = (
+    ("rika.orchestrator", "OrchestrationError", True),
+    ("rika.bakeoff", "BakeoffError", True),
+    ("rika.ui_server", "UiServerError", False),
+    ("rika.cleanliness", "CleanlinessError", False),
+    ("rika.lock", "LockError", False),
+    ("rika.db", "LeaseError", False),
+    ("rika.db", "PhaseTransitionError", False),
+)
+
+
+def _resolve_lazy(name: str) -> Any:
+    spec = _LAZY_EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    module_name, attr_name = spec
+    module = importlib.import_module(module_name)
+    value = module if attr_name is None else getattr(module, attr_name)
+    globals()[name] = value
+    return value
+
+
+def __getattr__(name: str) -> Any:
+    return _resolve_lazy(name)
+
+
+def __dir__() -> list[str]:
+    return sorted(set(globals()) | set(_LAZY_EXPORTS))
+
+
+def _lazy(name: str) -> Any:
+    if name in globals():
+        return globals()[name]
+    return _resolve_lazy(name)
+
+
+def _reject_if_nested(command: str) -> None:
+    """Refuse guarded CLI commands inside nested Rika child agent turns (`RIKA_NESTED=1`)."""
+    if os.environ.get("RIKA_NESTED", "").strip() == "1":
+        typer.echo(
+            f"Error: 'rika {command}' is disabled inside nested Rika child agent turns (RIKA_NESTED=1).",
+            err=True,
+        )
+        raise typer.Exit(code=2)
 
 
 def _check_git_version() -> tuple[bool, str]:
@@ -73,7 +138,9 @@ async def _probe_single_adapter(
     smoke: bool,
 ) -> tuple[str, AdapterHealth | None, str | None]:
     try:
-        adapter = get_adapter(name, profile, default_cooldown_sec=default_cooldown_sec)
+        adapter = _lazy("get_adapter")(
+            name, profile, default_cooldown_sec=default_cooldown_sec
+        )
     except ValueError as exc:
         return name, None, str(exc)
 
@@ -134,8 +201,9 @@ def _format_auth_state(authenticated: bool | None) -> str:
 @app.command()
 def init() -> None:
     """Initialize `.rika/` blackboard, config, `.gitignore`, and SQLite state."""
+    _reject_if_nested("init")
     try:
-        rika_dir = init_blackboard(Path.cwd())
+        rika_dir = _lazy("init_blackboard")(Path.cwd())
     except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
         typer.echo(f"Failed to initialize Rika room: {exc}", err=True)
         raise typer.Exit(code=1) from exc
@@ -152,10 +220,13 @@ def doctor(
     ),
 ) -> None:
     """Verify git and configured agent CLI binaries without mutating room state."""
+    _reject_if_nested("doctor")
     rika_dir = Path.cwd() / ".rika"
+    queries_mod = _lazy("queries")
+    query_error_cls = queries_mod.QueryError
     try:
-        cfg = queries.load_optional_config(rika_dir)
-    except (QueryError, OSError, ValueError, tomllib.TOMLDecodeError) as exc:
+        cfg = queries_mod.load_optional_config(rika_dir)
+    except (query_error_cls, OSError, ValueError, tomllib.TOMLDecodeError) as exc:
         typer.echo(f"Failed to load configuration: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
@@ -205,7 +276,10 @@ def status(
     ),
 ) -> None:
     """Display room phase, latest round, active worktrees, and agent health."""
+    _reject_if_nested("status")
     repo_root = Path.cwd()
+    queries_mod = _lazy("queries")
+    query_error_cls = queries_mod.QueryError
 
     if clear_cooldown is not None:
         rika_dir = repo_root / ".rika"
@@ -218,14 +292,19 @@ def status(
             raise typer.Exit(code=1)
 
         try:
-            cfg = queries.load_optional_config(rika_dir)
-        except (QueryError, OSError, ValueError, tomllib.TOMLDecodeError) as exc:
+            cfg = queries_mod.load_optional_config(rika_dir)
+        except (query_error_cls, OSError, ValueError, tomllib.TOMLDecodeError) as exc:
             typer.echo(f"Failed to load configuration: {exc}", err=True)
             raise typer.Exit(code=1) from exc
 
-        db = Database(db_path)
+        db_cls = _lazy("Database")
+        lease_error_cls = _lazy("LeaseError")
+        reap_fn = _lazy("reap_process_tree")
+        create_time_fn = _lazy("get_process_create_time")
+
+        db = db_cls(db_path)
         try:
-            db.reconcile_startup_recovery(reap_process_tree)
+            db.reconcile_startup_recovery(reap_fn)
             db.get_room()
             health_rows = db.list_agent_health()
         except (KeyError, sqlite3.Error, OSError) as exc:
@@ -247,10 +326,10 @@ def status(
             lease_token = db.acquire_lease(
                 "status",
                 os.getpid(),
-                get_process_create_time(os.getpid()),
+                create_time_fn(os.getpid()),
                 ttl_sec=30,
             )
-        except LeaseError as exc:
+        except lease_error_cls as exc:
             typer.echo(
                 f"Cannot clear cooldown while another command holds the room lease: {exc}",
                 err=True,
@@ -259,13 +338,13 @@ def status(
 
         try:
             cleared_count = db.clear_cooldown(clear_cooldown, lease_token=lease_token)
-        except LeaseError as exc:
+        except lease_error_cls as exc:
             typer.echo(f"Failed to clear cooldown: {exc}", err=True)
             raise typer.Exit(code=1) from exc
         finally:
             try:
                 db.release_lease(lease_token)
-            except LeaseError:
+            except lease_error_cls:
                 pass
 
         typer.echo(
@@ -273,9 +352,9 @@ def status(
         )
 
     try:
-        summary = queries.read_room_summary(repo_root)
+        summary = queries_mod.read_room_summary(repo_root)
     except (
-        QueryError,
+        query_error_cls,
         ValueError,
         tomllib.TOMLDecodeError,
         sqlite3.Error,
@@ -333,31 +412,43 @@ def status(
         typer.echo(" ".join(parts))
 
 
-_HANDLED_CLI_ERRORS = (
-    OrchestrationError,
-    BakeoffError,
-    UiServerError,
-    CleanlinessError,
-    LockError,
-    LeaseError,
-    PhaseTransitionError,
-    OSError,
-    ValueError,
-    tomllib.TOMLDecodeError,
-    KeyError,
-)
+def _resolve_loaded_class(
+    module_name: str,
+    attr_name: str,
+) -> type[BaseException] | None:
+    mod = sys.modules.get(module_name)
+    if mod is not None:
+        cls = getattr(mod, attr_name, None)
+        if isinstance(cls, type) and issubclass(cls, BaseException):
+            return cls
+    local = globals().get(attr_name)
+    if isinstance(local, type) and issubclass(local, BaseException):
+        return local
+    return None
+
+
+def _classify_handled_cli_error(exc: BaseException) -> int | None:
+    if isinstance(exc, (OSError, ValueError, tomllib.TOMLDecodeError, KeyError)):
+        return 1
+    for module_name, attr_name, has_exit_code in _HANDLED_ERROR_SPECS:
+        err_cls = _resolve_loaded_class(module_name, attr_name)
+        if err_cls is not None and isinstance(exc, err_cls):
+            return int(getattr(exc, "exit_code", 1)) if has_exit_code else 1
+    return None
+
+
+def _is_handled_cli_error(exc: BaseException) -> bool:
+    return _classify_handled_cli_error(exc) is not None
 
 
 def _run_cli_action[T](action: Callable[[], T]) -> T:
     try:
         return action()
-    except _HANDLED_CLI_ERRORS as exc:
+    except Exception as exc:
+        exit_code = _classify_handled_cli_error(exc)
+        if exit_code is None:
+            raise
         typer.echo(f"Error: {exc}", err=True)
-        exit_code = (
-            exc.exit_code
-            if isinstance(exc, (OrchestrationError, BakeoffError))
-            else 1
-        )
         raise typer.Exit(code=exit_code) from exc
 
 
@@ -451,8 +542,11 @@ def council(
     ] = False,
 ) -> None:
     """Run Round 1 Blind Council across enabled agents in read-only mode."""
+    _reject_if_nested("council")
     summary = _run_cli_action(
-        lambda: run_council(Path.cwd(), task=task, allow_partial=allow_partial)
+        lambda: _lazy("run_council")(
+            Path.cwd(), task=task, allow_partial=allow_partial
+        )
     )
     _echo_round_summary(summary)
 
@@ -475,8 +569,11 @@ def critique(
     ] = False,
 ) -> None:
     """Run a Blind Critique round over compiled peer deltas."""
+    _reject_if_nested("critique")
     summary = _run_cli_action(
-        lambda: run_critique(Path.cwd(), fresh=fresh, allow_partial=allow_partial)
+        lambda: _lazy("run_critique")(
+            Path.cwd(), fresh=fresh, allow_partial=allow_partial
+        )
     )
     _echo_round_summary(summary)
 
@@ -492,7 +589,8 @@ def retry(
     ] = False,
 ) -> None:
     """Retry incomplete agents in the latest PARTIAL_OK or QUORUM_NOT_MET round."""
-    summary = _run_cli_action(lambda: run_retry(Path.cwd(), force=force))
+    _reject_if_nested("retry")
+    summary = _run_cli_action(lambda: _lazy("run_retry")(Path.cwd(), force=force))
     _echo_round_summary(summary)
 
 
@@ -519,8 +617,9 @@ def lock(
     ] = False,
 ) -> None:
     """Lock a canonical decision into SQLite and regenerate `.rika/DECISIONS.md`."""
+    _reject_if_nested("lock")
     result = _run_cli_action(
-        lambda: run_lock(
+        lambda: _lazy("run_lock")(
             Path.cwd(),
             title=title,
             body=body,
@@ -548,8 +647,9 @@ def bakeoff(
     ] = False,
 ) -> None:
     """Run parallel out-of-tree git worktree bake-off across enabled agents."""
+    _reject_if_nested("bakeoff")
     summary = _run_cli_action(
-        lambda: run_bakeoff(Path.cwd(), spec=spec, allow_dirty=allow_dirty)
+        lambda: _lazy("run_bakeoff")(Path.cwd(), spec=spec, allow_dirty=allow_dirty)
     )
     _echo_bakeoff_summary(summary)
 
@@ -565,7 +665,8 @@ def clean(
     ] = False,
 ) -> None:
     """Remove bake-off worktrees, rika/* branches, and expired staging logs."""
-    summary = _run_cli_action(lambda: run_clean(Path.cwd(), clean_all=all_items))
+    _reject_if_nested("clean")
+    summary = _run_cli_action(lambda: _lazy("run_clean")(Path.cwd(), clean_all=all_items))
     _echo_clean_summary(summary)
 
 
@@ -582,6 +683,158 @@ def ui(
     ] = None,
 ) -> None:
     """Serve the authenticated localhost web UI on 127.0.0.1."""
+    _reject_if_nested("ui")
     _run_cli_action(
-        lambda: serve_ui(Path.cwd(), port=port, on_ready=_echo_ui_ready)
+        lambda: _lazy("serve_ui")(Path.cwd(), port=port, on_ready=_echo_ui_ready)
     )
+
+
+@app.command()
+def mcp(
+    repo: Annotated[
+        Path | None,
+        typer.Option(
+            "--repo",
+            help="Pin MCP scope to a specific Rika repository root.",
+        ),
+    ] = None,
+    print_config: Annotated[
+        bool,
+        typer.Option(
+            "--print-config",
+            help="Print MCP server configuration JSON and exit.",
+        ),
+    ] = False,
+) -> None:
+    """Run the read-only stdio MCP server or print client configuration JSON."""
+    rc = _lazy("run_stdio_server")(repo=repo, print_config=print_config)
+    if rc != 0:
+        raise typer.Exit(code=rc)
+
+
+_SKILL_REL_PATHS: dict[tuple[str, str], tuple[str, ...]] = {
+    ("project", "agents"): (".agents", "skills", "rika", "SKILL.md"),
+    ("project", "gemini"): (".gemini", "skills", "rika", "SKILL.md"),
+    ("project", "claude"): (".claude", "skills", "rika", "SKILL.md"),
+    ("global", "agents"): (".agents", "skills", "rika", "SKILL.md"),
+    ("global", "gemini"): (".gemini", "config", "skills", "rika", "SKILL.md"),
+    ("global", "claude"): (".claude", "skills", "rika", "SKILL.md"),
+}
+
+
+def _resolve_skill_install_path(install_scope: str, target_name: str) -> Path:
+    base = Path.cwd() if install_scope == "project" else _lazy("_home_dir")()
+    return base.joinpath(*_SKILL_REL_PATHS[(install_scope, target_name)])
+
+
+@app.command()
+def skill(
+    install: Annotated[
+        str | None,
+        typer.Option(
+            "--install",
+            help="Install bundled SKILL.md to 'project' or 'global' skills directory.",
+        ),
+    ] = None,
+    target: Annotated[
+        str | None,
+        typer.Option(
+            "--target",
+            help="Target runtime when using --install ('agents', 'gemini', or 'claude'; default 'agents').",
+        ),
+    ] = None,
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output",
+            help="Write bundled SKILL.md to an explicit file path.",
+        ),
+    ] = None,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "--force",
+            help="Overwrite an existing destination SKILL.md file.",
+        ),
+    ] = False,
+) -> None:
+    """Print or install the bundled Rika SKILL.md guide."""
+    if install is not None or output is not None or target is not None:
+        _reject_if_nested("skill")
+
+    if output is not None and (install is not None or target is not None):
+        typer.echo(
+            "Error: --output cannot be combined with --install or --target.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+
+    if target is not None and install is None:
+        typer.echo("Error: --target requires --install.", err=True)
+        raise typer.Exit(code=2)
+
+    install_scope: str | None = None
+    target_name = "agents"
+    if install is not None:
+        install_scope = install.strip().lower()
+        if install_scope not in ("project", "global"):
+            typer.echo(
+                f"Error: invalid --install scope '{install}'. Expected 'project' or 'global'.",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+        if target is not None:
+            target_name = target.strip().lower()
+        if target_name not in ("agents", "gemini", "claude"):
+            typer.echo(
+                f"Error: invalid --target '{target}'. Expected 'agents', 'gemini', or 'claude'.",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+
+    try:
+        skill_bytes = (
+            importlib.resources.files("rika")
+            .joinpath("skills", "rika", "SKILL.md")
+            .read_bytes()
+        )
+    except (OSError, FileNotFoundError) as exc:
+        typer.echo(f"Error: failed to read bundled SKILL.md: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    skill_text = skill_bytes.decode("utf-8").replace("\r\n", "\n")
+
+    if install_scope is None and output is None:
+        sys.stdout.flush()
+        buf = getattr(sys.stdout, "buffer", None)
+        if buf is not None:
+            buf.write(skill_text.encode("utf-8"))
+            buf.flush()
+        else:
+            sys.stdout.write(skill_text)
+            sys.stdout.flush()
+        return
+
+    if output is not None:
+        dest_path = output
+    else:
+        assert install_scope is not None
+        dest_path = _resolve_skill_install_path(install_scope, target_name)
+    if (dest_path.exists() or dest_path.is_symlink()) and not force:
+        typer.echo(
+            f"Error: destination already exists: {dest_path} (pass --force to overwrite).",
+            err=True,
+        )
+        raise typer.Exit(code=1)
+
+    try:
+        _lazy("atomic_write_text")(dest_path, skill_text)
+    except OSError as exc:
+        typer.echo(f"Error: failed to write {dest_path}: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    typer.echo(f"Installed Rika skill to {dest_path}")
+
+
+if __name__ == "__main__":
+    app()
