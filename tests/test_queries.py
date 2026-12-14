@@ -1,0 +1,726 @@
+"""Tests for Rika shared Layer 1 read-only query engine and symlink containment."""
+
+from __future__ import annotations
+
+import os
+import sqlite3
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+
+from rika.blackboard import atomic_write_text, init_blackboard
+from rika.config import RikaConfig
+from rika.db import Database
+from rika.queries import (
+    AGENT_NAME_RE,
+    DEFAULT_SLICE_CHARS,
+    MAX_READ_BYTES,
+    MAX_SLICE_CHARS,
+    SAFE_ID_RE,
+    ArtifactNotFoundError,
+    ForbiddenPathError,
+    InvalidQueryParamError,
+    QueryError,
+    RepoScopeError,
+    RoomNotInitializedError,
+    collect_room_state,
+    load_optional_config,
+    read_contained_text,
+    read_hot_context,
+    read_registered_artifact,
+    read_room_summary,
+    read_round_delta,
+    read_worktree_diff,
+    resolve_repo_root,
+    resolve_worktree_diff_path,
+)
+
+
+def _create_probe_symlinks_or_skip(tmp_path: Path) -> None:
+    target_file = tmp_path / "_probe_target.txt"
+    target_dir = tmp_path / "_probe_target_dir"
+    target_file.write_text("ok", encoding="utf-8")
+    target_dir.mkdir(exist_ok=True)
+    file_link = tmp_path / "_probe_file_link"
+    dir_link = tmp_path / "_probe_dir_link"
+    try:
+        os.symlink(target_file, file_link)
+        os.symlink(target_dir, dir_link, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        pytest.skip("OS does not allow symlink creation")
+    finally:
+        if file_link.is_symlink():
+            file_link.unlink()
+        if dir_link.is_symlink():
+            dir_link.unlink()
+        target_file.unlink(missing_ok=True)
+        if target_dir.exists():
+            target_dir.rmdir()
+
+
+def _setup_populated_room(
+    repo: Path,
+    *,
+    run_id: str = "20261214T000000Z-abcdef",
+    agent_name: str = "agy",
+) -> int:
+    init_blackboard(repo)
+    atomic_write_text(repo / ".rika" / "BRIEF.md", "Build Rika cleanly.\n")
+    atomic_write_text(repo / ".rika" / "MANIFEST.md", "# Manifest\n\n- .rika/artifacts/r1_agy.md\n")
+    db = Database(repo / ".rika" / "state.sqlite")
+    tok = db.acquire_lease("council", os.getpid(), None)
+    try:
+        db.create_round(1, 1, "COUNCIL", 2, tok)
+        db.log_event(1, agent_name, "TURN_OK", "ok", lease_token=tok)
+        db.record_round_delta(1, 1, ".rika/deltas/r1_delta.md", "delta-r1", tok)
+        db.finish_round(1, "COMPLETED", 2, tok, new_phase="COUNCIL", current_round=1)
+        db.lock_decision("Use SQLite", "Canonical store.", None, tok)
+        wt_id = db.create_worktree(
+            run_id,
+            agent_name,
+            f"rika/{run_id}/{agent_name}",
+            str(repo.parent / f"wt_{agent_name}"),
+            "deadbeef",
+            tok,
+        )
+    finally:
+        db.release_lease(tok)
+    atomic_write_text(repo / ".rika" / "artifacts" / f"r1_{agent_name}.md", f"Artifact from {agent_name}\n")
+    atomic_write_text(
+        repo / ".rika" / "artifacts" / f"bakeoff_{run_id}_{agent_name}.diff",
+        "diff --git a/a.py b/a.py\n+ok = True\n",
+    )
+    return wt_id
+
+
+def test_public_constants_and_exception_hierarchy() -> None:
+    assert AGENT_NAME_RE.pattern == r"^[A-Za-z0-9_-]+$"
+    assert SAFE_ID_RE.pattern == r"^[A-Za-z0-9._-]+$"
+    assert MAX_READ_BYTES == 10_485_760
+    assert DEFAULT_SLICE_CHARS == 50_000
+    assert MAX_SLICE_CHARS == 100_000
+    for exc_cls in (
+        RoomNotInitializedError,
+        RepoScopeError,
+        InvalidQueryParamError,
+        ArtifactNotFoundError,
+        ForbiddenPathError,
+    ):
+        assert issubclass(exc_cls, QueryError)
+        assert issubclass(exc_cls, RuntimeError)
+
+
+def test_resolve_repo_root_pinned_allows_root_and_subdir_and_rejects_outside(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    sub = repo / "pkg" / "sub"
+    sub.mkdir(parents=True)
+    init_blackboard(repo)
+    outside = tmp_path / "other"
+    outside.mkdir()
+    init_blackboard(outside)
+
+    resolved_root = resolve_repo_root(pinned_repo=repo)
+    assert os.path.normcase(str(resolved_root)) == os.path.normcase(os.path.realpath(repo))
+    assert str(resolved_root) == os.path.realpath(repo)
+    assert os.path.normcase(str(resolve_repo_root("", pinned_repo=repo))) == os.path.normcase(
+        os.path.realpath(repo)
+    )
+    assert os.path.normcase(str(resolve_repo_root(str(sub), pinned_repo=repo))) == os.path.normcase(
+        os.path.realpath(repo)
+    )
+
+    with pytest.raises(RepoScopeError):
+        resolve_repo_root(str(outside), pinned_repo=repo)
+    with pytest.raises(RepoScopeError):
+        resolve_repo_root(str(repo / "missing_subdir"), pinned_repo=repo)
+    with pytest.raises(RepoScopeError):
+        resolve_repo_root("bad\x00path", pinned_repo=repo)
+
+    file_target = tmp_path / "plain_file.txt"
+    file_target.write_text("hi", encoding="utf-8")
+    with pytest.raises(RepoScopeError):
+        resolve_repo_root(pinned_repo=file_target)
+    with pytest.raises(RepoScopeError):
+        resolve_repo_root(pinned_repo=tmp_path / "uncreated")
+
+    uninit_pin = tmp_path / "uninit_pin"
+    uninit_pin.mkdir()
+    with pytest.raises(RoomNotInitializedError):
+        resolve_repo_root(pinned_repo=uninit_pin)
+
+
+def test_resolve_repo_root_unpinned_walks_up_and_wraps_nul_and_oserror(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    sub = repo / "src" / "deep"
+    sub.mkdir(parents=True)
+    init_blackboard(repo)
+    monkeypatch.chdir(sub)
+
+    assert os.path.normcase(str(resolve_repo_root())) == os.path.normcase(os.path.realpath(repo))
+    assert os.path.normcase(str(resolve_repo_root(""))) == os.path.normcase(os.path.realpath(repo))
+    assert os.path.normcase(str(resolve_repo_root("."))) == os.path.normcase(os.path.realpath(repo))
+
+    with pytest.raises(RepoScopeError):
+        resolve_repo_root("bad\x00path")
+    with pytest.raises(RepoScopeError):
+        resolve_repo_root(str(tmp_path / "does_not_exist"))
+
+    plain_file = tmp_path / "not_a_dir.txt"
+    plain_file.write_text("file", encoding="utf-8")
+    with pytest.raises(RepoScopeError):
+        resolve_repo_root(str(plain_file))
+
+
+def test_resolve_repo_root_stops_at_git_boundary_directory_and_file(tmp_path: Path) -> None:
+    parent = tmp_path / "outer"
+    parent.mkdir()
+    init_blackboard(parent)
+
+    git_dir_repo = parent / "inner_git_dir"
+    (git_dir_repo / ".git").mkdir(parents=True)
+    nested1 = git_dir_repo / "a" / "b"
+    nested1.mkdir(parents=True)
+    with pytest.raises(RoomNotInitializedError):
+        resolve_repo_root(str(nested1))
+
+    wt_repo = parent / "inner_worktree"
+    (wt_repo / "sub").mkdir(parents=True)
+    (wt_repo / ".git").write_text("gitdir: /somewhere\n", encoding="utf-8")
+    with pytest.raises(RoomNotInitializedError):
+        resolve_repo_root(str(wt_repo / "sub"))
+
+    # A directory that has BOTH .git and .rika/state.sqlite resolves cleanly.
+    both_repo = parent / "inner_both"
+    (both_repo / ".git").mkdir(parents=True)
+    (both_repo / "sub").mkdir()
+    init_blackboard(both_repo)
+    assert os.path.normcase(str(resolve_repo_root(str(both_repo / "sub")))) == os.path.normcase(
+        os.path.realpath(both_repo)
+    )
+
+
+def test_symlink_escapes_rejected_across_rika_dir_and_files(tmp_path: Path) -> None:
+    _create_probe_symlinks_or_skip(tmp_path)
+
+    outside_secret = tmp_path / "secret.txt"
+    outside_secret.write_text("TOP_SECRET", encoding="utf-8")
+
+    outside_repo = tmp_path / "outside_repo"
+    _setup_populated_room(outside_repo)
+
+    # 1) Escaped .rika directory symlink
+    repo_rika_sym = tmp_path / "repo_rika_sym"
+    repo_rika_sym.mkdir()
+    os.symlink(outside_repo / ".rika", repo_rika_sym / ".rika", target_is_directory=True)
+    for call in (
+        lambda: resolve_repo_root(str(repo_rika_sym)),
+        lambda: read_room_summary(repo_rika_sym),
+        lambda: read_hot_context(repo_rika_sym),
+        lambda: collect_room_state(repo_rika_sym),
+        lambda: read_round_delta(repo_rika_sym, 1),
+        lambda: read_registered_artifact(repo_rika_sym, 1, "agy"),
+        lambda: read_worktree_diff(repo_rika_sym, 1),
+    ):
+        with pytest.raises(ForbiddenPathError):
+            call()
+
+    # 2) Escaped .rika/artifacts directory symlink
+    repo_art_dir_sym = tmp_path / "repo_art_dir_sym"
+    wt_art = _setup_populated_room(repo_art_dir_sym)
+    for child in (repo_art_dir_sym / ".rika" / "artifacts").iterdir():
+        child.unlink()
+    (repo_art_dir_sym / ".rika" / "artifacts").rmdir()
+    os.symlink(
+        outside_repo / ".rika" / "artifacts",
+        repo_art_dir_sym / ".rika" / "artifacts",
+        target_is_directory=True,
+    )
+    for call in (
+        lambda: read_room_summary(repo_art_dir_sym),
+        lambda: read_hot_context(repo_art_dir_sym),
+        lambda: collect_room_state(repo_art_dir_sym),
+        lambda: read_registered_artifact(repo_art_dir_sym, 1, "agy"),
+        lambda: read_worktree_diff(repo_art_dir_sym, wt_art),
+    ):
+        with pytest.raises(ForbiddenPathError):
+            call()
+
+    # 3) Escaped state.sqlite symlink
+    repo_db_sym = tmp_path / "repo_db_sym"
+    wt_db = _setup_populated_room(repo_db_sym)
+    (repo_db_sym / ".rika" / "state.sqlite").unlink()
+    os.symlink(outside_repo / ".rika" / "state.sqlite", repo_db_sym / ".rika" / "state.sqlite")
+    for call in (
+        lambda: resolve_repo_root(str(repo_db_sym)),
+        lambda: read_room_summary(repo_db_sym),
+        lambda: read_hot_context(repo_db_sym),
+        lambda: collect_room_state(repo_db_sym),
+        lambda: read_round_delta(repo_db_sym, 1),
+        lambda: read_registered_artifact(repo_db_sym, 1, "agy"),
+        lambda: read_worktree_diff(repo_db_sym, wt_db),
+    ):
+        with pytest.raises(ForbiddenPathError):
+            call()
+
+    # 4) Escaped config.toml symlink
+    repo_cfg_sym = tmp_path / "repo_cfg_sym"
+    _setup_populated_room(repo_cfg_sym)
+    (repo_cfg_sym / ".rika" / "config.toml").unlink()
+    os.symlink(outside_repo / ".rika" / "config.toml", repo_cfg_sym / ".rika" / "config.toml")
+    for call in (
+        lambda: load_optional_config(repo_cfg_sym / ".rika"),
+        lambda: read_room_summary(repo_cfg_sym),
+        lambda: read_hot_context(repo_cfg_sym),
+        lambda: collect_room_state(repo_cfg_sym),
+        lambda: read_registered_artifact(repo_cfg_sym, 1, "agy"),
+    ):
+        with pytest.raises(ForbiddenPathError):
+            call()
+
+    # 5) Escaped BRIEF.md & MANIFEST.md symlinks (plus internal symlink rejection)
+    repo_brief_sym = tmp_path / "repo_brief_sym"
+    _setup_populated_room(repo_brief_sym)
+    (repo_brief_sym / ".rika" / "BRIEF.md").unlink()
+    os.symlink(outside_secret, repo_brief_sym / ".rika" / "BRIEF.md")
+    with pytest.raises(ForbiddenPathError):
+        read_hot_context(repo_brief_sym)
+    with pytest.raises(ForbiddenPathError):
+        collect_room_state(repo_brief_sym)
+
+    (repo_brief_sym / ".rika" / "BRIEF.md").unlink()
+    atomic_write_text(repo_brief_sym / ".rika" / "BRIEF.md", "restored\n")
+    (repo_brief_sym / ".rika" / "MANIFEST.md").unlink()
+    os.symlink(repo_brief_sym / ".rika" / "config.toml", repo_brief_sym / ".rika" / "MANIFEST.md")
+    with pytest.raises(ForbiddenPathError):
+        read_hot_context(repo_brief_sym)
+    with pytest.raises(ForbiddenPathError):
+        collect_room_state(repo_brief_sym)
+
+    # 6) Escaped individual r1_agy.md symlink: read_registered_artifact -> ForbiddenPathError, collect_room_state omits it
+    repo_art_file_sym = tmp_path / "repo_art_file_sym"
+    _setup_populated_room(repo_art_file_sym)
+    (repo_art_file_sym / ".rika" / "artifacts" / "r1_agy.md").unlink()
+    os.symlink(outside_secret, repo_art_file_sym / ".rika" / "artifacts" / "r1_agy.md")
+    with pytest.raises(ForbiddenPathError):
+        read_registered_artifact(repo_art_file_sym, 1, "agy")
+    state_art_omitted = collect_room_state(repo_art_file_sym)
+    assert state_art_omitted["artifacts"] == []
+
+    # 7) Escaped individual bakeoff diff symlink: read_worktree_diff -> ForbiddenPathError,
+    #    collect_room_state & read_room_summary emit has_diff=False, diff_path=None
+    repo_diff_sym = tmp_path / "repo_diff_sym"
+    wt_diff = _setup_populated_room(repo_diff_sym)
+    diff_path = repo_diff_sym / ".rika" / "artifacts" / "bakeoff_20261214T000000Z-abcdef_agy.diff"
+    diff_path.unlink()
+    os.symlink(outside_secret, diff_path)
+    with pytest.raises(ForbiddenPathError):
+        read_worktree_diff(repo_diff_sym, wt_diff)
+    summary_omitted = read_room_summary(repo_diff_sym)
+    assert summary_omitted["active_worktrees"][0]["has_diff"] is False
+    assert summary_omitted["active_worktrees"][0]["diff_path"] is None
+    state_diff_omitted = collect_room_state(repo_diff_sym)
+    assert state_diff_omitted["worktrees"][0]["has_diff"] is False
+    assert state_diff_omitted["worktrees"][0]["diff_path"] is None
+
+
+def test_read_hot_context_uses_canonical_sqlite_decisions_and_latest_compiled_delta(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    init_blackboard(repo)
+    atomic_write_text(repo / ".rika" / "BRIEF.md", "Brief BEARER_TOKEN=sk-proj-secret-brief\n")
+    atomic_write_text(repo / ".rika" / "MANIFEST.md", "# Manifest\n\nGITHUB_TOKEN=ghp_1234567890abcd\n")
+    db = Database(repo / ".rika" / "state.sqlite")
+    past = (datetime.now(timezone.utc) - timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    tok = db.acquire_lease("council", os.getpid(), None)
+    try:
+        db.create_round(1, 1, "COUNCIL", 2, tok)
+        db.record_round_delta(1, 1, ".rika/deltas/r1_delta.md", "delta-r1", tok)
+        db.finish_round(1, "COMPLETED", 2, tok, new_phase="COUNCIL", current_round=1)
+        db.lock_decision("Use SQLite", "Canonical store.", None, tok)
+        db.create_round(2, 1, "CRITIQUE", 2, tok)
+        db.set_agent_health("agy", "ERROR", last_error="Authorization: Bearer sk-secret-12345", lease_token=tok)
+        db.set_agent_health("codex", "RATE_LIMITED", cooldown_until=past, last_error="429", lease_token=tok)
+    finally:
+        db.release_lease(tok)
+
+    (repo / ".rika" / "DECISIONS.md").write_text("# STALE JUNK", encoding="utf-8")
+
+    # Verify single ReadOnlyDatabase snapshot connection and zero writes.
+    connect_calls = 0
+    executed_sql: list[str] = []
+    orig_connect = sqlite3.connect
+
+    class _SpyConn(sqlite3.Connection):
+        def execute(self, sql: str, parameters: object = (), /) -> sqlite3.Cursor:
+            executed_sql.append(sql)
+            return super().execute(sql, parameters)
+
+    def _spy_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+        nonlocal connect_calls
+        connect_calls += 1
+        return orig_connect(*args, **{**kwargs, "factory": _SpyConn})
+
+    monkeypatch.setattr(sqlite3, "connect", _spy_connect)
+
+    summary = read_room_summary(repo)
+    assert connect_calls == 1
+    assert "BEGIN DEFERRED" in executed_sql
+    assert executed_sql[-1] == "ROLLBACK"
+    assert not any("UPDATE" in s.upper() or "DELETE" in s.upper() or "JOURNAL_MODE" in s.upper() for s in executed_sql)
+    assert set(summary) == {
+        "repo_root",
+        "room",
+        "quorum",
+        "decision_count",
+        "latest_round",
+        "agents",
+        "active_worktrees",
+    }
+    assert summary["decision_count"] == 1
+    assert summary["latest_round"] is not None and summary["latest_round"]["round_no"] == 2
+    codex_summary = next(a for a in summary["agents"] if a["name"] == "codex")
+    assert codex_summary["status"] == "READY" and codex_summary["cooldown_until"] is None
+
+    connect_calls = 0
+    executed_sql.clear()
+    hot = read_hot_context(repo)
+    assert connect_calls == 1
+    assert "BEGIN DEFERRED" in executed_sql
+    assert executed_sql[-1] == "ROLLBACK"
+    assert set(hot) == {
+        "repo_root",
+        "room",
+        "quorum",
+        "decision_count",
+        "latest_round",
+        "agents",
+        "active_worktrees",
+        "brief_md",
+        "decisions_md",
+        "manifest_md",
+        "latest_delta",
+    }
+    assert "### D-1: Use SQLite" in hot["decisions_md"]
+    assert "STALE JUNK" not in hot["decisions_md"]
+    assert not (repo / ".rika" / "archive" / "decisions_archive.md").exists()
+    assert "sk-proj-secret-brief" not in hot["brief_md"]
+    assert "ghp_1234567890abcd" not in hot["manifest_md"]
+    assert hot["latest_delta"] is not None
+    assert set(hot["latest_delta"]) == {"round_no", "attempt_no", "seq", "delta_path", "content_md", "created_at"}
+    assert hot["latest_delta"]["round_no"] == 1
+    assert hot["latest_delta"]["content_md"] == "delta-r1"
+    agy_entry = next(a for a in hot["agents"] if a["name"] == "agy")
+    assert "sk-secret-12345" not in (agy_entry["last_error"] or "")
+
+
+def test_read_round_delta_returns_latest_attempt_and_validates_params(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    init_blackboard(repo)
+    db = Database(repo / ".rika" / "state.sqlite")
+    tok = db.acquire_lease("council", os.getpid(), None)
+    try:
+        db.create_round(1, 1, "COUNCIL", 2, tok)
+        db.record_round_delta(1, 1, ".rika/deltas/r1_delta.md", "attempt-1", tok)
+        db.record_round_delta(1, 2, ".rika/deltas/r1_delta.md", "attempt-2", tok)
+    finally:
+        db.release_lease(tok)
+
+    delta = read_round_delta(repo, 1)
+    assert set(delta) == {"round_no", "attempt_no", "seq", "delta_path", "content_md", "created_at"}
+    assert delta["round_no"] == 1
+    assert delta["attempt_no"] == 2
+    assert delta["content_md"] == "attempt-2"
+    assert delta["delta_path"] == ".rika/deltas/r1_delta.md"
+
+    for bad_round in (0, -1, True, False, "1"):
+        with pytest.raises(InvalidQueryParamError):
+            read_round_delta(repo, bad_round)  # type: ignore[arg-type]
+
+    with pytest.raises(ArtifactNotFoundError):
+        read_round_delta(repo, 99)
+
+
+def test_read_registered_artifact_and_worktree_diff_pagination_bounds_and_max_bytes(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    init_blackboard(repo)
+    db = Database(repo / ".rika" / "state.sqlite")
+    tok = db.acquire_lease("bakeoff", os.getpid(), None)
+    try:
+        db.create_round(1, 1, "COUNCIL", 2, tok)
+        db.log_event(1, "agy", "TURN_OK", "ok", lease_token=tok)
+        db.finish_round(1, "COMPLETED", 1, tok, new_phase="COUNCIL", current_round=1)
+        wt_ok = db.create_worktree("20261214T000000Z-abcdef", "agy", "rika/r/agy", "/wt/agy", "abc", tok)
+        wt_cleaned = db.create_worktree("20261214T000000Z-abcdef", "codex", "rika/r/codex", "/wt/codex", "abc", tok)
+        db.mark_worktree_cleaned(wt_cleaned, tok)
+        wt_bad_id = db.create_worktree("../escape", "agy", "b", "/wt/bad", "abc", tok)
+        wt_missing_diff = db.create_worktree("20261214T000000Z-missing", "claude", "rika/r/claude", "/wt/claude", "abc", tok)
+    finally:
+        db.release_lease(tok)
+
+    art = repo / ".rika" / "artifacts" / "r1_agy.md"
+    atomic_write_text(art, "0123456789 OPENAI_API_KEY=sk-live-secret999")
+    diff = repo / ".rika" / "artifacts" / "bakeoff_20261214T000000Z-abcdef_agy.diff"
+    atomic_write_text(diff, "+diff line OPENAI_API_KEY=sk-proj-secret1234\n")
+
+    s1 = read_registered_artifact(repo, 1, "agy", offset=2, max_chars=4)
+    assert set(s1) == {
+        "round_no",
+        "agent_name",
+        "path",
+        "content",
+        "offset",
+        "total_chars",
+        "truncated",
+        "next_offset",
+    }
+    assert s1["path"] == ".rika/artifacts/r1_agy.md"
+    assert s1["content"] == "2345"
+    assert s1["truncated"] is True
+    assert s1["next_offset"] == 6
+
+    s_full = read_registered_artifact(repo, 1, "agy", max_chars=None)
+    assert "sk-live-secret999" not in s_full["content"]
+    assert "[REDACTED]" in s_full["content"]
+    assert s_full["truncated"] is False
+    assert s_full["next_offset"] is None
+
+    # Exact end boundary: offset + max_chars == total_chars -> truncated=False, next_offset=None
+    total_len = s_full["total_chars"]
+    s_exact = read_registered_artifact(repo, 1, "agy", offset=total_len - 4, max_chars=4)
+    assert len(s_exact["content"]) == 4
+    assert s_exact["truncated"] is False
+    assert s_exact["next_offset"] is None
+
+    s_eof = read_registered_artifact(repo, 1, "agy", offset=9999)
+    assert s_eof["content"] == ""
+    assert s_eof["truncated"] is False
+    assert s_eof["next_offset"] is None
+    assert s_eof["total_chars"] == total_len
+
+    d1 = read_worktree_diff(repo, wt_ok)
+    assert set(d1) == {
+        "worktree_id",
+        "run_id",
+        "agent_name",
+        "status",
+        "branch_name",
+        "check_exit_code",
+        "check_summary",
+        "path",
+        "content",
+        "offset",
+        "total_chars",
+        "truncated",
+        "next_offset",
+    }
+    assert d1["path"] == ".rika/artifacts/bakeoff_20261214T000000Z-abcdef_agy.diff"
+    assert "sk-proj-secret1234" not in d1["content"]
+    assert "[REDACTED]" in d1["content"]
+
+    d_slice = read_worktree_diff(repo, wt_ok, offset=1, max_chars=4)
+    assert d_slice["content"] == "diff"
+    assert d_slice["truncated"] is True
+    assert d_slice["next_offset"] == 5
+
+    d_eof = read_worktree_diff(repo, wt_ok, offset=9999)
+    assert d_eof["content"] == "" and d_eof["truncated"] is False and d_eof["next_offset"] is None
+
+    for bad_max in (0, -1, 100_001, True, False, "10"):
+        with pytest.raises(InvalidQueryParamError):
+            read_registered_artifact(repo, 1, "agy", max_chars=bad_max)  # type: ignore[arg-type]
+        with pytest.raises(InvalidQueryParamError):
+            read_worktree_diff(repo, wt_ok, max_chars=bad_max)  # type: ignore[arg-type]
+
+    for bad_offset in (-1, True, False, "0"):
+        with pytest.raises(InvalidQueryParamError):
+            read_registered_artifact(repo, 1, "agy", offset=bad_offset)  # type: ignore[arg-type]
+        with pytest.raises(InvalidQueryParamError):
+            read_worktree_diff(repo, wt_ok, offset=bad_offset)  # type: ignore[arg-type]
+
+    for bad_agent in ("", "../evil", "bad name", "agy.md"):
+        with pytest.raises(InvalidQueryParamError):
+            read_registered_artifact(repo, 1, bad_agent)
+
+    for bad_id in (0, -1, True, False, "1"):
+        with pytest.raises(InvalidQueryParamError):
+            read_worktree_diff(repo, bad_id)  # type: ignore[arg-type]
+
+    with pytest.raises(ArtifactNotFoundError):
+        read_registered_artifact(repo, 1, "rika")
+    with pytest.raises(ArtifactNotFoundError):
+        read_registered_artifact(repo, 99, "agy")
+    with pytest.raises(ArtifactNotFoundError):
+        read_registered_artifact(repo, 1, "unknown_agent")
+    with pytest.raises(ArtifactNotFoundError):
+        read_worktree_diff(repo, wt_cleaned)
+    with pytest.raises(ArtifactNotFoundError):
+        read_worktree_diff(repo, 9999)
+    with pytest.raises(ArtifactNotFoundError):
+        read_worktree_diff(repo, wt_missing_diff)
+    with pytest.raises(ForbiddenPathError):
+        read_worktree_diff(repo, wt_bad_id)
+
+    # Guard > MAX_READ_BYTES before decoding
+    with art.open("wb") as handle:
+        handle.seek(MAX_READ_BYTES)
+        handle.write(b"x")
+    assert art.stat().st_size == MAX_READ_BYTES + 1
+    with pytest.raises(InvalidQueryParamError):
+        read_registered_artifact(repo, 1, "agy")
+
+    with diff.open("wb") as handle:
+        handle.seek(MAX_READ_BYTES)
+        handle.write(b"x")
+    with pytest.raises(InvalidQueryParamError):
+        read_worktree_diff(repo, wt_ok)
+
+    # Unicode character offsets and invalid UTF-8 byte replacement
+    art_codex = repo / ".rika" / "artifacts" / "r1_codex.md"
+    art_codex.write_bytes("héllo 🚀 ".encode("utf-8") + b"\xff" + "wörld".encode("utf-8"))
+    u1 = read_registered_artifact(repo, 1, "codex", offset=6, max_chars=4)
+    assert u1["content"] == "🚀 \ufffdw"
+    assert u1["truncated"] is True and u1["next_offset"] == 10
+
+
+def test_collect_room_state_matches_v010_schema_and_omits_individual_symlinked_artifact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = tmp_path / "repo"
+    init_blackboard(repo)
+    db = Database(repo / ".rika" / "state.sqlite")
+    tok = db.acquire_lease("council", os.getpid(), None)
+    try:
+        db.create_round(1, 1, "COUNCIL", 2, tok)
+        db.log_event(1, "legacy_bot", "TURN_OK", "ok", lease_token=tok)
+        for i in range(205):
+            db.log_event(1, "rika", "SCHEMA_WARNING", f"w{i}", lease_token=tok)
+        db.finish_round(1, "COMPLETED", 1, tok, new_phase="COUNCIL", current_round=1)
+        db.lock_decision("Canonical Title", "Canonical Body.", None, tok)
+        wt_active = db.create_worktree("20261214T000000Z-run1", "agy", "rika/run1/agy", "/wt/agy", "abc", tok)
+        wt_cleaned = db.create_worktree("20261214T000000Z-run0", "codex", "rika/run0/codex", "/wt/codex", "abc", tok)
+        db.mark_worktree_cleaned(wt_cleaned, tok)
+    finally:
+        db.release_lease(tok)
+
+    (repo / ".rika" / "DECISIONS.md").write_text("# STALE DECISIONS", encoding="utf-8")
+    atomic_write_text(repo / ".rika" / "artifacts" / "r1_legacy_bot.md", "legacy")
+    atomic_write_text(repo / ".rika" / "artifacts" / "bakeoff_20261214T000000Z-run1_agy.diff", "+x\n")
+    atomic_write_text(repo / ".rika" / "artifacts" / "bakeoff_20261214T000000Z-run0_codex.diff", "+old\n")
+
+    connect_calls = 0
+    orig_connect = sqlite3.connect
+
+    def _spy_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+        nonlocal connect_calls
+        connect_calls += 1
+        return orig_connect(*args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", _spy_connect)
+    state = collect_room_state(repo)
+    assert connect_calls == 1
+    assert set(state) == {
+        "room",
+        "quorum",
+        "brief_md",
+        "decisions_md",
+        "manifest_md",
+        "decisions",
+        "agents",
+        "rounds",
+        "events",
+        "artifacts",
+        "worktrees",
+    }
+    assert "### D-1: Canonical Title" in state["decisions_md"]
+    assert "STALE DECISIONS" not in state["decisions_md"]
+    assert len(state["events"]) == 200
+    assert any(a["path"] == ".rika/artifacts/r1_legacy_bot.md" for a in state["artifacts"])
+    wt_by_id = {w["id"]: w for w in state["worktrees"]}
+    assert wt_by_id[wt_active]["has_diff"] is True
+    assert wt_by_id[wt_active]["diff_path"] == ".rika/artifacts/bakeoff_20261214T000000Z-run1_agy.diff"
+    assert wt_by_id[wt_cleaned]["has_diff"] is False
+    assert wt_by_id[wt_cleaned]["diff_path"] is None
+
+    # Individual symlinked artifact is omitted from collect_room_state while keeping state=200-ready.
+    sym_art = repo / ".rika" / "artifacts" / "r1_agy.md"
+    outside = tmp_path / "leak.txt"
+    outside.write_text("secret", encoding="utf-8")
+    try:
+        os.symlink(outside, sym_art)
+    except (OSError, NotImplementedError):
+        return
+    state_after_sym = collect_room_state(repo)
+    paths = [a["path"] for a in state_after_sym["artifacts"]]
+    assert ".rika/artifacts/r1_legacy_bot.md" in paths
+    assert ".rika/artifacts/r1_agy.md" not in paths
+
+
+def test_resolve_worktree_diff_path_preserves_caller_prefix_and_validates_ids(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    init_blackboard(repo)
+    # Remove artifacts dir to verify target path can be resolved before bakeoff writes it.
+    (repo / ".rika" / "artifacts").rmdir()
+
+    caller_prefix = Path(os.path.relpath(repo, Path.cwd())) if repo.drive == Path.cwd().drive else repo
+    rel_path, abs_path = resolve_worktree_diff_path(caller_prefix, "20261214T000000Z-abc123", "agy")
+    assert rel_path == ".rika/artifacts/bakeoff_20261214T000000Z-abc123_agy.diff"
+    assert abs_path == caller_prefix / ".rika" / "artifacts" / "bakeoff_20261214T000000Z-abc123_agy.diff"
+
+    for bad_run, bad_agent in (
+        ("", "agy"),
+        ("run1", ""),
+        ("../escape", "agy"),
+        ("run..1", "agy"),
+        ("run1", "../agy"),
+        ("run1", "agy/evil"),
+    ):
+        with pytest.raises(ForbiddenPathError):
+            resolve_worktree_diff_path(repo, bad_run, bad_agent)
+
+
+def test_load_optional_config_and_read_contained_text_helpers(tmp_path: Path) -> None:
+    missing_rika = tmp_path / "empty_repo" / ".rika"
+    cfg = load_optional_config(missing_rika)
+    assert isinstance(cfg, RikaConfig)
+    assert "agy" in cfg.agents
+
+    repo = tmp_path / "repo"
+    init_blackboard(repo)
+    rika_dir = repo / ".rika"
+    (rika_dir / "config.toml").unlink()
+    cfg2 = load_optional_config(rika_dir, real_rika=Path(os.path.realpath(rika_dir)))
+    assert isinstance(cfg2, RikaConfig)
+
+    brief = rika_dir / "BRIEF.md"
+    brief.unlink()
+    assert read_contained_text(brief, rika_dir, missing_is_ok=True) == ""
+    with pytest.raises(ArtifactNotFoundError):
+        read_contained_text(brief, rika_dir, missing_is_ok=False)
+
+    atomic_write_text(brief, "Bearer sk-live-secret1234\n")
+    assert "[REDACTED]" in read_contained_text(brief, rika_dir, redact=True)
+    assert "sk-live-secret1234" in read_contained_text(brief, rika_dir, redact=False)
+
+
+def test_queries_module_imports_no_heavy_frameworks() -> None:
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            (
+                "import rika.queries, sys; "
+                "bad = sorted({'typer', 'starlette', 'uvicorn', 'anyio'} & set(sys.modules)); "
+                "print(','.join(bad))"
+            ),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert proc.stdout.strip() == ""

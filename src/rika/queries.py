@@ -1,0 +1,758 @@
+"""Shared Layer 1 read-only query engine, symlink containment, and secret redaction."""
+
+from __future__ import annotations
+
+import os
+import re
+import sys
+from pathlib import Path
+from typing import Any
+
+from rika.blackboard import (
+    collect_round_manifest_entries,
+    project_decisions_md,
+    redact_secrets,
+)
+from rika.config import AGENT_NAME_RE, RikaConfig, load_config
+from rika.db import ReadOnlyDatabase
+
+SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
+MAX_READ_BYTES = 10_485_760
+DEFAULT_SLICE_CHARS = 50_000
+MAX_SLICE_CHARS = 100_000
+
+_ARTIFACT_FILE_RE = re.compile(r"^r(\d+)_([A-Za-z0-9_-]+)\.md$")
+_UNINIT_MSG = "Rika room is not initialized (missing .rika/state.sqlite). Run 'rika init' first."
+
+
+class QueryError(RuntimeError):
+    """Base error for Layer 1 read-only query failures."""
+
+
+class RoomNotInitializedError(QueryError):
+    """Raised when `.rika/` or `.rika/state.sqlite` is missing."""
+
+
+class RepoScopeError(QueryError):
+    """Raised when repository path resolution fails or escapes `--repo` pin."""
+
+
+class InvalidQueryParamError(QueryError):
+    """Raised when query parameters or file size bounds are invalid."""
+
+
+class ArtifactNotFoundError(QueryError):
+    """Raised when a requested round delta, artifact, or worktree diff does not exist."""
+
+
+class ForbiddenPathError(QueryError):
+    """Raised when a symlink escape or unsafe identifier is encountered."""
+
+
+def _is_link_or_junction(path: Path) -> bool:
+    if path.is_symlink():
+        return True
+    is_junction = getattr(os.path, "isjunction", None)
+    return bool(is_junction(path)) if is_junction is not None else False
+
+
+def _norm_path(path: Path) -> Path:
+    return Path(os.path.normcase(os.path.realpath(path)))
+
+
+def _is_within(child_real: Path, anchor_real: Path) -> bool:
+    return _norm_path(child_real).is_relative_to(_norm_path(anchor_real))
+
+
+def _same_real(a: Path, b: Path) -> bool:
+    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
+
+
+def _assert_contained_rika_dir(repo_root: Path) -> tuple[Path, Path]:
+    real_repo = Path(os.path.realpath(repo_root))
+    rika_dir = Path(repo_root) / ".rika"
+    if _is_link_or_junction(rika_dir):
+        raise ForbiddenPathError(f"Symlinked .rika directory is forbidden: {rika_dir}")
+    if not rika_dir.exists():
+        raise RoomNotInitializedError(_UNINIT_MSG)
+    if not rika_dir.is_dir():
+        raise ForbiddenPathError(f".rika must be a directory: {rika_dir}")
+    real_rika = Path(os.path.realpath(rika_dir))
+    if _same_real(real_rika, real_repo) or not _is_within(real_rika, real_repo):
+        raise ForbiddenPathError(f".rika escapes repository root: {rika_dir}")
+    return rika_dir, real_rika
+
+
+def _assert_contained_regular_file(
+    path: Path,
+    real_anchor: Path,
+    *,
+    missing_is_ok: bool = False,
+    missing_exc: type[QueryError] = RoomNotInitializedError,
+) -> Path | None:
+    if _is_link_or_junction(real_anchor):
+        raise ForbiddenPathError(f"Symlinked anchor directory is forbidden: {real_anchor}")
+    anchor_real = _norm_path(real_anchor)
+    if _is_link_or_junction(path):
+        raise ForbiddenPathError(f"Symlinked file is forbidden: {path}")
+    real_path = Path(os.path.realpath(path))
+    if _same_real(real_path, anchor_real) or not _is_within(real_path, anchor_real):
+        raise ForbiddenPathError(f"Path escapes containment anchor '{real_anchor}': {path}")
+    if not real_path.exists():
+        if missing_is_ok:
+            return None
+        msg = _UNINIT_MSG if missing_exc is RoomNotInitializedError else f"File not found: {path}"
+        raise missing_exc(msg)
+    if not real_path.is_file():
+        raise ForbiddenPathError(f"Expected regular file, found non-file: {path}")
+    return real_path
+
+
+def _assert_contained_artifacts_dir(
+    rika_dir: Path,
+    real_rika: Path,
+) -> tuple[Path, Path] | None:
+    if _is_link_or_junction(real_rika):
+        raise ForbiddenPathError(f"Symlinked .rika directory is forbidden: {real_rika}")
+    artifacts_dir = rika_dir / "artifacts"
+    if _is_link_or_junction(artifacts_dir):
+        raise ForbiddenPathError(f"Symlinked artifacts directory is forbidden: {artifacts_dir}")
+    if not artifacts_dir.exists():
+        return None
+    if not artifacts_dir.is_dir():
+        raise ForbiddenPathError(f".rika/artifacts must be a directory: {artifacts_dir}")
+    real_artifacts = Path(os.path.realpath(artifacts_dir))
+    if _same_real(real_artifacts, real_rika) or not _is_within(real_artifacts, real_rika):
+        raise ForbiddenPathError(f".rika/artifacts escapes .rika/: {artifacts_dir}")
+    return artifacts_dir, real_artifacts
+
+
+def resolve_repo_root(
+    repo_path: str | None = None,
+    *,
+    pinned_repo: Path | None = None,
+) -> Path:
+    """Resolve and validate the target Rika repository root (pinned or `.git`-bounded walk-up)."""
+    if pinned_repo is not None:
+        try:
+            raw_pin = Path(os.path.expanduser(str(pinned_repo)))
+            if not raw_pin.is_dir():
+                raise RepoScopeError(f"Pinned repository path is not a directory: {pinned_repo}")
+            pinned_real = Path(os.path.realpath(raw_pin))
+            if not pinned_real.is_dir():
+                raise RepoScopeError(f"Pinned repository path is not a directory: {pinned_repo}")
+        except (ValueError, OSError) as exc:
+            raise RepoScopeError(f"Invalid pinned repository path '{pinned_repo}': {exc}") from exc
+
+        if repo_path is not None and repo_path != "":
+            try:
+                raw_cand = Path(os.path.expanduser(repo_path))
+                candidate = Path(os.path.realpath(raw_cand))
+                is_dir = candidate.is_dir()
+            except (ValueError, OSError) as exc:
+                raise RepoScopeError(f"Invalid repository path '{repo_path}': {exc}") from exc
+            if not is_dir:
+                raise RepoScopeError(f"Repository path is not an existing directory: {repo_path}")
+            if not _is_within(candidate, pinned_real):
+                raise RepoScopeError(
+                    f"Repository path '{candidate}' is outside pinned repository '{pinned_real}'."
+                )
+
+        _, real_rika = _assert_contained_rika_dir(pinned_real)
+        _assert_contained_regular_file(
+            pinned_real / ".rika" / "state.sqlite",
+            real_rika,
+            missing_is_ok=False,
+            missing_exc=RoomNotInitializedError,
+        )
+        return pinned_real
+
+    try:
+        if repo_path is not None and repo_path != "":
+            raw_start = Path(os.path.expanduser(repo_path))
+        else:
+            raw_start = Path.cwd()
+        start = Path(os.path.realpath(raw_start))
+        if not start.is_dir():
+            raise RepoScopeError(f"Repository path is not an existing directory: {raw_start}")
+    except (ValueError, OSError) as exc:
+        raise RepoScopeError(f"Invalid repository path '{repo_path}': {exc}") from exc
+
+    for candidate in (start, *start.parents):
+        rika_candidate = candidate / ".rika"
+        sqlite_candidate = rika_candidate / "state.sqlite"
+        git_candidate = candidate / ".git"
+        try:
+            has_rika_symlink = _is_link_or_junction(rika_candidate)
+            has_sqlite = sqlite_candidate.exists() or _is_link_or_junction(sqlite_candidate)
+        except OSError as exc:
+            raise RepoScopeError(f"Cannot inspect path '{candidate}': {exc}") from exc
+
+        if has_rika_symlink or has_sqlite:
+            _, real_rika = _assert_contained_rika_dir(candidate)
+            _assert_contained_regular_file(
+                sqlite_candidate,
+                real_rika,
+                missing_is_ok=False,
+                missing_exc=RoomNotInitializedError,
+            )
+            return Path(os.path.realpath(candidate))
+
+        try:
+            has_git = git_candidate.exists() or _is_link_or_junction(git_candidate)
+        except OSError as exc:
+            raise RepoScopeError(f"Cannot inspect path '{candidate}': {exc}") from exc
+
+        if has_git:
+            raise RoomNotInitializedError(
+                f"Rika room is not initialized inside git repository '{candidate}' "
+                "(missing .rika/state.sqlite). Run 'rika init' first."
+            )
+
+    raise RoomNotInitializedError(
+        f"Rika room is not initialized at or above '{start}' (missing .rika/state.sqlite). "
+        "Run 'rika init' first."
+    )
+
+
+def load_optional_config(
+    rika_dir: Path,
+    *,
+    real_rika: Path | None = None,
+) -> RikaConfig:
+    """Load `.rika/config.toml` with symlink containment, or return defaults if absent."""
+    rika_dir = Path(rika_dir)
+    if _is_link_or_junction(rika_dir):
+        raise ForbiddenPathError(f"Symlinked .rika directory is forbidden: {rika_dir}")
+
+    if real_rika is None:
+        if not rika_dir.exists():
+            return RikaConfig()
+        if not rika_dir.is_dir():
+            raise ForbiddenPathError(f".rika must be a directory: {rika_dir}")
+        parent_real = _norm_path(rika_dir.parent)
+        anchor_real = Path(os.path.realpath(rika_dir))
+        if _same_real(anchor_real, parent_real) or not _is_within(anchor_real, parent_real):
+            raise ForbiddenPathError(f".rika escapes parent directory: {rika_dir}")
+    else:
+        real_rika = Path(real_rika)
+        if _is_link_or_junction(real_rika):
+            raise ForbiddenPathError(f"Symlinked .rika directory is forbidden: {real_rika}")
+        anchor_real = real_rika
+
+    config_real = _assert_contained_regular_file(
+        rika_dir / "config.toml",
+        anchor_real,
+        missing_is_ok=True,
+        missing_exc=ArtifactNotFoundError,
+    )
+    if config_real is None:
+        return RikaConfig()
+    return load_config(rika_dir)
+
+
+def read_contained_text(
+    path: Path,
+    real_anchor: Path,
+    *,
+    missing_is_ok: bool = False,
+    max_bytes: int = MAX_READ_BYTES,
+    redact: bool = True,
+) -> str:
+    """Read UTF-8 text from a symlink-free contained file with size guard and optional redaction."""
+    real_path = _assert_contained_regular_file(
+        Path(path),
+        Path(real_anchor),
+        missing_is_ok=missing_is_ok,
+        missing_exc=ArtifactNotFoundError,
+    )
+    if real_path is None:
+        return ""
+    file_size = real_path.stat().st_size
+    if file_size > max_bytes:
+        raise InvalidQueryParamError(
+            f"File '{path.name}' exceeds max readable size ({file_size} > {max_bytes} bytes)."
+        )
+    text = real_path.read_text(encoding="utf-8", errors="replace")
+    return redact_secrets(text) if redact else text
+
+
+def _validate_safe_identifier(value: str, label: str) -> str:
+    if (
+        not isinstance(value, str)
+        or not value
+        or SAFE_ID_RE.fullmatch(value) is None
+        or ".." in value
+    ):
+        raise ForbiddenPathError(f"Unsafe {label} identifier: {value!r}")
+    return value
+
+
+def resolve_worktree_diff_path(
+    repo_root: Path,
+    run_id: str,
+    agent_name: str,
+) -> tuple[str, Path]:
+    """Validate identifiers and `.rika/artifacts` containment, returning `(posix_rel, abs_path)`."""
+    safe_run_id = _validate_safe_identifier(run_id, "run_id")
+    safe_agent = _validate_safe_identifier(agent_name, "agent_name")
+
+    repo_root = Path(repo_root)
+    rika_dir, real_rika = _assert_contained_rika_dir(repo_root)
+
+    artifacts_dir = rika_dir / "artifacts"
+    if _is_link_or_junction(artifacts_dir):
+        raise ForbiddenPathError(f"Symlinked artifacts directory is forbidden: {artifacts_dir}")
+    if artifacts_dir.exists() and not artifacts_dir.is_dir():
+        raise ForbiddenPathError(f".rika/artifacts must be a directory: {artifacts_dir}")
+    real_artifacts = Path(os.path.realpath(artifacts_dir))
+    if _same_real(real_artifacts, real_rika) or not _is_within(real_artifacts, real_rika):
+        raise ForbiddenPathError(f".rika/artifacts escapes .rika/: {artifacts_dir}")
+
+    filename = f"bakeoff_{safe_run_id}_{safe_agent}.diff"
+    diff_abs = repo_root / ".rika" / "artifacts" / filename
+    if _is_link_or_junction(diff_abs):
+        raise ForbiddenPathError(f"Symlinked diff file is forbidden: {diff_abs}")
+    real_diff = Path(os.path.realpath(diff_abs))
+    if _same_real(real_diff, real_artifacts) or not _is_within(real_diff, real_artifacts):
+        raise ForbiddenPathError(f"Worktree diff escapes .rika/artifacts/: {diff_abs}")
+    if real_diff.exists() and not real_diff.is_file():
+        raise ForbiddenPathError(f"Worktree diff target is not a regular file: {diff_abs}")
+
+    return f".rika/artifacts/{filename}", diff_abs
+
+
+def _validate_positive_int(value: Any, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
+        raise InvalidQueryParamError(f"Parameter '{name}' must be an integer >= 1.")
+    return value
+
+
+def _validate_slice_params(offset: int, max_chars: int | None) -> tuple[int, int | None]:
+    if isinstance(offset, bool) or not isinstance(offset, int) or offset < 0:
+        raise InvalidQueryParamError("Parameter 'offset' must be an integer >= 0.")
+    if max_chars is not None:
+        if (
+            isinstance(max_chars, bool)
+            or not isinstance(max_chars, int)
+            or max_chars < 1
+            or max_chars > MAX_SLICE_CHARS
+        ):
+            raise InvalidQueryParamError(
+                f"Parameter 'max_chars' must be an integer between 1 and {MAX_SLICE_CHARS} (or None)."
+            )
+    return offset, max_chars
+
+
+def _slice_text(text: str, *, offset: int, max_chars: int | None) -> tuple[str, int, bool, int | None]:
+    total_chars = len(text)
+    if offset >= total_chars:
+        return "", total_chars, False, None
+    if max_chars is None:
+        return text[offset:], total_chars, False, None
+    end = min(offset + max_chars, total_chars)
+    truncated = end < total_chars
+    return text[offset:end], total_chars, truncated, (end if truncated else None)
+
+
+def _format_round_delta(row: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "round_no": int(row["round_no"]),
+        "attempt_no": int(row["attempt_no"]),
+        "seq": int(row["seq"]),
+        "delta_path": str(row["delta_path"]),
+        "content_md": str(row["content_md"]),
+        "created_at": str(row["created_at"]),
+    }
+
+
+def _prepare_db_access(repo_root: Path) -> tuple[Path, Path, Path, Path]:
+    repo_root = Path(repo_root)
+    rika_dir, real_rika = _assert_contained_rika_dir(repo_root)
+    db_path = _assert_contained_regular_file(
+        rika_dir / "state.sqlite",
+        real_rika,
+        missing_is_ok=False,
+        missing_exc=RoomNotInitializedError,
+    )
+    assert db_path is not None
+    return repo_root, rika_dir, real_rika, db_path
+
+
+def _prepare_room_access(
+    repo_root: Path,
+) -> tuple[Path, Path, Path, Path, RikaConfig, tuple[Path, Path] | None]:
+    repo_root, rika_dir, real_rika, db_path = _prepare_db_access(repo_root)
+    cfg = load_optional_config(rika_dir, real_rika=real_rika)
+    artifacts_info = _assert_contained_artifacts_dir(rika_dir, real_rika)
+    return repo_root, rika_dir, real_rika, db_path, cfg, artifacts_info
+
+
+def _read_hot_docs(rika_dir: Path, real_rika: Path) -> tuple[str, str]:
+    brief_md = read_contained_text(
+        rika_dir / "BRIEF.md",
+        real_rika,
+        missing_is_ok=True,
+        redact=True,
+    )
+    manifest_md = read_contained_text(
+        rika_dir / "MANIFEST.md",
+        real_rika,
+        missing_is_ok=True,
+        redact=True,
+    )
+    return brief_md, manifest_md
+
+
+def _build_summary_components(
+    repo_root: Path,
+    cfg: RikaConfig,
+    ro_db: ReadOnlyDatabase,
+    *,
+    artifacts_info: tuple[Path, Path] | None,
+) -> dict[str, Any]:
+    room = ro_db.get_room()
+
+    enabled_agents = [name for name, prof in cfg.agents.items() if prof.enabled]
+    min_quorum = int(cfg.room.min_quorum)
+    effective_quorum = min(min_quorum, len(enabled_agents)) if enabled_agents else 0
+
+    health_rows = ro_db.list_agent_health()
+    health_by_name = {row["agent_name"]: row for row in health_rows}
+    ordered_agents = list(cfg.agents.keys()) + [
+        row["agent_name"]
+        for row in health_rows
+        if row["agent_name"] not in cfg.agents
+    ]
+
+    agents: list[dict[str, Any]] = []
+    for name in ordered_agents:
+        row = health_by_name.get(name)
+        profile = cfg.agents.get(name)
+        session = ro_db.get_active_session(name)
+        turns = int(session["turn_count"]) if session is not None else 0
+        raw_last_error = row.get("last_error") if row is not None else None
+        last_error = redact_secrets(str(raw_last_error)) if raw_last_error is not None else None
+        agents.append(
+            {
+                "name": name,
+                "adapter": profile.adapter if profile is not None else name,
+                "enabled": bool(profile.enabled) if profile is not None else False,
+                "status": str(row["status"]) if row is not None else "READY",
+                "turns": turns,
+                "cooldown_until": row.get("cooldown_until") if row is not None else None,
+                "last_error": last_error,
+            }
+        )
+
+    worktrees: list[dict[str, Any]] = []
+    real_artifacts = artifacts_info[1] if artifacts_info is not None else None
+    for wt in ro_db.list_worktrees():
+        wt_dict = dict(wt)
+        diff_path: str | None = None
+        has_diff = False
+        if wt_dict.get("status") != "CLEANED" and real_artifacts is not None:
+            try:
+                rel_diff, abs_diff = resolve_worktree_diff_path(
+                    repo_root,
+                    str(wt_dict.get("run_id") or ""),
+                    str(wt_dict.get("agent_name") or ""),
+                )
+                real_diff = _assert_contained_regular_file(
+                    abs_diff,
+                    real_artifacts,
+                    missing_is_ok=True,
+                    missing_exc=ArtifactNotFoundError,
+                )
+            except ForbiddenPathError:
+                rel_diff = None
+                real_diff = None
+            if real_diff is not None and rel_diff is not None:
+                diff_path = rel_diff
+                has_diff = True
+        wt_dict["diff_path"] = diff_path
+        wt_dict["has_diff"] = has_diff
+        worktrees.append(wt_dict)
+
+    return {
+        "room": room,
+        "quorum": {
+            "min_quorum": min_quorum,
+            "effective_quorum": effective_quorum,
+        },
+        "agents": agents,
+        "worktrees": worktrees,
+    }
+
+
+def read_room_summary(repo_root: Path) -> dict[str, Any]:
+    """Read compact room status, quorum, agent health, and active worktrees in one snapshot."""
+    repo_root, _, _, db_path, cfg, artifacts_info = _prepare_room_access(repo_root)
+    resolved_root_str = str(Path(os.path.realpath(repo_root)))
+
+    with ReadOnlyDatabase(db_path).snapshot() as ro_db:
+        summary = _build_summary_components(repo_root, cfg, ro_db, artifacts_info=artifacts_info)
+        decision_count = ro_db.count_decisions()
+        latest_round = ro_db.get_latest_round()
+
+    active_worktrees = [wt for wt in summary["worktrees"] if wt.get("status") != "CLEANED"]
+    return {
+        "repo_root": resolved_root_str,
+        "room": summary["room"],
+        "quorum": summary["quorum"],
+        "decision_count": decision_count,
+        "latest_round": latest_round,
+        "agents": summary["agents"],
+        "active_worktrees": active_worktrees,
+    }
+
+
+def read_hot_context(repo_root: Path) -> dict[str, Any]:
+    """Read room summary plus brief, canonical SQLite decisions, manifest, and latest delta."""
+    repo_root, rika_dir, real_rika, db_path, cfg, artifacts_info = _prepare_room_access(repo_root)
+    resolved_root_str = str(Path(os.path.realpath(repo_root)))
+    brief_md, manifest_md = _read_hot_docs(rika_dir, real_rika)
+
+    with ReadOnlyDatabase(db_path).snapshot() as ro_db:
+        summary = _build_summary_components(repo_root, cfg, ro_db, artifacts_info=artifacts_info)
+        decision_count = ro_db.count_decisions()
+        latest_round = ro_db.get_latest_round()
+        decisions = ro_db.list_decisions()
+        latest_delta_row = ro_db.get_latest_round_delta()
+
+    decisions_md = project_decisions_md(decisions, cfg.budgets.decisions_max_chars)
+    latest_delta = _format_round_delta(latest_delta_row) if latest_delta_row is not None else None
+    active_worktrees = [wt for wt in summary["worktrees"] if wt.get("status") != "CLEANED"]
+
+    return {
+        "repo_root": resolved_root_str,
+        "room": summary["room"],
+        "quorum": summary["quorum"],
+        "decision_count": decision_count,
+        "latest_round": latest_round,
+        "agents": summary["agents"],
+        "active_worktrees": active_worktrees,
+        "brief_md": brief_md,
+        "decisions_md": decisions_md,
+        "manifest_md": manifest_md,
+        "latest_delta": latest_delta,
+    }
+
+
+def collect_room_state(repo_root: Path) -> dict[str, Any]:
+    """Assemble full `v0.1.0`-compatible room state payload in a single read-only snapshot."""
+    repo_root, rika_dir, real_rika, db_path, cfg, artifacts_info = _prepare_room_access(repo_root)
+    brief_md, manifest_md = _read_hot_docs(rika_dir, real_rika)
+
+    with ReadOnlyDatabase(db_path).snapshot() as ro_db:
+        summary = _build_summary_components(repo_root, cfg, ro_db, artifacts_info=artifacts_info)
+        decisions = ro_db.list_decisions()
+        rounds = ro_db.list_rounds()
+        events = ro_db.list_events()
+        round_agents = ro_db.list_round_agents()
+
+    decisions_md = project_decisions_md(decisions, cfg.budgets.decisions_max_chars)
+
+    registered_rounds = {int(r["round_no"]) for r in rounds}
+    artifacts: list[dict[str, Any]] = []
+    if artifacts_info is not None:
+        artifacts_dir, real_artifacts = artifacts_info
+        for rel_entry in collect_round_manifest_entries(rika_dir, max_round=sys.maxsize):
+            filename = Path(rel_entry).name
+            match = _ARTIFACT_FILE_RE.fullmatch(filename)
+            if match is None:
+                continue
+            round_no = int(match.group(1))
+            agent_name = match.group(2)
+            if round_no < 1 or round_no not in registered_rounds:
+                continue
+            if agent_name.lower() == "rika" or (
+                agent_name not in cfg.agents
+                and (round_no, agent_name) not in round_agents
+            ):
+                continue
+            try:
+                _assert_contained_regular_file(
+                    artifacts_dir / filename,
+                    real_artifacts,
+                    missing_is_ok=False,
+                    missing_exc=ArtifactNotFoundError,
+                )
+            except (ForbiddenPathError, ArtifactNotFoundError):
+                continue
+            artifacts.append(
+                {
+                    "round_no": round_no,
+                    "agent_name": agent_name,
+                    "path": rel_entry,
+                }
+            )
+
+    return {
+        "room": summary["room"],
+        "quorum": summary["quorum"],
+        "brief_md": brief_md,
+        "decisions_md": decisions_md,
+        "manifest_md": manifest_md,
+        "decisions": decisions,
+        "agents": summary["agents"],
+        "rounds": rounds,
+        "events": events,
+        "artifacts": artifacts,
+        "worktrees": summary["worktrees"],
+    }
+
+
+def read_round_delta(repo_root: Path, round_no: int) -> dict[str, Any]:
+    """Read the latest compiled `round_deltas` row for `round_no`."""
+    round_no = _validate_positive_int(round_no, "round_no")
+    _, _, _, db_path = _prepare_db_access(repo_root)
+
+    with ReadOnlyDatabase(db_path).snapshot() as ro_db:
+        row = ro_db.get_round_delta(round_no)
+    if row is None:
+        raise ArtifactNotFoundError(f"Round delta not found for round {round_no}.")
+    return _format_round_delta(row)
+
+
+def read_registered_artifact(
+    repo_root: Path,
+    round_no: int,
+    agent_name: str,
+    *,
+    offset: int = 0,
+    max_chars: int | None = DEFAULT_SLICE_CHARS,
+) -> dict[str, Any]:
+    """Read a redacted, symlink-contained registered cold artifact slice."""
+    round_no = _validate_positive_int(round_no, "round_no")
+    if (
+        not isinstance(agent_name, str)
+        or not agent_name
+        or AGENT_NAME_RE.fullmatch(agent_name) is None
+    ):
+        raise InvalidQueryParamError(
+            "Parameter 'agent_name' must match ^[A-Za-z0-9_-]+$."
+        )
+    offset, max_chars = _validate_slice_params(offset, max_chars)
+
+    filename = f"r{round_no}_{agent_name}.md"
+    if _ARTIFACT_FILE_RE.fullmatch(filename) is None:
+        raise InvalidQueryParamError(f"Invalid artifact identifier: {filename}")
+
+    _, _, _, db_path, cfg, artifacts_info = _prepare_room_access(repo_root)
+
+    if agent_name.lower() == "rika":
+        raise ArtifactNotFoundError("System author 'rika' has no registered agent artifact.")
+
+    with ReadOnlyDatabase(db_path).snapshot() as ro_db:
+        if ro_db.get_round(round_no) is None:
+            raise ArtifactNotFoundError(f"Round {round_no} is not registered.")
+        is_registered = (agent_name in cfg.agents) or ro_db.has_round_agent(round_no, agent_name)
+    if not is_registered:
+        raise ArtifactNotFoundError(
+            f"Artifact for round {round_no} and agent '{agent_name}' is not registered."
+        )
+
+    if artifacts_info is None:
+        raise ArtifactNotFoundError(f"Artifact not found: .rika/artifacts/{filename}")
+
+    artifacts_dir, real_artifacts = artifacts_info
+    text = read_contained_text(
+        artifacts_dir / filename,
+        real_artifacts,
+        missing_is_ok=False,
+        max_bytes=MAX_READ_BYTES,
+        redact=True,
+    )
+    sliced, total_chars, truncated, next_offset = _slice_text(
+        text, offset=offset, max_chars=max_chars
+    )
+    return {
+        "round_no": round_no,
+        "agent_name": agent_name,
+        "path": f".rika/artifacts/{filename}",
+        "content": sliced,
+        "offset": offset,
+        "total_chars": total_chars,
+        "truncated": truncated,
+        "next_offset": next_offset,
+    }
+
+
+def read_worktree_diff(
+    repo_root: Path,
+    worktree_id: int,
+    *,
+    offset: int = 0,
+    max_chars: int | None = DEFAULT_SLICE_CHARS,
+) -> dict[str, Any]:
+    """Read a redacted, symlink-contained active bake-off worktree `.diff` slice."""
+    worktree_id = _validate_positive_int(worktree_id, "worktree_id")
+    offset, max_chars = _validate_slice_params(offset, max_chars)
+
+    repo_root, rika_dir, real_rika, db_path = _prepare_db_access(repo_root)
+    artifacts_info = _assert_contained_artifacts_dir(rika_dir, real_rika)
+
+    with ReadOnlyDatabase(db_path).snapshot() as ro_db:
+        wt = ro_db.get_worktree(worktree_id)
+    if wt is None or wt.get("status") == "CLEANED":
+        raise ArtifactNotFoundError(f"Worktree diff not found for worktree_id={worktree_id}.")
+
+    run_id = str(wt.get("run_id") or "")
+    agent_name = str(wt.get("agent_name") or "")
+    rel_diff, abs_diff = resolve_worktree_diff_path(repo_root, run_id, agent_name)
+
+    if artifacts_info is None:
+        raise ArtifactNotFoundError(f"Worktree diff not found: {rel_diff}")
+
+    _, real_artifacts = artifacts_info
+    text = read_contained_text(
+        abs_diff,
+        real_artifacts,
+        missing_is_ok=False,
+        max_bytes=MAX_READ_BYTES,
+        redact=True,
+    )
+    sliced, total_chars, truncated, next_offset = _slice_text(
+        text, offset=offset, max_chars=max_chars
+    )
+    return {
+        "worktree_id": int(wt["id"]),
+        "run_id": run_id,
+        "agent_name": agent_name,
+        "status": str(wt["status"]),
+        "branch_name": str(wt["branch_name"]),
+        "check_exit_code": wt.get("check_exit_code"),
+        "check_summary": wt.get("check_summary"),
+        "path": rel_diff,
+        "content": sliced,
+        "offset": offset,
+        "total_chars": total_chars,
+        "truncated": truncated,
+        "next_offset": next_offset,
+    }
+
+
+__all__ = [
+    "AGENT_NAME_RE",
+    "ArtifactNotFoundError",
+    "DEFAULT_SLICE_CHARS",
+    "ForbiddenPathError",
+    "InvalidQueryParamError",
+    "MAX_READ_BYTES",
+    "MAX_SLICE_CHARS",
+    "QueryError",
+    "RepoScopeError",
+    "RoomNotInitializedError",
+    "SAFE_ID_RE",
+    "collect_room_state",
+    "load_optional_config",
+    "read_contained_text",
+    "read_hot_context",
+    "read_registered_artifact",
+    "read_room_summary",
+    "read_round_delta",
+    "read_worktree_diff",
+    "resolve_repo_root",
+    "resolve_worktree_diff_path",
+]
