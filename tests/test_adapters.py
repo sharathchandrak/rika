@@ -819,3 +819,55 @@ def test_get_adapter_and_missing_binary(
     )
     assert turn.status == "ERROR"
     assert turn.artifact_path is None
+
+
+def test_run_turn_injects_rika_nested_without_mutating_caller_env(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_codex = _write_fake_cli(
+        tmp_path,
+        "codex",
+        (
+            "import json, os, sys\n"
+            "args = sys.argv[1:]\n"
+            "if args == ['--version']: print('codex 0.177.4'); raise SystemExit(0)\n"
+            "if args[:2] == ['login', 'status']: print('Logged in'); raise SystemExit(0)\n"
+            "out_idx = args.index('-o') + 1\n"
+            "val = os.environ.get('RIKA_NESTED')\n"
+            "assert val == '1', f'expected RIKA_NESTED=1, got {val!r}'\n"
+            "Path = __import__('pathlib').Path\n"
+            "Path(args[out_idx]).write_text(f'NESTED={val}', encoding='utf-8')\n"
+            "print(json.dumps({'type': 'thread.started', 'thread_id': 't-nested'}))\n"
+            "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': f'NESTED={val}'}}))\n"
+        ),
+    )
+    _patch_fake_binary(monkeypatch, {"codex": fake_codex})
+    adapter = get_adapter("codex", AgentProfileConfig(adapter="codex"))
+    caller_env = {"SLOT": "1"}
+    ro = asyncio.run(
+        adapter.run_turn(
+            "hi",
+            tmp_path,
+            tmp_path / "st1",
+            tmp_path / "s1.ndjson",
+            "READ_ONLY",
+            env=caller_env,
+        )
+    )
+    assert ro.status == "OK" and caller_env == {"SLOT": "1"}
+    assert ro.artifact_path is not None
+    assert "NESTED=1" in Path(ro.artifact_path).read_text(encoding="utf-8")
+    ww = asyncio.run(
+        adapter.run_turn(
+            "hi",
+            tmp_path,
+            tmp_path / "st2",
+            tmp_path / "s2.ndjson",
+            "WORKTREE_WRITE",
+            env=caller_env,
+        )
+    )
+    assert ww.status == "OK" and caller_env == {"SLOT": "1"}
+    assert "NESTED=1" in (tmp_path / "s2.ndjson").read_text(encoding="utf-8")
+    health = asyncio.run(adapter.check_health(smoke=True))
+    assert health.smoke_ok is True

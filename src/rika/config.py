@@ -15,6 +15,7 @@ from typing import Any
 import tomli_w
 from pydantic import BaseModel, Field, field_validator
 
+AGENT_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 _CODEX_EXT_RE = re.compile(r"^openai\.chatgpt-(\d+(?:\.\d+)*)(?:-|$)")
 _SHIM_VAR_PAT = r"(?:%~?dp0%?|\$\{?(?:basedir|psscriptroot)\}?)"
 _SHIM_JS_RE = re.compile(
@@ -92,6 +93,23 @@ class RikaConfig(BaseModel):
     bakeoff: BakeoffConfig = Field(default_factory=BakeoffConfig)
     ui: UiConfig = Field(default_factory=UiConfig)
     agents: dict[str, AgentProfileConfig] = Field(default_factory=_default_agents)
+
+    @field_validator("agents")
+    @classmethod
+    def _validate_agent_names(
+        cls, value: dict[str, AgentProfileConfig]
+    ) -> dict[str, AgentProfileConfig]:
+        for name in value:
+            if (
+                not isinstance(name, str)
+                or AGENT_NAME_RE.fullmatch(name) is None
+                or name.lower() == "rika"
+            ):
+                raise ValueError(
+                    f"Invalid agent name '{name}' in config.toml: "
+                    "must match ^[A-Za-z0-9_-]+$ and not equal 'rika'."
+                )
+        return value
 
 
 def _atomic_write_text(path: Path, content: str) -> None:

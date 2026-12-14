@@ -16,10 +16,8 @@ from rika.db import Database
 REQUIRED_GITIGNORE_ENTRIES: tuple[str, ...] = (".rika/", ".worktrees/", "*.sqlite*")
 _ARTIFACT_NAME_RE = re.compile(r"^r(\d+)_(.+)\.md$")
 
-_PEM_PRIVATE_KEY_BLOCK_RE = re.compile(
-    r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
-)
-_PEM_PRIVATE_KEY_HEADER_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+_PEM_PRIVATE_KEY_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
+_PEM_PRIVATE_KEY_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
 _AUTH_HEADER_RE = re.compile(
     r"(?i)\b(Authorization\s*:\s*(?:(?:Bearer|Basic|Token)\s+)?)(?!\[REDACTED\])([^\s\"'\r\n]+)"
 )
@@ -36,10 +34,28 @@ _TOKEN_PREFIX_RE = re.compile(
 )
 
 
+def _redact_pem_private_keys(text: str) -> str:
+    """Linear O(N) redaction for closed and unclosed PEM private key blocks."""
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while True:
+        begin = _PEM_PRIVATE_KEY_BEGIN_RE.search(text, pos)
+        if begin is None:
+            out.append(text[pos:])
+            break
+        out.append(text[pos : begin.start()])
+        out.append("[REDACTED]")
+        next_begin = _PEM_PRIVATE_KEY_BEGIN_RE.search(text, begin.end())
+        limit = next_begin.start() if next_begin is not None else n
+        end = _PEM_PRIVATE_KEY_END_RE.search(text, begin.end(), limit)
+        pos = end.end() if end is not None else begin.end()
+    return "".join(out)
+
+
 def redact_secrets(text: str) -> str:
     """Mask API tokens, auth headers, PEM private keys, and `.env` secrets."""
-    redacted = _PEM_PRIVATE_KEY_BLOCK_RE.sub("[REDACTED]", text)
-    redacted = _PEM_PRIVATE_KEY_HEADER_RE.sub("[REDACTED]", redacted)
+    redacted = _redact_pem_private_keys(text)
     redacted = _AUTH_HEADER_RE.sub(r"\1[REDACTED]", redacted)
     redacted = _BEARER_TOKEN_RE.sub(r"\1[REDACTED]", redacted)
     redacted = _ENV_SECRET_RE.sub(r"\1[REDACTED]", redacted)
@@ -190,16 +206,15 @@ def format_decisions_doc(decisions: list[dict[str, Any]]) -> str:
     return _assemble_decisions_doc(decisions, set())
 
 
-def render_decisions_md(
+def _compute_decisions_projection(
     decisions: list[dict[str, Any]],
     max_chars: int,
-    archive_path: Path,
-) -> str:
-    """Render `DECISIONS.md`, rolling superseded then oldest active bodies to archive on overflow."""
+) -> tuple[str, set[Any]]:
+    """Compute `DECISIONS.md` content and archived IDs without writing to disk."""
     archived_ids: set[Any] = set()
     doc = _assemble_decisions_doc(decisions, archived_ids)
     if len(doc) <= max_chars:
-        return doc
+        return doc, archived_ids
 
     superseded_ids = {
         d["supersedes_id"]
@@ -216,6 +231,26 @@ def render_decisions_md(
         if len(doc) <= max_chars:
             break
 
+    rendered = doc[:max_chars] if len(doc) > max_chars else doc
+    return rendered, archived_ids
+
+
+def project_decisions_md(
+    decisions: list[dict[str, Any]],
+    max_chars: int,
+) -> str:
+    """Project `DECISIONS.md` content purely in memory without writing archive files."""
+    rendered, _ = _compute_decisions_projection(decisions, max_chars)
+    return rendered
+
+
+def render_decisions_md(
+    decisions: list[dict[str, Any]],
+    max_chars: int,
+    archive_path: Path,
+) -> str:
+    """Render `DECISIONS.md`, rolling superseded then oldest active bodies to archive on overflow."""
+    rendered, archived_ids = _compute_decisions_projection(decisions, max_chars)
     if archived_ids:
         archived_blocks = [
             _format_decision_full(d)
@@ -227,7 +262,7 @@ def render_decisions_md(
         )
         atomic_write_text(archive_path, archive_content)
 
-    return doc[:max_chars] if len(doc) > max_chars else doc
+    return rendered
 
 
 def collect_round_manifest_entries(rika_dir: Path, *, max_round: int) -> list[str]:

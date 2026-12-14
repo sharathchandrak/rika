@@ -461,4 +461,29 @@ def test_run_subprocess_callback_exception_raises_immediately_and_kills_child(
     assert resource_warnings == [], [str(w.message) for w in resource_warnings]
 
 
+def test_run_subprocess_unset_env_strips_inherited_and_passed_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import json
+
+    monkeypatch.setenv("RIKA_NESTED", "1")
+    code = (
+        "import os, json; "
+        "print(json.dumps({'nested': os.environ.get('RIKA_NESTED'), 'keep': os.environ.get('KEEP_VAR')}))"
+    )
+    out = asyncio.run(
+        run_subprocess(
+            [sys.executable, "-c", code],
+            stdin_text="",
+            cwd=tmp_path,
+            timeout_sec=10,
+            env={"RIKA_NESTED": "1", "KEEP_VAR": "ok"},
+            unset_env=("RIKA_NESTED",),
+        )
+    )
+    assert out.exit_code == 0
+    data = json.loads(out.stdout.strip())
+    assert data["nested"] is None and data["keep"] == "ok"
+
+
 

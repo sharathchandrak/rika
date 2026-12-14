@@ -432,3 +432,23 @@ def test_build_bakeoff_prompt_forbids_verification_shell_commands() -> None:
     assert "file read/edit tools" in prompt
 
 
+def test_protocol_prompts_include_nested_non_activation_notice() -> None:
+    for text in (
+        build_discussion_prompt(
+            mode="COUNCIL", round_no=1, brief_md="B", decisions_md="D", manifest_md="M"
+        ),
+        build_discussion_prompt(
+            mode="CRITIQUE",
+            round_no=2,
+            brief_md="B",
+            decisions_md="D",
+            manifest_md="M",
+            delta_md="X",
+            is_resumed=True,
+        ),
+        build_bakeoff_prompt(brief_md="B", decisions_md="D"),
+    ):
+        assert "RIKA_NESTED=1" in text
+        assert "rika" in text.lower() and "mcp" in text.lower()
+
+

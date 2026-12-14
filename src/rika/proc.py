@@ -10,7 +10,7 @@ import signal
 import subprocess
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -471,6 +471,7 @@ async def run_subprocess(
     cwd: Path,
     timeout_sec: float,
     env: dict[str, str] | None = None,
+    unset_env: Iterable[str] | None = None,
     max_capture_bytes: int = 2_000_000,
     on_stdout_line: Callable[[str], None] | None = None,
     on_stderr_line: Callable[[str], None] | None = None,
@@ -479,7 +480,22 @@ async def run_subprocess(
     """Run an executable without a shell, delivering BOM-free UTF-8 `stdin_text`."""
     start_ns = time.monotonic_ns()
     stdin_bytes = stdin_text.encode("utf-8")
-    merged_env = {**os.environ, **env} if env is not None else None
+    merged_env: dict[str, str] | None = None
+    if env is not None or unset_env is not None:
+        merged_env = dict(os.environ)
+        if env is not None:
+            merged_env.update(env)
+        if unset_env is not None:
+            if sys.platform == "win32":
+                drop_keys = {key.casefold() for key in unset_env}
+                merged_env = {
+                    k: v for k, v in merged_env.items() if k.casefold() not in drop_keys
+                }
+            else:
+                drop_keys = set(unset_env)
+                merged_env = {
+                    k: v for k, v in merged_env.items() if k not in drop_keys
+                }
 
     job_handle: Any = _create_kill_on_close_job() if sys.platform == "win32" else None
     proc: asyncio.subprocess.Process | None = None

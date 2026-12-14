@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from rika.config import (
     AgentProfileConfig,
+    RikaConfig,
     UiConfig,
     load_config,
     resolve_binary,
@@ -226,3 +227,11 @@ def test_resolve_explicit_override_and_missing(
         is None
     )
     assert resolve_binary(AgentProfileConfig(adapter="unknown_cli", binary="")) is None
+
+
+def test_agent_profile_names_reject_traversal_and_reserved_rika() -> None:
+    ok_cfg = RikaConfig(agents={"codex_alt-1": AgentProfileConfig(adapter="codex")})
+    assert "codex_alt-1" in ok_cfg.agents
+    for bad_name in ("../../evil", "bad name", "", "rika", "RIKA", "a/b"):
+        with pytest.raises(ValidationError):
+            RikaConfig(agents={bad_name: AgentProfileConfig(adapter="codex")})

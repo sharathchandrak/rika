@@ -19,6 +19,7 @@ from rika.blackboard import (
     get_staging_root,
     get_worktree_root,
     init_blackboard,
+    project_decisions_md,
     redact_secrets,
     render_decisions_md,
     render_manifest_md,
@@ -324,4 +325,42 @@ def test_get_worktree_root_and_manifest_entries(
         max_round=1,
         active_diff_paths=[".rika/artifacts/bakeoff_1_agy.diff"],
     ) == [".rika/artifacts/r1_agy.md", ".rika/artifacts/bakeoff_1_agy.diff"]
+
+
+def test_redact_secrets_linear_on_repeated_unclosed_pem_headers() -> None:
+    import time
+
+    payload = "-----BEGIN PRIVATE KEY-----\nMIIEvQbodyline\n" * 5000
+    t0 = time.monotonic()
+    redacted = redact_secrets(payload)
+    elapsed = time.monotonic() - t0
+    assert elapsed < 0.5
+    assert "BEGIN PRIVATE KEY" not in redacted
+    assert "[REDACTED]" in redacted
+    valid = (
+        "-----BEGIN RSA PRIVATE KEY-----\nsecret1\n-----END RSA PRIVATE KEY-----\n"
+        "-----BEGIN EC PRIVATE KEY-----\nsecret2\n-----END EC PRIVATE KEY-----\n"
+    )
+    out = redact_secrets(valid)
+    assert "secret1" not in out and "secret2" not in out
+
+
+def test_project_decisions_md_matches_render_without_writing_archive(
+    tmp_path: Path,
+) -> None:
+    decisions = [
+        {
+            "id": i,
+            "title": f"Decision {i}",
+            "body": "B" * 600,
+            "supersedes_id": None,
+            "locked_at": "2026-12-14T00:00:00Z",
+        }
+        for i in range(1, 5)
+    ]
+    archive_path = tmp_path / "decisions_archive.md"
+    projected = project_decisions_md(decisions, max_chars=900)
+    assert not archive_path.exists()
+    rendered = render_decisions_md(decisions, max_chars=900, archive_path=archive_path)
+    assert projected == rendered
 

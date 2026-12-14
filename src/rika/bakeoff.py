@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 import time
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -463,6 +463,7 @@ async def _run_tracked_subprocess(
     cwd: Path,
     timeout_sec: float,
     env: dict[str, str],
+    unset_env: Iterable[str] | None = None,
     db: Database,
     agent_name: str,
     command_label: str,
@@ -483,6 +484,7 @@ async def _run_tracked_subprocess(
             cwd=cwd,
             timeout_sec=timeout_sec,
             env=env,
+            unset_env=unset_env,
             on_spawn=tracker.on_spawn,
         )
     finally:
@@ -688,6 +690,7 @@ async def _run_single_check_step(
             cwd=candidate.worktree_path,
             timeout_sec=float(timeout_sec),
             env=slot_env,
+            unset_env=("RIKA_NESTED",),
             db=db,
             agent_name=candidate.agent_name,
             command_label=f"bakeoff:{label}",

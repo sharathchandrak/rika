@@ -402,12 +402,13 @@ class CliAdapterBase:
             def _handle_stderr(line: str) -> None:
                 _emit("stderr", line)
 
+            turn_env = {**(env or {}), "RIKA_NESTED": "1"}
             run_out = await run_subprocess(
                 argv,
                 stdin_text=stdin_payload,
                 cwd=cwd_path,
                 timeout_sec=float(timeout_sec),
-                env=env,
+                env=turn_env,
                 on_stdout_line=_handle_stdout,
                 on_stderr_line=_handle_stderr,
                 on_spawn=on_spawn,

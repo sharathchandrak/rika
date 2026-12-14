@@ -1335,5 +1335,51 @@ def test_clean_prunes_only_expired_staging_logs_by_default_and_all_with_flag(
     assert not bakeoff_mixed.exists()
 
 
+def test_bakeoff_strips_rika_nested_from_check_commands_but_keeps_on_agent_turn(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _ = _prepare_locked_git_repo(tmp_path, monkeypatch)
+    monkeypatch.setenv("RIKA_NESTED", "1")
+    check_script = _write_script(
+        tmp_path,
+        "check_env",
+        "import os, sys\nsys.exit(1 if 'RIKA_NESTED' in os.environ else 0)\n",
+    )
+    agent_script = _write_script(
+        tmp_path,
+        "fake_codex",
+        (
+            "import json, os, sys\n"
+            "from pathlib import Path\n"
+            "if sys.argv[1:] == ['--version']: print('codex 0.177.4'); raise SystemExit(0)\n"
+            "if sys.argv[1:3] == ['login', 'status']: print('Logged in'); raise SystemExit(0)\n"
+            "assert os.environ.get('RIKA_NESTED') == '1'\n"
+            "Path('out.txt').write_text('ok', encoding='utf-8')\n"
+            "idx = sys.argv.index('-o') + 1\n"
+            "Path(sys.argv[idx]).write_text('done', encoding='utf-8')\n"
+            "print(json.dumps({'type': 'thread.started', 'thread_id': 't1'}))\n"
+            "print(json.dumps({'type': 'item.completed', 'item': {'type': 'agent_message', 'text': 'done'}}))\n"
+        ),
+    )
+    _patch_fake_binaries(monkeypatch, {"codex": agent_script})
+    wt_root = tmp_path / "wt"
+    check_argv = json.dumps([sys.executable, str(check_script)])
+    _update_config(
+        repo,
+        {
+            '[agents.agy]\nadapter = "agy"\nenabled = true': '[agents.agy]\nadapter = "agy"\nenabled = false',
+            '[agents.claude]\nadapter = "claude"\nenabled = true': '[agents.claude]\nadapter = "claude"\nenabled = false',
+            'worktree_root = ""': f"worktree_root = {json.dumps(str(wt_root))}",
+            "bootstrap_cmd = []": f"bootstrap_cmd = {check_argv}",
+            "lint_cmd = []": f"lint_cmd = {check_argv}",
+            "test_cmd = []": f"test_cmd = {check_argv}",
+        },
+    )
+    summary = run_bakeoff(repo)
+    assert summary.results[0].agent_name == "codex"
+    assert summary.results[0].status == "PASSED"
+    assert summary.results[0].check_exit_code == 0
+
+
 
 
