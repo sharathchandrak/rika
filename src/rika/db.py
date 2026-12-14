@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import os
 import sqlite3
+import threading
 import uuid
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal
@@ -208,16 +209,236 @@ def _get_process_create_time(pid: int) -> float | None:
 def _is_process_alive(pid: int, expected_create_time: float | None) -> bool:
     if pid <= 0 or not psutil.pid_exists(pid):
         return False
-    if expected_create_time is None:
-        return True
-    actual_create_time = _get_process_create_time(pid)
-    if actual_create_time is None:
+    try:
+        proc = psutil.Process(pid)
+        if proc.status() == psutil.STATUS_ZOMBIE:
+            return False
+        if expected_create_time is None:
+            return True
+        actual_create_time = float(proc.create_time())
+    except (psutil.NoSuchProcess, psutil.ZombieProcess, OSError):
         return False
+    except psutil.AccessDenied:
+        return expected_create_time is None
     return abs(actual_create_time - expected_create_time) < 1.0
 
 
 def _row_to_dict(row: sqlite3.Row) -> dict[str, Any]:
     return {key: row[key] for key in row.keys()}
+
+
+def _default_agent_health(agent_name: str, room_id: str) -> dict[str, Any]:
+    return {
+        "room_id": room_id,
+        "agent_name": agent_name,
+        "status": "READY",
+        "cooldown_until": None,
+        "last_error": None,
+        "updated_at": None,
+    }
+
+
+def _project_health_row(row: sqlite3.Row | dict[str, Any], now: datetime) -> dict[str, Any]:
+    data = _row_to_dict(row) if isinstance(row, sqlite3.Row) else dict(row)
+    if data["cooldown_until"] is not None and _parse_utc(str(data["cooldown_until"])) <= now:
+        data["status"] = "READY"
+        data["cooldown_until"] = None
+        data["last_error"] = None
+    return data
+
+
+def _sql_get_room(conn: sqlite3.Connection, room_id: str) -> dict[str, Any]:
+    row = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
+    if row is None:
+        raise KeyError(f"Room not found: {room_id}")
+    return _row_to_dict(row)
+
+
+def _sql_get_agent_health(
+    conn: sqlite3.Connection,
+    agent_name: str,
+    room_id: str,
+) -> sqlite3.Row | None:
+    return conn.execute(
+        "SELECT * FROM agent_health WHERE room_id = ? AND agent_name = ?",
+        (room_id, agent_name),
+    ).fetchone()
+
+
+def _sql_list_agent_health(conn: sqlite3.Connection, room_id: str) -> list[sqlite3.Row]:
+    return conn.execute(
+        "SELECT * FROM agent_health WHERE room_id = ? ORDER BY agent_name ASC",
+        (room_id,),
+    ).fetchall()
+
+
+def _sql_get_active_session(
+    conn: sqlite3.Connection,
+    agent_name: str,
+    room_id: str,
+) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM agent_sessions WHERE room_id = ? AND agent_name = ? AND is_active = 1",
+        (room_id, agent_name),
+    ).fetchone()
+    return _row_to_dict(row) if row is not None else None
+
+
+def _sql_get_latest_round(conn: sqlite3.Connection, room_id: str) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM rounds WHERE room_id = ? ORDER BY round_no DESC LIMIT 1",
+        (room_id,),
+    ).fetchone()
+    return _row_to_dict(row) if row is not None else None
+
+
+def _sql_get_round(
+    conn: sqlite3.Connection,
+    round_no: int,
+    room_id: str,
+) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM rounds WHERE room_id = ? AND round_no = ?",
+        (room_id, round_no),
+    ).fetchone()
+    return _row_to_dict(row) if row is not None else None
+
+
+def _sql_list_rounds(conn: sqlite3.Connection, room_id: str) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM rounds WHERE room_id = ? ORDER BY round_no ASC",
+        (room_id,),
+    ).fetchall()
+    return [_row_to_dict(row) for row in rows]
+
+
+def _sql_get_round_delta(
+    conn: sqlite3.Connection,
+    round_no: int,
+    room_id: str,
+) -> dict[str, Any] | None:
+    row = conn.execute(
+        """
+        SELECT * FROM round_deltas
+        WHERE room_id = ? AND round_no = ?
+        ORDER BY attempt_no DESC
+        LIMIT 1
+        """,
+        (room_id, round_no),
+    ).fetchone()
+    return _row_to_dict(row) if row is not None else None
+
+
+def _sql_get_latest_round_delta(conn: sqlite3.Connection, room_id: str) -> dict[str, Any] | None:
+    row = conn.execute(
+        """
+        SELECT * FROM round_deltas
+        WHERE room_id = ?
+        ORDER BY round_no DESC, attempt_no DESC
+        LIMIT 1
+        """,
+        (room_id,),
+    ).fetchone()
+    return _row_to_dict(row) if row is not None else None
+
+
+def _sql_has_round_agent(
+    conn: sqlite3.Connection,
+    round_no: int,
+    agent_name: str,
+    room_id: str,
+) -> bool:
+    if round_no < 1 or not agent_name or agent_name == "rika":
+        return False
+    row = conn.execute(
+        """
+        SELECT 1 FROM events
+        WHERE room_id = ?
+          AND round_no = ?
+          AND round_no >= 1
+          AND author = ?
+          AND author != ''
+          AND author != 'rika'
+          AND type != 'BAKEOFF_CHECK'
+        LIMIT 1
+        """,
+        (room_id, round_no, agent_name),
+    ).fetchone()
+    return row is not None
+
+
+def _sql_list_round_agents(conn: sqlite3.Connection, room_id: str) -> set[tuple[int, str]]:
+    rows = conn.execute(
+        """
+        SELECT DISTINCT round_no, author
+        FROM events
+        WHERE room_id = ?
+          AND round_no >= 1
+          AND author != ''
+          AND author != 'rika'
+          AND type != 'BAKEOFF_CHECK'
+        """,
+        (room_id,),
+    ).fetchall()
+    return {(int(row["round_no"]), str(row["author"])) for row in rows}
+
+
+def _sql_list_decisions(conn: sqlite3.Connection, room_id: str) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM decisions WHERE room_id = ? ORDER BY id ASC",
+        (room_id,),
+    ).fetchall()
+    return [_row_to_dict(row) for row in rows]
+
+
+def _sql_count_decisions(conn: sqlite3.Connection, room_id: str) -> int:
+    row = conn.execute(
+        "SELECT COUNT(*) AS cnt FROM decisions WHERE room_id = ?",
+        (room_id,),
+    ).fetchone()
+    return int(row["cnt"]) if row is not None else 0
+
+
+def _sql_list_events(
+    conn: sqlite3.Connection,
+    limit: int,
+    room_id: str,
+) -> list[dict[str, Any]]:
+    if limit <= 0:
+        return []
+    rows = conn.execute(
+        """
+        SELECT * FROM (
+            SELECT * FROM events
+            WHERE room_id = ?
+            ORDER BY seq DESC
+            LIMIT ?
+        ) sub
+        ORDER BY sub.seq ASC
+        """,
+        (room_id, limit),
+    ).fetchall()
+    return [_row_to_dict(row) for row in rows]
+
+
+def _sql_list_worktrees(conn: sqlite3.Connection, room_id: str) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT * FROM worktrees WHERE room_id = ? ORDER BY id ASC",
+        (room_id,),
+    ).fetchall()
+    return [_row_to_dict(row) for row in rows]
+
+
+def _sql_get_worktree(
+    conn: sqlite3.Connection,
+    worktree_id: int,
+    room_id: str,
+) -> dict[str, Any] | None:
+    row = conn.execute(
+        "SELECT * FROM worktrees WHERE id = ? AND room_id = ?",
+        (worktree_id, room_id),
+    ).fetchone()
+    return _row_to_dict(row) if row is not None else None
 
 
 def _is_lease_row_live(row: sqlite3.Row, now: datetime) -> bool:
@@ -226,7 +447,190 @@ def _is_lease_row_live(row: sqlite3.Row, now: datetime) -> bool:
     return is_unexpired and is_alive
 
 
-class Database:
+class _ReadQueryMixin:
+    """Shared read query methods delegated to module-level SQL helpers."""
+
+    def _read_connection(self) -> AbstractContextManager[sqlite3.Connection]:
+        raise NotImplementedError
+
+    def get_room(self, room_id: str = "default") -> dict[str, Any]:
+        """Return the room row as a dict, raising `KeyError` if missing."""
+        with self._read_connection() as conn:
+            return _sql_get_room(conn, room_id)
+
+    def get_active_session(
+        self,
+        agent_name: str,
+        room_id: str = "default",
+    ) -> dict[str, Any] | None:
+        """Return the active session for `agent_name`, or `None`."""
+        with self._read_connection() as conn:
+            return _sql_get_active_session(conn, agent_name, room_id)
+
+    def get_latest_round(self, room_id: str = "default") -> dict[str, Any] | None:
+        """Return the highest-numbered round for `room_id`, or `None`."""
+        with self._read_connection() as conn:
+            return _sql_get_latest_round(conn, room_id)
+
+    def get_round(
+        self,
+        round_no: int,
+        room_id: str = "default",
+    ) -> dict[str, Any] | None:
+        """Return the round row for `(room_id, round_no)`, or `None`."""
+        with self._read_connection() as conn:
+            return _sql_get_round(conn, round_no, room_id)
+
+    def list_rounds(self, room_id: str = "default") -> list[dict[str, Any]]:
+        """List all rounds for `room_id` ordered by `round_no ASC`."""
+        with self._read_connection() as conn:
+            return _sql_list_rounds(conn, room_id)
+
+    def get_round_delta(
+        self,
+        round_no: int,
+        room_id: str = "default",
+    ) -> dict[str, Any] | None:
+        """Return the latest `attempt_no` delta row for `round_no`, or `None`."""
+        with self._read_connection() as conn:
+            return _sql_get_round_delta(conn, round_no, room_id)
+
+    def get_latest_round_delta(self, room_id: str = "default") -> dict[str, Any] | None:
+        """Return the latest delta row across all rounds for `room_id`, or `None`."""
+        with self._read_connection() as conn:
+            return _sql_get_latest_round_delta(conn, room_id)
+
+    def has_round_agent(
+        self,
+        round_no: int,
+        agent_name: str,
+        room_id: str = "default",
+    ) -> bool:
+        """Return True if `agent_name` (non-system) has a round event recorded for `round_no`."""
+        if round_no < 1 or not agent_name or agent_name == "rika":
+            return False
+        with self._read_connection() as conn:
+            return _sql_has_round_agent(conn, round_no, agent_name, room_id)
+
+    def list_round_agents(self, room_id: str = "default") -> set[tuple[int, str]]:
+        """Return all `(round_no, author)` pairs for non-system round events."""
+        with self._read_connection() as conn:
+            return _sql_list_round_agents(conn, room_id)
+
+    def list_decisions(self, room_id: str = "default") -> list[dict[str, Any]]:
+        """List all canonical decisions for `room_id` ordered by ID."""
+        with self._read_connection() as conn:
+            return _sql_list_decisions(conn, room_id)
+
+    def count_decisions(self, room_id: str = "default") -> int:
+        """Return total number of locked decisions for `room_id`."""
+        with self._read_connection() as conn:
+            return _sql_count_decisions(conn, room_id)
+
+    def list_events(
+        self,
+        limit: int = 200,
+        room_id: str = "default",
+    ) -> list[dict[str, Any]]:
+        """Return the latest `limit` events for `room_id` ordered by `seq ASC`."""
+        if limit <= 0:
+            return []
+        with self._read_connection() as conn:
+            return _sql_list_events(conn, limit, room_id)
+
+    def list_worktrees(self, room_id: str = "default") -> list[dict[str, Any]]:
+        """List all worktree records for `room_id` ordered by ID."""
+        with self._read_connection() as conn:
+            return _sql_list_worktrees(conn, room_id)
+
+    def get_worktree(
+        self,
+        worktree_id: int,
+        room_id: str = "default",
+    ) -> dict[str, Any] | None:
+        """Return a worktree record by ID for `room_id`, or `None`."""
+        with self._read_connection() as conn:
+            return _sql_get_worktree(conn, worktree_id, room_id)
+
+
+class ReadOnlyDatabase(_ReadQueryMixin):
+    """Strictly read-only SQLite query facade with snapshot and pure health projection."""
+
+    def __init__(self, db_path: Path) -> None:
+        """Initialize the read-only database wrapper for `db_path`."""
+        self.db_path = Path(db_path)
+        self._local = threading.local()
+
+    @contextmanager
+    def connect_read_only(self) -> Iterator[sqlite3.Connection]:
+        """Open a `?mode=ro` SQLite connection without creating files or mutating WAL state."""
+        if not self.db_path.is_file():
+            raise FileNotFoundError(f"SQLite database not found: {self.db_path}")
+        uri = f"{self.db_path.resolve().as_uri()}?mode=ro"
+        conn = sqlite3.connect(uri, uri=True, timeout=5.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        try:
+            conn.execute("PRAGMA busy_timeout=5000")
+            conn.execute("PRAGMA query_only=ON")
+            conn.execute("PRAGMA foreign_keys=ON")
+            yield conn
+        finally:
+            conn.close()
+
+    @contextmanager
+    def snapshot(self) -> Iterator[ReadOnlyDatabase]:
+        """Execute reads inside a single `BEGIN DEFERRED` / `ROLLBACK` snapshot."""
+        if getattr(self._local, "conn", None) is not None:
+            yield self
+            return
+        with self.connect_read_only() as conn:
+            conn.execute("BEGIN DEFERRED")
+            self._local.conn = conn
+            try:
+                yield self
+            finally:
+                try:
+                    if conn.in_transaction:
+                        conn.execute("ROLLBACK")
+                finally:
+                    self._local.conn = None
+
+    @contextmanager
+    def _read_connection(self) -> Iterator[sqlite3.Connection]:
+        active = getattr(self._local, "conn", None)
+        if active is not None:
+            yield active
+            return
+        with self.connect_read_only() as conn:
+            yield conn
+
+    def get_agent_health(
+        self,
+        agent_name: str,
+        now_utc: datetime | None = None,
+        room_id: str = "default",
+    ) -> dict[str, Any]:
+        """Project an agent's health without issuing SQLite writes."""
+        now = _normalize_utc(now_utc)
+        with self._read_connection() as conn:
+            row = _sql_get_agent_health(conn, agent_name, room_id)
+        if row is None:
+            return _default_agent_health(agent_name, room_id)
+        return _project_health_row(row, now)
+
+    def list_agent_health(
+        self,
+        now_utc: datetime | None = None,
+        room_id: str = "default",
+    ) -> list[dict[str, Any]]:
+        """List all agent health rows, projecting expired cooldowns in memory."""
+        now = _normalize_utc(now_utc)
+        with self._read_connection() as conn:
+            rows = _sql_list_agent_health(conn, room_id)
+        return [_project_health_row(row, now) for row in rows]
+
+
+class Database(_ReadQueryMixin):
     """SQLite WAL state engine for a Rika orchestration room."""
 
     def __init__(self, db_path: Path) -> None:
@@ -247,6 +651,9 @@ class Database:
             yield conn
         finally:
             conn.close()
+
+    def _read_connection(self) -> AbstractContextManager[sqlite3.Connection]:
+        return self.connect()
 
     @contextmanager
     def _write_tx(
@@ -287,14 +694,6 @@ class Database:
                 """,
                 (now_str, now_str),
             )
-
-    def get_room(self, room_id: str = "default") -> dict[str, Any]:
-        """Return the room row as a dict, raising `KeyError` if missing."""
-        with self.connect() as conn:
-            row = conn.execute("SELECT * FROM rooms WHERE id = ?", (room_id,)).fetchone()
-        if row is None:
-            raise KeyError(f"Room not found: {room_id}")
-        return _row_to_dict(row)
 
     def assert_lease_held(
         self,
@@ -523,10 +922,7 @@ class Database:
         """Fetch an agent's health, auto-resetting expired cooldowns to `READY`."""
         now = _normalize_utc(now_utc)
         with self.connect() as conn:
-            row = conn.execute(
-                "SELECT * FROM agent_health WHERE room_id = ? AND agent_name = ?",
-                (room_id, agent_name),
-            ).fetchone()
+            row = _sql_get_agent_health(conn, agent_name, room_id)
             if row is not None and row["cooldown_until"] is not None:
                 if _parse_utc(row["cooldown_until"]) <= now:
                     conn.execute("BEGIN IMMEDIATE")
@@ -537,20 +933,10 @@ class Database:
                         if conn.in_transaction:
                             conn.execute("ROLLBACK")
                         raise
-                    row = conn.execute(
-                        "SELECT * FROM agent_health WHERE room_id = ? AND agent_name = ?",
-                        (room_id, agent_name),
-                    ).fetchone()
+                    row = _sql_get_agent_health(conn, agent_name, room_id)
 
         if row is None:
-            return {
-                "room_id": room_id,
-                "agent_name": agent_name,
-                "status": "READY",
-                "cooldown_until": None,
-                "last_error": None,
-                "updated_at": None,
-            }
+            return _default_agent_health(agent_name, room_id)
         return _row_to_dict(row)
 
     def list_agent_health(
@@ -561,10 +947,7 @@ class Database:
         """List all recorded agent health rows, auto-resetting expired cooldowns."""
         now = _normalize_utc(now_utc)
         with self.connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM agent_health WHERE room_id = ? ORDER BY agent_name ASC",
-                (room_id,),
-            ).fetchall()
+            rows = _sql_list_agent_health(conn, room_id)
             if any(
                 row["cooldown_until"] is not None and _parse_utc(row["cooldown_until"]) <= now
                 for row in rows
@@ -577,10 +960,7 @@ class Database:
                     if conn.in_transaction:
                         conn.execute("ROLLBACK")
                     raise
-                rows = conn.execute(
-                    "SELECT * FROM agent_health WHERE room_id = ? ORDER BY agent_name ASC",
-                    (room_id,),
-                ).fetchall()
+                rows = _sql_list_agent_health(conn, room_id)
         return [_row_to_dict(row) for row in rows]
 
     def clear_cooldown(
@@ -683,19 +1063,6 @@ class Database:
             )
             assert cur.lastrowid is not None
             return int(cur.lastrowid)
-
-    def get_active_session(
-        self,
-        agent_name: str,
-        room_id: str = "default",
-    ) -> dict[str, Any] | None:
-        """Return the active session for `agent_name`, or `None`."""
-        with self.connect() as conn:
-            row = conn.execute(
-                "SELECT * FROM agent_sessions WHERE room_id = ? AND agent_name = ? AND is_active = 1",
-                (room_id, agent_name),
-            ).fetchone()
-        return _row_to_dict(row) if row is not None else None
 
     def _archive_all_sessions(
         self,
@@ -924,24 +1291,6 @@ class Database:
             ).fetchall()
         return [_row_to_dict(row) for row in rows]
 
-    def get_round_delta(
-        self,
-        round_no: int,
-        room_id: str = "default",
-    ) -> dict[str, Any] | None:
-        """Return the latest `attempt_no` delta row for `round_no`, or `None`."""
-        with self.connect() as conn:
-            row = conn.execute(
-                """
-                SELECT * FROM round_deltas
-                WHERE room_id = ? AND round_no = ?
-                ORDER BY attempt_no DESC
-                LIMIT 1
-                """,
-                (room_id, round_no),
-            ).fetchone()
-        return _row_to_dict(row) if row is not None else None
-
     def list_round_agent_outcomes(
         self,
         round_no: int,
@@ -1066,57 +1415,6 @@ class Database:
             decisions = [_row_to_dict(row) for row in rows]
             return decision_id, new_rev, decisions
 
-    def get_latest_round(self, room_id: str = "default") -> dict[str, Any] | None:
-        """Return the highest-numbered round for `room_id`, or `None`."""
-        with self.connect() as conn:
-            row = conn.execute(
-                "SELECT * FROM rounds WHERE room_id = ? ORDER BY round_no DESC LIMIT 1",
-                (room_id,),
-            ).fetchone()
-        return _row_to_dict(row) if row is not None else None
-
-    def get_round(
-        self,
-        round_no: int,
-        room_id: str = "default",
-    ) -> dict[str, Any] | None:
-        """Return the round row for `(room_id, round_no)`, or `None`."""
-        with self.connect() as conn:
-            row = conn.execute(
-                "SELECT * FROM rounds WHERE room_id = ? AND round_no = ?",
-                (room_id, round_no),
-            ).fetchone()
-        return _row_to_dict(row) if row is not None else None
-
-    def has_round_agent(
-        self,
-        round_no: int,
-        agent_name: str,
-        room_id: str = "default",
-    ) -> bool:
-        """Return True if `agent_name` (non-system) has an event recorded for `round_no`."""
-        if not agent_name or agent_name == "rika":
-            return False
-        with self.connect() as conn:
-            row = conn.execute(
-                """
-                SELECT 1 FROM events
-                WHERE room_id = ? AND round_no = ? AND author = ?
-                LIMIT 1
-                """,
-                (room_id, round_no, agent_name),
-            ).fetchone()
-        return row is not None
-
-    def list_worktrees(self, room_id: str = "default") -> list[dict[str, Any]]:
-        """List all worktree records for `room_id` ordered by ID."""
-        with self.connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM worktrees WHERE room_id = ? ORDER BY id ASC",
-                (room_id,),
-            ).fetchall()
-        return [_row_to_dict(row) for row in rows]
-
     def create_worktree(
         self,
         run_id: str,
@@ -1141,19 +1439,6 @@ class Database:
             )
             assert cur.lastrowid is not None
             return int(cur.lastrowid)
-
-    def get_worktree(
-        self,
-        worktree_id: int,
-        room_id: str = "default",
-    ) -> dict[str, Any] | None:
-        """Return a worktree record by ID for `room_id`, or `None`."""
-        with self.connect() as conn:
-            row = conn.execute(
-                "SELECT * FROM worktrees WHERE id = ? AND room_id = ?",
-                (worktree_id, room_id),
-            ).fetchone()
-        return _row_to_dict(row) if row is not None else None
 
     def update_worktree_result(
         self,
@@ -1218,38 +1503,6 @@ class Database:
             if cur.rowcount == 0:
                 raise LookupError(f"Worktree {worktree_id} not found in room '{room_id}'")
 
-    def list_events(
-        self,
-        limit: int = 200,
-        room_id: str = "default",
-    ) -> list[dict[str, Any]]:
-        """Return the latest `limit` events for `room_id` ordered by `seq ASC`."""
-        if limit <= 0:
-            return []
-        with self.connect() as conn:
-            rows = conn.execute(
-                """
-                SELECT * FROM (
-                    SELECT * FROM events
-                    WHERE room_id = ?
-                    ORDER BY seq DESC
-                    LIMIT ?
-                ) sub
-                ORDER BY sub.seq ASC
-                """,
-                (room_id, limit),
-            ).fetchall()
-        return [_row_to_dict(row) for row in rows]
-
-    def list_rounds(self, room_id: str = "default") -> list[dict[str, Any]]:
-        """List all rounds for `room_id` ordered by `round_no ASC`."""
-        with self.connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM rounds WHERE room_id = ? ORDER BY round_no ASC",
-                (room_id,),
-            ).fetchall()
-        return [_row_to_dict(row) for row in rows]
-
     def set_room_state(
         self,
         phase: str | None = None,
@@ -1289,15 +1542,6 @@ class Database:
                 """,
                 (target_phase, target_status, now_str, room_id),
             )
-
-    def list_decisions(self, room_id: str = "default") -> list[dict[str, Any]]:
-        """List all canonical decisions for `room_id` ordered by ID."""
-        with self.connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM decisions WHERE room_id = ? ORDER BY id ASC",
-                (room_id,),
-            ).fetchall()
-        return [_row_to_dict(row) for row in rows]
 
     def _insert_event(
         self,

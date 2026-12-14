@@ -10,7 +10,7 @@ from pathlib import Path
 import psutil
 import pytest
 
-from rika.db import Database, LeaseError, PhaseTransitionError
+from rika.db import Database, LeaseError, PhaseTransitionError, ReadOnlyDatabase
 
 
 def _setup_db(tmp_path: Path) -> Database:
@@ -734,5 +734,259 @@ def test_get_round_and_has_round_agent(tmp_path: Path) -> None:
     assert db.has_round_agent(1, "rika") is False
     assert db.has_round_agent(1, "rogue") is False
     assert db.has_round_agent(99, "agy") is False
+
+
+def test_read_only_database_missing_file_raises_without_creating_dir_or_db(tmp_path: Path) -> None:
+    missing_db = tmp_path / "never_created" / "state.sqlite"
+    ro = ReadOnlyDatabase(missing_db)
+    with pytest.raises(FileNotFoundError):
+        with ro.connect_read_only():
+            pass
+    assert not missing_db.parent.exists()
+    assert not missing_db.exists()
+
+
+def test_read_only_database_pragmas_and_query_only_blocks_writes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = _setup_db(tmp_path)
+    executed: list[str] = []
+    orig_connect = sqlite3.connect
+
+    class _SpyConn(sqlite3.Connection):
+        def execute(self, sql: str, parameters: object = (), /) -> sqlite3.Cursor:
+            executed.append(sql)
+            return super().execute(sql, parameters)
+
+    monkeypatch.setattr(
+        sqlite3,
+        "connect",
+        lambda *a, **kw: orig_connect(*a, **{**kw, "factory": _SpyConn}),  # type: ignore[arg-type]
+    )
+    ro = ReadOnlyDatabase(db.db_path)
+    with ro.connect_read_only() as conn:
+        assert conn.execute("PRAGMA query_only").fetchone()[0] == 1
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 5000
+        assert conn.execute("PRAGMA foreign_keys").fetchone()[0] == 1
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute("DELETE FROM rooms")
+    assert not any("journal_mode" in sql.lower() for sql in executed)
+
+
+def test_read_only_database_projects_expired_cooldown_without_writing(tmp_path: Path) -> None:
+    db = _setup_db(tmp_path)
+    now = datetime(2026, 12, 14, 12, 0, 0, tzinfo=timezone.utc)
+    past = (now - timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    future = (now + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    db.set_agent_health("agy", "RATE_LIMITED", cooldown_until=past, last_error="429 past")
+    db.set_agent_health("codex", "RATE_LIMITED", cooldown_until=future, last_error="429 future")
+    ro = ReadOnlyDatabase(db.db_path)
+    agy = ro.get_agent_health("agy", now_utc=now)
+    assert agy["status"] == "READY" and agy["cooldown_until"] is None and agy["last_error"] is None
+    assert ro.get_agent_health("unseen", now_utc=now)["status"] == "READY"
+    rows = {r["agent_name"]: r for r in ro.list_agent_health(now_utc=now)}
+    assert rows["agy"]["status"] == "READY" and rows["codex"]["status"] == "RATE_LIMITED"
+    # Raw DB row must still be untouched RATE_LIMITED
+    with db.connect() as conn:
+        raw = conn.execute(
+            "SELECT status, cooldown_until FROM agent_health WHERE agent_name = 'agy'"
+        ).fetchone()
+    assert raw["status"] == "RATE_LIMITED" and raw["cooldown_until"] == past
+
+
+def test_read_only_database_snapshot_uses_single_deferred_connection(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = _setup_db(tmp_path)
+    connect_calls = 0
+    executed: list[str] = []
+    orig_connect = sqlite3.connect
+
+    class _SpyConn(sqlite3.Connection):
+        def execute(self, sql: str, parameters: object = (), /) -> sqlite3.Cursor:
+            executed.append(sql)
+            return super().execute(sql, parameters)
+
+    def _spy_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+        nonlocal connect_calls
+        connect_calls += 1
+        return orig_connect(*args, **{**kwargs, "factory": _SpyConn})  # type: ignore[arg-type]
+
+    monkeypatch.setattr(sqlite3, "connect", _spy_connect)
+    ro = ReadOnlyDatabase(db.db_path)
+    with ro.snapshot() as snap:
+        assert snap.get_room()["id"] == "default"
+        assert snap.count_decisions() == 0
+        assert snap.list_rounds() == []
+    assert connect_calls == 1
+    assert executed[0].startswith("PRAGMA") and "BEGIN DEFERRED" in executed
+    assert executed[-1] == "ROLLBACK"
+
+
+def test_read_only_database_snapshot_reentrant_and_rolls_back_on_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    db = _setup_db(tmp_path)
+    connect_calls = 0
+    executed: list[str] = []
+    orig_connect = sqlite3.connect
+
+    class _SpyConn(sqlite3.Connection):
+        def execute(self, sql: str, parameters: object = (), /) -> sqlite3.Cursor:
+            executed.append(sql)
+            return super().execute(sql, parameters)
+
+    def _spy_connect(*args: object, **kwargs: object) -> sqlite3.Connection:
+        nonlocal connect_calls
+        connect_calls += 1
+        return orig_connect(*args, **{**kwargs, "factory": _SpyConn})  # type: ignore[arg-type]
+
+    monkeypatch.setattr(sqlite3, "connect", _spy_connect)
+    ro = ReadOnlyDatabase(db.db_path)
+    with pytest.raises(RuntimeError, match="boom"):
+        with ro.snapshot() as outer:
+            with outer.snapshot() as inner:
+                assert inner is outer
+                assert inner.get_room()["id"] == "default"
+            raise RuntimeError("boom")
+    assert connect_calls == 1
+    assert executed.count("BEGIN DEFERRED") == 1
+    assert executed[-1] == "ROLLBACK"
+    assert ro.get_room()["id"] == "default"
+    assert connect_calls == 2
+
+
+def test_list_round_agents_unbounded_and_excludes_system_and_bakeoff_checks(tmp_path: Path) -> None:
+    db = _setup_db(tmp_path)
+    tok = db.acquire_lease("council", os.getpid(), None)
+    try:
+        db.create_round(1, 1, "COUNCIL", 2, tok)
+        db.log_event(1, "legacy_bot", "TURN_OK", "ok", lease_token=tok)
+        db.log_event(1, "rika", "ROUND_COMPILED", "delta", lease_token=tok)
+        db.log_event(1, "agy", "BAKEOFF_CHECK", "check", lease_token=tok)
+        db.log_event(0, "zero_round_bot", "TURN_OK", "round 0", lease_token=tok)
+        db.log_event(1, "", "TURN_ERROR", "empty author", lease_token=tok)
+        for idx in range(210):
+            db.log_event(1, "rika", "SCHEMA_WARNING", f"w-{idx}", lease_token=tok)
+    finally:
+        db.release_lease(tok)
+    ro = ReadOnlyDatabase(db.db_path)
+    pairs = ro.list_round_agents()
+    assert pairs == {(1, "legacy_bot")}
+    assert db.list_round_agents() == pairs
+    assert ro.has_round_agent(1, "legacy_bot") is True
+    assert ro.has_round_agent(1, "rika") is False
+    assert ro.has_round_agent(1, "agy") is False
+    assert ro.has_round_agent(0, "zero_round_bot") is False
+    assert db.has_round_agent(1, "agy") is False
+    assert db.has_round_agent(0, "zero_round_bot") is False
+
+
+def test_get_latest_round_delta_and_count_decisions(tmp_path: Path) -> None:
+    db = _setup_db(tmp_path)
+    ro = ReadOnlyDatabase(db.db_path)
+    assert ro.get_latest_round_delta() is None
+    assert db.get_latest_round_delta() is None
+    assert ro.count_decisions() == 0
+    assert db.count_decisions() == 0
+
+    tok = db.acquire_lease("council", os.getpid(), None)
+    try:
+        db.create_round(1, 1, "COUNCIL", 2, tok)
+        db.record_round_delta(1, 1, ".rika/deltas/r1_delta.md", "r1a1", tok)
+        db.record_round_delta(1, 2, ".rika/deltas/r1_delta.md", "r1a2", tok)
+        db.finish_round(1, "COMPLETED", 2, tok, new_phase="COUNCIL", current_round=1)
+        db.create_round(2, 1, "CRITIQUE", 2, tok)
+        db.lock_decision("D1", "Body", None, tok)
+        db.lock_decision("D2", "Body 2", 1, tok)
+    finally:
+        db.release_lease(tok)
+    latest = ro.get_latest_round_delta()
+    assert (
+        latest is not None
+        and latest["round_no"] == 1
+        and latest["attempt_no"] == 2
+        and latest["content_md"] == "r1a2"
+    )
+    assert db.get_latest_round_delta() == latest
+    assert ro.count_decisions() == 2
+    assert db.count_decisions() == 2
+
+
+def test_read_only_database_all_read_methods_parity(tmp_path: Path) -> None:
+    db_path = tmp_path / "dir with spaces" / "state#1.sqlite"
+    db = Database(db_path)
+    db.init_schema()
+    db.ensure_default_room()
+    ro = ReadOnlyDatabase(db.db_path)
+    tok = db.acquire_lease("council", os.getpid(), None)
+    try:
+        db.create_round(1, 1, "COUNCIL", 2, tok)
+        db.upsert_session("agy", "cli-1", 1, 1, 0, str(tmp_path), "OK", "2026-12-14T00:00:00Z", tok)
+        active_session = ro.get_active_session("agy")
+        assert active_session is not None
+        assert active_session == db.get_active_session("agy")
+        db.record_round_delta(1, 1, ".rika/deltas/r1_delta.md", "r1 delta", tok)
+        db.log_event(1, "agy", "TURN_OK", "ok", lease_token=tok)
+        db.finish_round(1, "COMPLETED", 1, tok, new_phase="COUNCIL", current_round=1)
+        db.lock_decision("Use WAL", "Body", None, tok)
+        wt_id = db.create_worktree("run1", "agy", "rika/run1/agy", str(tmp_path / "wt"), "abc", tok)
+    finally:
+        db.release_lease(tok)
+
+    assert ro.get_active_session("agy") is None
+    assert ro.get_latest_round() == db.get_latest_round()
+    assert ro.get_round(1) == db.get_round(1)
+    assert ro.get_round(99) is None
+    assert ro.list_rounds() == db.list_rounds()
+    assert ro.get_round_delta(1) == db.get_round_delta(1)
+    assert ro.get_round_delta(99) is None
+    assert ro.list_decisions() == db.list_decisions()
+    assert ro.list_events(limit=10) == db.list_events(limit=10)
+    assert ro.list_events(limit=0) == []
+    assert ro.list_worktrees() == db.list_worktrees()
+    assert ro.get_worktree(wt_id) == db.get_worktree(wt_id)
+    assert ro.get_worktree(999) is None
+
+
+def test_is_process_alive_treats_zombie_as_dead(monkeypatch: pytest.MonkeyPatch) -> None:
+    from rika import db as rika_db
+
+    class _ZombieProc:
+        def status(self) -> str:
+            return psutil.STATUS_ZOMBIE
+
+        def create_time(self) -> float:
+            return 100.0
+
+    monkeypatch.setattr(psutil, "pid_exists", lambda pid: True)
+    monkeypatch.setattr(psutil, "Process", lambda pid: _ZombieProc())
+    assert rika_db._is_process_alive(1234, None) is False
+    assert rika_db._is_process_alive(1234, 100.0) is False
+
+
+def test_is_process_alive_zombie_exception_before_access_denied(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rika import db as rika_db
+
+    monkeypatch.setattr(psutil, "pid_exists", lambda pid: True)
+
+    class _RaiseZombieProc:
+        def status(self) -> str:
+            raise psutil.ZombieProcess(1234)
+
+    monkeypatch.setattr(psutil, "Process", lambda pid: _RaiseZombieProc())
+    assert rika_db._is_process_alive(1234, None) is False
+    assert rika_db._is_process_alive(1234, 100.0) is False
+
+    class _RaiseAccessDeniedProc:
+        def status(self) -> str:
+            raise psutil.AccessDenied(1234)
+
+    monkeypatch.setattr(psutil, "Process", lambda pid: _RaiseAccessDeniedProc())
+    assert rika_db._is_process_alive(1234, None) is True
+    assert rika_db._is_process_alive(1234, 100.0) is False
+
 
 
