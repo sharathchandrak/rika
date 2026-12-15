@@ -9,16 +9,12 @@ Tracks planned v1.x features, live dogfooding findings, and deferred maintenance
 
 ---
 
-## 2. v1.x UI & Agent Ergonomics *(Live Walkthrough Findings)*
-Captured from live end-to-end dogfooding of `rika ui` (`v0.1.0`):
+## 2. v1.x UI & Agent Ergonomics *(Completed in Wave 5 / v0.3.0)*
+Delivered in Wave 5 (`62c5a7a`) and released as `v0.3.0`:
 
-- **Domain Branding ("Rika Domain"):**
-  - Rebrand user-facing UI/docs terminology from "Room" to **Rika Domain** (leaning into the Jujutsu Kaisen *Domain Expansion* metaphor already established in [RIKA_ARCHITECTURE_SPEC.md](designs/RIKA_ARCHITECTURE_SPEC.md)), while preserving internal SQLite `rooms` table schemas and CLI command compatibility.
-- **Agent Model Visibility & Controls:**
-  - **Stage 1 — Read-Only Visibility:** Surface each agent's configured or active reported model under the Agents panel in `rika ui` and `rika status`, parsed from verified vendor CLI structured JSON (`init`/`result`) envelopes and `.rika/config.toml`.
-  - **Stage 2 — Interactive Overrides:** After verifying exact vendor CLI flags via `--help` in [ADAPTER_NOTES.md](designs/ADAPTER_NOTES.md) (zero-hallucination guardrail), add optional per-agent `model` and thinking-depth / reasoning-effort settings in `.rika/config.toml` and corresponding UI toggles.
-- **Additional UI Tweaks *(Deferred)*:**
-  - Dedicated placeholder for further layout, visual polish, and workflow ergonomics surfaced during future `rika ui` sessions.
+- **Domain Branding ("Rika Domain"):** Rebranded user-facing UI titles/labels, CLI copy, MCP prose, core domain messages, `README.md`, and `SKILL.md` to **Rika Domain** while preserving internal SQLite `rooms`/`room_id` schemas, TOML `[room]`, JSON `"room"`, `"not initialized"`, and MCP tool schemas.
+- **Agent Model & Thinking-Depth Visibility + Overrides:** Added `room.smoke_timeout_sec = 90` (`rika doctor --smoke-timeout`), per-agent `model`/`effort` config validation & verified adapter flags (`agy`, `codex`, `claude`), rollback-safe `reported_model` provenance & session config-drift invalidation, uniform `queries.py` / `rika status` / `rika mcp` model/effort surfacing, lease-fenced `POST /api/agents/{agent_name}`, lock-free/TOCTOU-guarded zero-token `POST /api/models/discover`, in-place 1 Hz SSE DOM reconciliation, and phase/lease/quorum-aware `Phase Actions`.
+- **Additional UI Tweaks *(Deferred)*:** Dedicated placeholder for further layout, visual polish, and workflow ergonomics surfaced during future `rika ui` sessions.
 
 ---
 
