@@ -627,6 +627,7 @@ def test_collect_room_state_matches_v010_schema_and_omits_individual_symlinked_a
     assert set(state) == {
         "room",
         "quorum",
+        "lease_active",
         "brief_md",
         "decisions_md",
         "manifest_md",
@@ -724,3 +725,148 @@ def test_queries_module_imports_no_heavy_frameworks() -> None:
         check=True,
     )
     assert proc.stdout.strip() == ""
+
+
+def test_forbidden_path_error_subclasses_symlink_escape_error() -> None:
+    from rika.fs_safety import SymlinkEscapeError, assert_contained_dir, assert_contained_file
+    from rika.queries import (
+        ForbiddenPathError,
+        _assert_contained_regular_file,
+        _assert_contained_rika_dir,
+        _is_link_or_junction,
+        _is_within,
+        _norm_path,
+        _same_real,
+        assert_contained_regular_file,
+        assert_contained_rika_dir,
+    )
+
+    assert issubclass(ForbiddenPathError, QueryError)
+    assert issubclass(ForbiddenPathError, SymlinkEscapeError)
+    assert callable(assert_contained_rika_dir) and callable(assert_contained_regular_file)
+    assert _assert_contained_rika_dir is assert_contained_rika_dir
+    assert _assert_contained_regular_file is assert_contained_regular_file
+    assert all(
+        callable(fn)
+        for fn in (_is_within, _same_real, _is_link_or_junction, _norm_path, assert_contained_dir, assert_contained_file)
+    )
+
+
+def test_fs_safety_case_preservation_and_domain_uninit_messages(tmp_path: Path) -> None:
+    from rika.fs_safety import SymlinkEscapeError, assert_contained_dir, assert_contained_file
+    from rika.queries import assert_contained_rika_dir
+
+    mixed_repo = tmp_path / "MixedCaseRepo"
+    (mixed_repo / ".git").mkdir(parents=True)
+    with pytest.raises(RoomNotInitializedError, match="Rika domain is not initialized"):
+        resolve_repo_root(str(mixed_repo))
+    with pytest.raises(RoomNotInitializedError, match="Rika domain is not initialized"):
+        assert_contained_rika_dir(mixed_repo)
+
+    rika_dir = mixed_repo / ".rika"
+    rika_dir.mkdir()
+    real_rika = assert_contained_dir(rika_dir, mixed_repo)
+    assert real_rika is not None
+    assert "MixedCaseRepo" in str(real_rika)
+
+    cfg_file = rika_dir / "ConfigCase.toml"
+    cfg_file.write_text("", encoding="utf-8")
+    real_cfg = assert_contained_file(cfg_file, rika_dir)
+    assert real_cfg is not None
+    assert real_cfg.name == "ConfigCase.toml"
+
+    # assert_contained_dir rejects a regular file and assert_contained_file rejects a directory
+    plain_file = mixed_repo / "plain.txt"
+    plain_file.write_text("hi", encoding="utf-8")
+    with pytest.raises(SymlinkEscapeError):
+        assert_contained_dir(plain_file, mixed_repo)
+
+    nested_dir = rika_dir / "nested_dir"
+    nested_dir.mkdir()
+    with pytest.raises(SymlinkEscapeError):
+        assert_contained_file(nested_dir, rika_dir)
+
+    # Symlinked anchor allowed for assert_contained_dir, rejected for assert_contained_file
+    sym_root = tmp_path / "sym_root"
+    try:
+        os.symlink(mixed_repo, sym_root, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable on this Windows configuration")
+    assert assert_contained_dir(sym_root / ".rika", sym_root) is not None
+    sym_rika = tmp_path / "sym_rika"
+    os.symlink(rika_dir, sym_rika, target_is_directory=True)
+    with pytest.raises(SymlinkEscapeError):
+        assert_contained_file(sym_rika / "ConfigCase.toml", sym_rika)
+
+
+def test_queries_project_none_reported_model_and_zero_turns_on_config_drift(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    init_blackboard(repo)
+    db = Database(repo / ".rika" / "state.sqlite")
+    with db.lease_session("test", os.getpid(), None) as tok:
+        db.set_agent_health(
+            "agy", "READY", lease_token=tok,
+            reported_model="gemini-4-carbon-low", configured_model="gemini-4-carbon-low", configured_effort="low",
+        )
+        db.upsert_session(
+            "agy", "s1", 1, 3, 0, str(repo), "OK", "2026-12-15T00:00:00Z",
+            lease_token=tok, model="gemini-4-carbon-low", effort="low",
+        )
+        db.set_agent_health(
+            "legacy_only", "READY", lease_token=tok,
+            reported_model="Authorization: Bearer sk-leak-1234",
+        )
+        db.create_round(1, 1, "COUNCIL", 2, tok)
+        db.finish_round(1, "COMPLETED", 2, tok, new_phase="COUNCIL", current_round=1)
+        db.create_round(2, 1, "CRITIQUE", 2, tok)
+        db.finish_round(2, "COMPLETED", 2, tok, new_phase="CRITIQUE", current_round=2)
+
+    # Simulate manual config.toml change without touching SQLite (updating existing [agents.agy] table, never duplicating it)
+    import tomllib
+    import tomli_w
+
+    cfg_raw = tomllib.loads((repo / ".rika" / "config.toml").read_text(encoding="utf-8"))
+    cfg_raw["agents"]["agy"]["model"] = "other"
+    cfg_raw["agents"]["agy"]["effort"] = "high"
+    (repo / ".rika" / "config.toml").write_text(tomli_w.dumps(cfg_raw), encoding="utf-8")
+
+    mtime_before = (repo / ".rika" / "state.sqlite").stat().st_mtime_ns
+    summary = read_room_summary(repo)
+    hot = read_hot_context(repo)
+    state = collect_room_state(repo)
+
+    expected_agent_keys = {
+        "name",
+        "adapter",
+        "enabled",
+        "status",
+        "turns",
+        "cooldown_until",
+        "last_error",
+        "configured_model",
+        "configured_effort",
+        "reported_model",
+        "configurable",
+        "effort_options",
+    }
+    for payload in (summary, hot, state):
+        for agent in payload["agents"]:
+            assert set(agent) == expected_agent_keys
+
+    agy = next(a for a in summary["agents"] if a["name"] == "agy")
+    assert agy["configured_model"] == "other" and agy["configured_effort"] == "high"
+    assert agy["reported_model"] is None and agy["turns"] == 0
+    assert agy["configurable"] is True and "minimal" not in agy["effort_options"]
+
+    legacy = next(a for a in summary["agents"] if a["name"] == "legacy_only")
+    assert legacy["configurable"] is False and legacy["effort_options"] == []
+    assert legacy["configured_model"] is None and legacy["configured_effort"] is None
+    assert "sk-leak-1234" not in (legacy["reported_model"] or "")
+
+    assert state["lease_active"] is False
+    assert [r["round_no"] for r in state["rounds"]] == [1, 2]
+    assert (repo / ".rika" / "state.sqlite").stat().st_mtime_ns == mtime_before
+
+    with db.lease_session("active_check", os.getpid(), None):
+        assert collect_room_state(repo)["lease_active"] is True
+

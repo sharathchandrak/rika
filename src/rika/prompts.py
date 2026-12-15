@@ -100,6 +100,8 @@ def evaluate_session_resume(
     max_session_turns: int,
     force_fresh: bool = False,
     now_utc: datetime | None = None,
+    current_model: str = "",
+    current_effort: str = "",
 ) -> SessionDecision:
     """Evaluate whether `session` satisfies every adaptive session resume condition."""
     if force_fresh:
@@ -119,6 +121,16 @@ def evaluate_session_resume(
 
     if session.get("decisions_rev") != room_decisions_rev:
         return _fresh_decision("decisions_rev mismatch")
+
+    raw_model = session.get("model")
+    stored_model = raw_model.strip() if isinstance(raw_model, str) else ""
+    raw_effort = session.get("effort")
+    stored_effort = raw_effort.strip().lower() if isinstance(raw_effort, str) else ""
+    if (stored_model, stored_effort) != (
+        current_model.strip(),
+        current_effort.strip().lower(),
+    ):
+        return _fresh_decision("model/effort config changed")
 
     raw_turn_count = session.get("turn_count", 0)
     try:

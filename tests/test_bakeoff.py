@@ -1392,3 +1392,131 @@ def test_bakeoff_checks_phase_before_room_error_status(tmp_path: Path) -> None:
 
     with pytest.raises(BakeoffError, match="phase INIT"):
         run_bakeoff(repo)
+
+
+def test_bakeoff_record_turn_outcome_tracks_reported_model_provenance(
+    tmp_path: Path,
+) -> None:
+    import rika.bakeoff as bakeoff_mod
+    from rika.adapters import TurnResult
+    from rika.config import RikaConfig
+
+    db = Database(tmp_path / "state.sqlite")
+    db.init_schema()
+    db.ensure_default_room()
+    cfg = RikaConfig()
+    cfg.agents["agy"] = AgentProfileConfig(
+        adapter="agy",
+        enabled=True,
+        model="gemini-4-carbon-low",
+        effort="low",
+    )
+
+    tok = db.acquire_lease("test", os.getpid(), None)
+    try:
+        bakeoff_mod._record_turn_outcome(
+            db=db,
+            cfg=cfg,
+            agent_name="agy",
+            res=TurnResult(
+                status="OK",
+                cli_session_id=None,
+                artifact_path=None,
+                exit_code=0,
+                stderr_snippet="",
+                cooldown_sec=None,
+                duration_ms=10,
+                reported_model="gemini-4-carbon-low",
+            ),
+            lease_token=tok,
+        )
+        h1 = db.get_agent_health("agy")
+        assert h1["reported_model"] == "gemini-4-carbon-low"
+        assert h1["reported_for_model"] == "gemini-4-carbon-low"
+        assert h1["reported_for_effort"] == "low"
+
+        # Failure under matching provenance preserves reported_model.
+        bakeoff_mod._record_turn_outcome(
+            db=db,
+            cfg=cfg,
+            agent_name="agy",
+            res=TurnResult(
+                status="ERROR",
+                cli_session_id=None,
+                artifact_path=None,
+                exit_code=1,
+                stderr_snippet="boom",
+                cooldown_sec=None,
+                duration_ms=10,
+                reported_model=None,
+            ),
+            lease_token=tok,
+        )
+        assert db.get_agent_health("agy")["reported_model"] == "gemini-4-carbon-low"
+
+        # Failure under changed provenance clears reported_model.
+        cfg.agents["agy"] = AgentProfileConfig(
+            adapter="agy",
+            enabled=True,
+            model="other-model",
+            effort="low",
+        )
+        bakeoff_mod._record_turn_outcome(
+            db=db,
+            cfg=cfg,
+            agent_name="agy",
+            res=TurnResult(
+                status="TIMEOUT",
+                cli_session_id=None,
+                artifact_path=None,
+                exit_code=None,
+                stderr_snippet="timed out",
+                cooldown_sec=None,
+                duration_ms=10,
+                reported_model=None,
+            ),
+            lease_token=tok,
+        )
+        assert db.get_agent_health("agy")["reported_model"] is None
+
+        # OK turn with reported_model then subsequent OK turn omitting reported_model clears stale value.
+        bakeoff_mod._record_turn_outcome(
+            db=db,
+            cfg=cfg,
+            agent_name="agy",
+            res=TurnResult(
+                status="OK",
+                cli_session_id=None,
+                artifact_path=None,
+                exit_code=0,
+                stderr_snippet="",
+                cooldown_sec=None,
+                duration_ms=10,
+                reported_model="other-model",
+            ),
+            lease_token=tok,
+        )
+        assert db.get_agent_health("agy")["reported_model"] == "other-model"
+        bakeoff_mod._record_turn_outcome(
+            db=db,
+            cfg=cfg,
+            agent_name="agy",
+            res=TurnResult(
+                status="OK",
+                cli_session_id=None,
+                artifact_path=None,
+                exit_code=0,
+                stderr_snippet="",
+                cooldown_sec=None,
+                duration_ms=10,
+                reported_model=None,
+            ),
+            lease_token=tok,
+        )
+        h_cleared = db.get_agent_health("agy")
+        assert h_cleared["reported_model"] is None
+        assert h_cleared["reported_for_model"] is None
+        assert h_cleared["reported_for_effort"] is None
+    finally:
+        db.release_lease(tok)
+

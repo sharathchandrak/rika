@@ -988,3 +988,159 @@ def test_is_process_alive_zombie_exception_before_access_denied(
     assert rika_db._is_process_alive(1234, None) is True
     assert rika_db._is_process_alive(1234, 100.0) is False
 
+
+def test_legacy_migration_rollback_does_not_poison_migrated_flag(tmp_path: Path) -> None:
+    db_path = tmp_path / "legacy.sqlite"
+    conn = sqlite3.connect(db_path)
+    # Minimal v0.2.0 schema omitting reported_model, reported_for_*, model, effort:
+    conn.executescript("""
+        CREATE TABLE rooms (id TEXT PRIMARY KEY, name TEXT NOT NULL, phase TEXT NOT NULL, status TEXT NOT NULL, current_round INTEGER NOT NULL DEFAULT 0, decisions_rev INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE leases (room_id TEXT PRIMARY KEY REFERENCES rooms(id), lease_token TEXT NOT NULL, owner_pid INTEGER NOT NULL, owner_create_time REAL, command TEXT NOT NULL, acquired_at TEXT NOT NULL, heartbeat_at TEXT NOT NULL, expires_at TEXT NOT NULL);
+        CREATE TABLE active_processes (pid INTEGER PRIMARY KEY, pgid INTEGER, process_create_time REAL, executable TEXT NOT NULL, started_at TEXT NOT NULL, room_id TEXT NOT NULL REFERENCES rooms(id), round_no INTEGER, agent_name TEXT NOT NULL, command TEXT NOT NULL);
+        CREATE TABLE agent_health (room_id TEXT NOT NULL REFERENCES rooms(id), agent_name TEXT NOT NULL, status TEXT NOT NULL, cooldown_until TEXT, last_error TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (room_id, agent_name));
+        CREATE TABLE agent_sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, room_id TEXT NOT NULL REFERENCES rooms(id), agent_name TEXT NOT NULL, cli_session_id TEXT, last_seen_seq INTEGER NOT NULL DEFAULT 0, turn_count INTEGER NOT NULL DEFAULT 0, decisions_rev INTEGER NOT NULL DEFAULT 0, cwd TEXT NOT NULL, last_turn_status TEXT, last_turn_at TEXT, is_active INTEGER NOT NULL DEFAULT 1, archived_at TEXT);
+        INSERT INTO rooms VALUES ('default', 'default', 'INIT', 'IDLE', 0, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+        INSERT INTO agent_health VALUES ('default', 'agy', 'READY', NULL, NULL, '2026-01-01T00:00:00Z');
+        INSERT INTO agent_sessions (
+            room_id, agent_name, cli_session_id, last_seen_seq, turn_count,
+            decisions_rev, cwd, last_turn_status, last_turn_at, is_active, archived_at
+        ) VALUES (
+            'default', 'agy', 'legacy-sess-1', 2, 2, 0, '/tmp/repo', 'OK', '2026-01-01T00:00:00Z', 1, NULL
+        );
+    """)
+    conn.commit()
+    conn.close()
+
+    mtime_before = db_path.stat().st_mtime_ns
+    ro = ReadOnlyDatabase(db_path)
+    assert ro.is_lease_active() is False
+    health = ro.list_agent_health()
+    assert health[0]["reported_model"] is None and health[0]["reported_for_model"] is None
+    assert health[0]["reported_for_effort"] is None
+    assert ro.get_agent_health("agy")["reported_model"] is None
+    legacy_sess = ro.get_active_session("agy")
+    assert legacy_sess is not None
+    assert legacy_sess["cli_session_id"] == "legacy-sess-1"
+    assert legacy_sess["turn_count"] == 2
+    assert "model" not in legacy_sess and "effort" not in legacy_sess
+    assert db_path.stat().st_mtime_ns == mtime_before
+
+    db = Database(db_path)
+    # 0) Pre-migration LeaseError must fail before altering tables and leave _schema_migrated=False.
+    with pytest.raises(LeaseError):
+        with db._write_tx(lease_token="bad-token"):
+            pass
+    assert db._schema_migrated is False
+
+    # 1) Uninitialized DB instance failing via caller error inside first _write_tx must NOT set _schema_migrated=True.
+    with pytest.raises(RuntimeError, match="abort"):
+        with db._write_tx():
+            raise RuntimeError("abort")
+    assert db._schema_migrated is False
+
+    # 2) Valid write succeeds and completes ALTER TABLE migration cleanly.
+    with db.lease_session("test", os.getpid(), None) as tok:
+        db.verify_lease_held(tok)
+        assert db.is_lease_active() is True
+        assert ro.is_lease_active() is True
+        db.set_agent_health(
+            "agy", "READY", lease_token=tok,
+            reported_model="gemini-4-carbon-low", configured_model="gemini-4-carbon-low", configured_effort="low",
+        )
+    assert db.is_lease_active() is False
+    assert db._schema_migrated is True
+    assert db.get_agent_health("agy")["reported_model"] == "gemini-4-carbon-low"
+
+
+def test_set_agent_health_provenance_and_drift(tmp_path: Path) -> None:
+    db = _setup_db(tmp_path)
+    assert db._schema_migrated is True
+    with db.lease_session("test", os.getpid(), None) as tok:
+        db.set_agent_health(
+            "agy", "READY", lease_token=tok,
+            reported_model="gemini-4-carbon-low", configured_model="gemini-4-carbon-low", configured_effort="low",
+        )
+        # clear_reported_model=True must clear all three reported_* columns (no COALESCE bug).
+        db.set_agent_health(
+            "agy", "READY", lease_token=tok,
+            reported_model=None, configured_model="", configured_effort="", clear_reported_model=True,
+        )
+        h = db.get_agent_health("agy")
+        assert h["reported_model"] is None and h["reported_for_model"] is None and h["reported_for_effort"] is None
+
+        # Non-OK failure preserves matching provenance, clears mismatched provenance, and re-sets expired cooldowns without dropping reported_model.
+        db.set_agent_health(
+            "agy", "READY", lease_token=tok,
+            reported_model="gemini-4-carbon-low", configured_model="gemini-4-carbon-low", configured_effort="low",
+        )
+        db.set_agent_health(
+            "agy", "RATE_LIMITED", cooldown_until="2000-01-01T00:00:00Z", last_error="429", lease_token=tok,
+            reported_model=None, configured_model="gemini-4-carbon-low", configured_effort="low", clear_on_provenance_mismatch=True,
+        )
+        assert db.get_agent_health("agy")["reported_model"] == "gemini-4-carbon-low"
+        # Expired cooldown auto-reset and clear_cooldown preserve reported_model and provenance.
+        expired_h = db.get_agent_health("agy", now_utc=datetime(2026, 12, 15, tzinfo=timezone.utc))
+        assert expired_h["status"] == "READY"
+        assert expired_h["reported_model"] == "gemini-4-carbon-low"
+        assert expired_h["reported_for_model"] == "gemini-4-carbon-low"
+        db.set_agent_health(
+            "agy", "RATE_LIMITED", cooldown_until="2099-01-01T00:00:00Z", last_error="429", lease_token=tok,
+            reported_model=None, configured_model="gemini-4-carbon-low", configured_effort="low", clear_on_provenance_mismatch=True,
+        )
+        assert db.clear_cooldown("agy", lease_token=tok) == 1
+        assert db.get_agent_health("agy")["reported_model"] == "gemini-4-carbon-low"
+        db.set_agent_health(
+            "agy", "ERROR", last_error="err", lease_token=tok,
+            reported_model=None, configured_model="other-model", configured_effort="low", clear_on_provenance_mismatch=True,
+        )
+        assert db.get_agent_health("agy")["reported_model"] is None
+
+        # Empty configured_model/effort are stored as "" (never NULL), and secrets in reported_model are redacted.
+        db.set_agent_health(
+            "codex", "READY", lease_token=tok,
+            reported_model="  Authorization: Bearer sk-secret-99999  ", configured_model="  ", configured_effort="  ",
+        )
+        codex_h = db.get_agent_health("codex")
+        assert codex_h["reported_model"] == "Authorization: Bearer [REDACTED]"
+        assert codex_h["reported_for_model"] == ""
+        assert codex_h["reported_for_effort"] == ""
+
+        # reconcile_agent_config_drift cleans mismatched health even without an active session.
+        assert db.reconcile_agent_config_drift("codex", configured_model="gpt-5", configured_effort="", lease_token=tok) is False
+        assert db.get_agent_health("codex")["reported_model"] is None
+
+        db.upsert_session("agy", "sess-1", 1, 1, 0, str(tmp_path), "OK", "2026-12-15T00:00:00Z", lease_token=tok, model="gemini-4-carbon-low", effort="low")
+        assert db.reconcile_agent_config_drift("agy", configured_model="gemini-4-carbon-low", configured_effort="LOW", lease_token=tok) is False
+        assert db.get_active_session("agy") is not None
+        assert db.reconcile_agent_config_drift("agy", configured_model="", configured_effort="low", lease_token=tok) is True
+        assert db.get_active_session("agy") is None
+
+        # Unnormalized stored reported_for_* values normalize cleanly inside _has_provenance_mismatch.
+        with db._write_tx(lease_token=tok) as conn:
+            conn.execute(
+                """
+                UPDATE agent_health
+                SET reported_model = 'gemini-4-carbon-low',
+                    reported_for_model = ' gemini-4-carbon-low ',
+                    reported_for_effort = ' LOW '
+                WHERE room_id = 'default' AND agent_name = 'agy'
+                """
+            )
+        assert db.reconcile_agent_config_drift("agy", configured_model="gemini-4-carbon-low", configured_effort="low", lease_token=tok) is False
+        assert db.get_agent_health("agy")["reported_model"] == "gemini-4-carbon-low"
+
+
+def test_lease_session_does_not_mask_body_exception_and_verify_lease_held(tmp_path: Path) -> None:
+    db = _setup_db(tmp_path)
+    with pytest.raises(LeaseError):
+        db.verify_lease_held("missing-tok")
+
+    with pytest.raises(ValueError, match="inner error"):
+        with db.lease_session("test", os.getpid(), None) as tok:
+            db.verify_lease_held(tok)
+            db.release_lease(tok)
+            raise ValueError("inner error")
+
+    assert db.is_lease_active() is False
+
+

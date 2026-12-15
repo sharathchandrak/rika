@@ -398,7 +398,7 @@ async def _abort_on_heartbeat_done(
     if heartbeat_task.cancelled():
         raise asyncio.CancelledError()
     hb_exc = heartbeat_task.exception()
-    raise BakeoffError(f"Room lease lost during bake-off execution: {hb_exc}") from hb_exc
+    raise BakeoffError(f"Domain lease lost during bake-off execution: {hb_exc}") from hb_exc
 
 
 class _ProcessTracker:
@@ -523,6 +523,9 @@ def _record_turn_outcome(
     lease_token: str,
 ) -> str | None:
     """Persist `agent_health` and turn event without touching `agent_sessions`."""
+    profile = cfg.agents.get(agent_name)
+    configured_model = profile.model if profile is not None else ""
+    configured_effort = profile.effort if profile is not None else ""
     if res.status == "OK":
         db.set_agent_health(
             agent_name,
@@ -530,6 +533,10 @@ def _record_turn_outcome(
             cooldown_until=None,
             last_error=None,
             lease_token=lease_token,
+            reported_model=res.reported_model,
+            configured_model=configured_model,
+            configured_effort=configured_effort,
+            clear_reported_model=not (res.reported_model and res.reported_model.strip()),
         )
         db.log_event(
             None,
@@ -571,6 +578,10 @@ def _record_turn_outcome(
         cooldown_until=cooldown_until,
         last_error=last_error,
         lease_token=lease_token,
+        reported_model=res.reported_model,
+        configured_model=configured_model,
+        configured_effort=configured_effort,
+        clear_on_provenance_mismatch=True,
     )
     db.log_event(
         None,
@@ -1020,7 +1031,7 @@ async def _execute_bakeoff_async(
                     await asyncio.gather(*all_tasks, return_exceptions=True)
                     if isinstance(exc, LeaseError):
                         raise BakeoffError(
-                            f"Room lease lost during bake-off execution: {exc}"
+                            f"Domain lease lost during bake-off execution: {exc}"
                         ) from exc
                     raise exc
 
@@ -1050,7 +1061,7 @@ def _rebuild_manifest(
         with db.connect() as conn:
             db.assert_lease_held(conn, lease_token)
     except LeaseError as exc:
-        raise BakeoffError(f"Lost room lease before updating MANIFEST.md: {exc}") from exc
+        raise BakeoffError(f"Lost domain lease before updating MANIFEST.md: {exc}") from exc
 
     room = db.get_room()
     active_diff_paths: list[str] = []
@@ -1085,13 +1096,13 @@ def _open_and_lease_room(
     repo_root: Path,
     command: str,
 ) -> tuple[Path, Path, Database, str]:
-    """Validate `.rika/state.sqlite`, run startup recovery, and acquire room lease."""
+    """Validate `.rika/state.sqlite`, run startup recovery, and acquire domain lease."""
     repo_root = Path(repo_root)
     rika_dir = repo_root / ".rika"
     db_path = rika_dir / "state.sqlite"
     if not db_path.is_file():
         raise BakeoffError(
-            "Rika room is not initialized (missing .rika/state.sqlite). Run 'rika init' first."
+            "Rika domain is not initialized (missing .rika/state.sqlite). Run 'rika init' first."
         )
 
     db = Database(db_path)
@@ -1105,7 +1116,7 @@ def _open_and_lease_room(
             ttl_sec=_LEASE_TTL_SEC,
         )
     except LeaseError as exc:
-        raise BakeoffError(f"Could not acquire room lease: {exc}") from exc
+        raise BakeoffError(f"Could not acquire domain lease: {exc}") from exc
 
     return repo_root, rika_dir, db, lease_token
 
@@ -1133,13 +1144,13 @@ def run_bakeoff(
 
         if room["phase"] not in ("LOCKED", "BAKEOFF"):
             raise BakeoffError(
-                f"Cannot run 'bakeoff' while room is in phase {room['phase']}; "
+                f"Cannot run 'bakeoff' while domain is in phase {room['phase']}; "
                 "lock at least one decision first ('rika lock')."
             )
 
         if room["status"] == "ERROR":
             raise BakeoffError(
-                "Cannot run 'bakeoff' while room status is ERROR. "
+                "Cannot run 'bakeoff' while domain status is ERROR. "
                 "Resolve repository cleanliness issues and run 'rika critique' first "
                 "(or 'rika lock' then 'rika critique' if in BAKEOFF)."
             )
@@ -1277,7 +1288,7 @@ def run_bakeoff(
         try:
             db.set_room_state(status="IDLE", lease_token=lease_token)
         except LeaseError as exc:
-            raise BakeoffError(f"Lost room lease before finalizing bake-off: {exc}") from exc
+            raise BakeoffError(f"Lost domain lease before finalizing bake-off: {exc}") from exc
         completed_cleanly = True
 
         ordered_results = [results_by_agent[name] for name in enabled_agents]

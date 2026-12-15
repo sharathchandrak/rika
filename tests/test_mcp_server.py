@@ -905,3 +905,90 @@ def test_subprocess_mcp_malformed_config_or_timestamp_returns_is_error_and_stays
     assert ping_raw is not None
     assert json.loads(ping_raw.decode("utf-8")) == {"jsonrpc": "2.0", "id": 11, "result": {}}
 
+
+def test_mcp_domain_branding_and_agent_model_effort_fields(tmp_path: Path) -> None:
+    repo = tmp_path / "domain_repo"
+    _setup_mcp_test_repo(repo)
+
+    from rika.config import load_config, save_config
+
+    rika_dir = repo / ".rika"
+    cfg = load_config(rika_dir)
+    cfg = cfg.model_copy(
+        update={
+            "agents": {
+                **cfg.agents,
+                "agy": cfg.agents["agy"].model_copy(
+                    update={"model": "gemini-4-carbon-low", "effort": "low"}
+                ),
+            }
+        }
+    )
+    save_config(rika_dir, cfg)
+
+    db = Database(repo / ".rika" / "state.sqlite")
+    db.set_agent_health(
+        "agy",
+        "READY",
+        reported_model="gemini-4-carbon-high",
+        configured_model="gemini-4-carbon-low",
+        configured_effort="low",
+    )
+
+    server = McpStdioServer(pinned_repo=repo, nested=False)
+    init_raw = server.handle_line(
+        b'{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}\n'
+    )
+    assert init_raw is not None
+    init_resp = json.loads(init_raw.decode("utf-8"))
+    instructions = init_resp["result"]["instructions"]
+    assert "Rika orchestration domain inspector" in instructions
+    assert "domain content" in instructions
+    assert "room" not in instructions.lower()
+
+    list_raw = server.handle_line(b'{"jsonrpc":"2.0","id":2,"method":"tools/list"}\n')
+    assert list_raw is not None
+    tools = json.loads(list_raw.decode("utf-8"))["result"]["tools"]
+    assert [t["name"] for t in tools] == [
+        "rika_status",
+        "rika_hot_context",
+        "rika_get_delta",
+        "rika_get_artifact",
+        "rika_get_worktree_diff",
+    ]
+    for tool in tools:
+        assert "room" not in tool["description"].lower(), tool["name"]
+        assert "domain data" in tool["description"], tool["name"]
+    tools_by_name = {t["name"]: t for t in tools}
+    assert "Rika domain status" in tools_by_name["rika_status"]["description"]
+    assert "Rika domain status" in tools_by_name["rika_hot_context"]["description"]
+
+    for req_id, tool_name in ((3, "rika_status"), (4, "rika_hot_context")):
+        call_raw = server.handle_line(
+            json.dumps(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "method": "tools/call",
+                    "params": {"name": tool_name},
+                }
+            ).encode("utf-8")
+            + b"\n"
+        )
+        assert call_raw is not None
+        payload = json.loads(call_raw.decode("utf-8"))["result"]["structuredContent"]
+        assert "room" in payload
+        agents = {a["name"]: a for a in payload["agents"]}
+        agy = agents["agy"]
+        assert agy["configured_model"] == "gemini-4-carbon-low"
+        assert agy["configured_effort"] == "low"
+        assert agy["reported_model"] == "gemini-4-carbon-high"
+        assert agy["configurable"] is True
+        assert agy["effort_options"] == ["none", "low", "medium", "high", "xhigh", "max"]
+        codex = agents["codex"]
+        assert codex["configured_model"] is None
+        assert codex["configured_effort"] is None
+        assert codex["reported_model"] is None
+        assert codex["configurable"] is True
+        assert "minimal" in codex["effort_options"]
+

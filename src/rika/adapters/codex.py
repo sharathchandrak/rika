@@ -6,7 +6,14 @@ import json
 from pathlib import Path
 from typing import Literal
 
-from rika.adapters.base import CliAdapterBase, ParsedTurnOutcome, TurnOutputParser
+from rika.adapters.base import (
+    AgentDiscoveryResult,
+    CliAdapterBase,
+    ModelOption,
+    ParsedTurnOutcome,
+    TurnOutputParser,
+    _validate_discovered_model_id,
+)
 from rika.blackboard import redact_secrets
 from rika.proc import RunOutput
 
@@ -130,6 +137,13 @@ class CodexAdapter(CliAdapterBase):
         del timeout_sec
         raw_out = staging_dir / f"{self.agent_name}_raw.md"
         sandbox_mode = "read-only" if mode == "READ_ONLY" else "workspace-write"
+        extra_flags: list[str] = []
+        if self.profile.model:
+            extra_flags.extend(["-m", self.profile.model])
+        if self.profile.effort:
+            extra_flags.extend(
+                ["--config", f'model_reasoning_effort="{self.profile.effort}"']
+            )
         if session_id:
             return [
                 *prefix,
@@ -144,6 +158,7 @@ class CodexAdapter(CliAdapterBase):
                 "--json",
                 "-o",
                 str(raw_out),
+                *extra_flags,
                 "-",
             ]
         return [
@@ -165,8 +180,62 @@ class CodexAdapter(CliAdapterBase):
             "--json",
             "-o",
             str(raw_out),
+            *extra_flags,
             "-",
         ]
+
+    async def _probe_codex_default_model(
+        self, prefix: list[str]
+    ) -> tuple[bool, str | None, str]:
+        try:
+            out = await self._run_probe([*prefix, "doctor", "--json"])
+        except OSError as exc:
+            return (False, None, redact_secrets(str(exc))[:200])
+
+        if out.timed_out or out.exit_code != 0:
+            detail_src = out.stderr.strip() or out.stdout.strip() or (
+                "doctor probe timed out"
+                if out.timed_out
+                else f"doctor probe failed (exit={out.exit_code})"
+            )
+            return (False, None, redact_secrets(detail_src)[:200])
+
+        try:
+            data = json.loads(out.stdout)
+        except json.JSONDecodeError as exc:
+            return (False, None, redact_secrets(f"invalid doctor JSON: {exc}")[:200])
+
+        if not isinstance(data, dict):
+            return (False, None, "invalid doctor JSON payload")
+
+        checks = data.get("checks")
+        config_load = checks.get("config.load") if isinstance(checks, dict) else None
+        details = config_load.get("details") if isinstance(config_load, dict) else None
+        raw_model = details.get("model") if isinstance(details, dict) else None
+        model_id = _validate_discovered_model_id(raw_model)
+        return (True, model_id, "")
+
+    async def detect_default_model(self, prefix: list[str]) -> str | None:
+        _, model_id, _ = await self._probe_codex_default_model(prefix)
+        return model_id
+
+    async def _discover_models_with_prefix(
+        self, prefix: list[str]
+    ) -> AgentDiscoveryResult:
+        available, default_model, detail = await self._probe_codex_default_model(prefix)
+        models = (
+            [ModelOption(id=default_model, label=f"{default_model} (CLI default)")]
+            if default_model
+            else []
+        )
+        return AgentDiscoveryResult(
+            agent_name=self.agent_name,
+            adapter=self.profile.adapter,
+            available=available,
+            default_model=default_model,
+            models=models,
+            detail=detail,
+        )
 
     def new_turn_parser(self, staging_dir: Path) -> TurnOutputParser:
         return _CodexTurnParser(staging_dir / f"{self.agent_name}_raw.md")

@@ -1383,3 +1383,570 @@ def test_ui_stream_once_handles_query_error_cleanly(
     assert "error" in payload and payload["error"]
     assert "TOP SECRET" not in resp.text
 
+
+def test_update_agent_endpoint_validation_auth_csrf_lease_and_persistence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_cache_env(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    init_blackboard(repo)
+    rika_dir = repo / ".rika"
+    cfg_path = rika_dir / "config.toml"
+    original_toml = cfg_path.read_text(encoding="utf-8") + "\n# keep-this-comment\n"
+    atomic_write_text(cfg_path, original_toml)
+
+    db = Database(rika_dir / "state.sqlite")
+    lease = db.acquire_lease("test", os.getpid(), get_process_create_time(os.getpid()))
+    try:
+        db.set_agent_health(
+            "agy",
+            "READY",
+            reported_model="gemini-old",
+            configured_model="",
+            configured_effort="",
+            lease_token=lease,
+        )
+        db.upsert_session(
+            "agy",
+            cli_session_id="sess-1",
+            last_seen_seq=0,
+            turn_count=2,
+            decisions_rev=0,
+            cwd=str(repo),
+            last_turn_status="OK",
+            last_turn_at="2026-12-15T00:00:00Z",
+            lease_token=lease,
+        )
+    finally:
+        db.release_lease(lease)
+
+    from rika.config import load_config
+    from rika.ui_server import create_ui_app
+
+    app, launch_token, bearer_token = create_ui_app(repo, bound_port=43220)
+    base_url = "http://127.0.0.1:43220"
+    bearer_hdr = {"Authorization": f"Bearer {bearer_token}"}
+
+    # 1) Unauthenticated rejected -> 401.
+    unauth = _asgi_request(
+        app,
+        "POST",
+        "/api/agents/agy",
+        base_url=base_url,
+        json_body={"enabled": False},
+    )
+    assert unauth.status_code == 401
+    _assert_security_headers(unauth.headers)
+
+    # 2) Cookie auth without matching Origin + Sec-Fetch-Site rejected -> 403.
+    auth_resp = _asgi_request(app, "GET", f"/auth?token={launch_token}", base_url=base_url)
+    assert auth_resp.status_code == 303
+    session_cookie = auth_resp.cookies.get("rika_session")
+    assert session_cookie
+
+    cross_origin = _asgi_request(
+        app,
+        "POST",
+        "/api/agents/agy",
+        base_url=base_url,
+        headers={"Origin": "http://evil.example:43220", "Sec-Fetch-Site": "same-origin"},
+        cookies={"rika_session": session_cookie},
+        json_body={"enabled": False},
+    )
+    assert cross_origin.status_code == 403
+    _assert_security_headers(cross_origin.headers)
+
+    # 3) Empty {}, explicit "enabled": null, extra keys, non-bool enabled, bad agent name, bad model/effort -> 400.
+    for target, body in (
+        ("/api/agents/agy", {}),
+        ("/api/agents/agy", {"enabled": None}),
+        ("/api/agents/agy", {"enabled": "false"}),
+        ("/api/agents/agy", {"enabled": True, "unexpected": 1}),
+        ("/api/agents/agy", {"model": "../escape"}),
+        ("/api/agents/agy", {"effort": "minimal"}),
+        ("/api/agents/bad.name", {"enabled": False}),
+    ):
+        resp = _asgi_request(
+            app,
+            "POST",
+            target,
+            base_url=base_url,
+            headers=bearer_hdr,
+            json_body=body,
+        )
+        assert resp.status_code == 400, f"Expected 400 for {target} {body!r}, got {resp.status_code}: {resp.text}"
+        _assert_security_headers(resp.headers)
+
+    # 4) Unknown agent -> 404 with unquoted KeyError message.
+    unknown_resp = _asgi_request(
+        app,
+        "POST",
+        "/api/agents/unknown_agent",
+        base_url=base_url,
+        headers=bearer_hdr,
+        json_body={"enabled": False},
+    )
+    assert unknown_resp.status_code == 404
+    err_msg = unknown_resp.json()["error"]
+    assert err_msg == "Unknown agent 'unknown_agent' in configuration"
+    assert not err_msg.startswith('"')
+    _assert_security_headers(unknown_resp.headers)
+
+    # 5) No-op save preserves comments in .rika/config.toml.
+    noop_resp = _asgi_request(
+        app,
+        "POST",
+        "/api/agents/agy",
+        base_url=base_url,
+        headers=bearer_hdr,
+        json_body={"enabled": True},
+    )
+    assert noop_resp.status_code == 200
+    assert noop_resp.json() == {
+        "agent_name": "agy",
+        "adapter": "agy",
+        "enabled": True,
+        "configured_model": None,
+        "configured_effort": None,
+        "session_archived": False,
+    }
+    assert "# keep-this-comment" in cfg_path.read_text(encoding="utf-8")
+
+    # 6) Held lease -> 409.
+    held = db.acquire_lease("cli", os.getpid(), get_process_create_time(os.getpid()))
+    try:
+        conflict_resp = _asgi_request(
+            app,
+            "POST",
+            "/api/agents/agy",
+            base_url=base_url,
+            headers=bearer_hdr,
+            json_body={"model": "gemini-3-pro"},
+        )
+        assert conflict_resp.status_code == 409
+        _assert_security_headers(conflict_resp.headers)
+    finally:
+        db.release_lease(held)
+
+    # 7) Valid 200 save via cookie + CSRF archives session, clears reported_model, persists TOML.
+    save_resp = _asgi_request(
+        app,
+        "POST",
+        "/api/agents/agy",
+        base_url=base_url,
+        headers={
+            "Origin": "http://127.0.0.1:43220",
+            "Sec-Fetch-Site": "same-origin",
+        },
+        cookies={"rika_session": session_cookie},
+        json_body={"enabled": False, "model": "gemini-3-pro", "effort": "high"},
+    )
+    assert save_resp.status_code == 200
+    _assert_security_headers(save_resp.headers)
+    assert save_resp.json() == {
+        "agent_name": "agy",
+        "adapter": "agy",
+        "enabled": False,
+        "configured_model": "gemini-3-pro",
+        "configured_effort": "high",
+        "session_archived": True,
+    }
+    assert db.get_active_session("agy") is None
+    health = db.get_agent_health("agy")
+    assert health is not None and health["reported_model"] is None
+    saved_cfg = load_config(rika_dir)
+    assert saved_cfg.agents["agy"].enabled is False
+    assert saved_cfg.agents["agy"].model == "gemini-3-pro"
+    assert saved_cfg.agents["agy"].effort == "high"
+
+
+def test_update_agent_rejects_symlinked_config_with_403(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_cache_env(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    init_blackboard(repo)
+    cfg_path = repo / ".rika" / "config.toml"
+    cfg_path.unlink()
+    dangling_target = tmp_path / "missing_outside_config.toml"
+    try:
+        os.symlink(dangling_target, cfg_path)
+    except (OSError, NotImplementedError):
+        pytest.skip("OS does not allow symlink creation")
+
+    from rika.ui_server import create_ui_app
+
+    app, _, bearer_token = create_ui_app(repo, bound_port=43221)
+    resp = _asgi_request(
+        app,
+        "POST",
+        "/api/agents/agy",
+        base_url="http://127.0.0.1:43221",
+        headers={"Authorization": f"Bearer {bearer_token}"},
+        json_body={"model": "gemini-3-pro"},
+    )
+    assert resp.status_code == 403
+    _assert_security_headers(resp.headers)
+
+
+def test_discover_models_cache_survives_agent_save_and_cache_only_is_lock_free(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_cache_env(tmp_path, monkeypatch)
+    import rika.settings as settings
+    from rika.config import load_config
+    from rika.ui_server import create_ui_app
+
+    base_url = "http://127.0.0.1:43222"
+
+    # 1) Uninitialized repo returns 404 even for cache_only: true.
+    uninit_repo = tmp_path / "uninit_repo"
+    uninit_repo.mkdir()
+    uninit_app, _, uninit_bearer = create_ui_app(uninit_repo, bound_port=43222)
+    uninit_resp = _asgi_request(
+        uninit_app,
+        "POST",
+        "/api/models/discover",
+        base_url=base_url,
+        headers={"Authorization": f"Bearer {uninit_bearer}"},
+        json_body={"cache_only": True},
+    )
+    assert uninit_resp.status_code == 404
+    _assert_security_headers(uninit_resp.headers)
+
+    # 2) Symlinked .rika directory returns 403 even for cache_only: true.
+    sym_repo = tmp_path / "sym_repo"
+    sym_repo.mkdir()
+    outside_rika = tmp_path / "outside_rika"
+    outside_rika.mkdir()
+    try:
+        os.symlink(outside_rika, sym_repo / ".rika", target_is_directory=True)
+        sym_created = True
+    except (OSError, NotImplementedError):
+        sym_created = False
+
+    if sym_created:
+        sym_app, _, sym_bearer = create_ui_app(sym_repo, bound_port=43222)
+        sym_resp = _asgi_request(
+            sym_app,
+            "POST",
+            "/api/models/discover",
+            base_url=base_url,
+            headers={"Authorization": f"Bearer {sym_bearer}"},
+            json_body={"cache_only": True},
+        )
+        assert sym_resp.status_code == 403
+        _assert_security_headers(sym_resp.headers)
+
+    # 3) Valid initialized repo.
+    repo = tmp_path / "repo"
+    init_blackboard(repo)
+    app, _, bearer_token = create_ui_app(repo, bound_port=43222)
+    bearer_hdr = {"Authorization": f"Bearer {bearer_token}"}
+
+    # refresh=True and cache_only=True together -> 400.
+    bad_combo = _asgi_request(
+        app,
+        "POST",
+        "/api/models/discover",
+        base_url=base_url,
+        headers=bearer_hdr,
+        json_body={"refresh": True, "cache_only": True},
+    )
+    assert bad_combo.status_code == 400
+    _assert_security_headers(bad_combo.headers)
+
+    probe_calls = 0
+
+    async def _initial_probe(repo_root: Path) -> tuple[Any, dict[str, Any]]:
+        nonlocal probe_calls
+        probe_calls += 1
+        cfg = load_config(repo_root / ".rika")
+        fp = settings.compute_discovery_fingerprint(cfg)
+        return fp, {
+            "discovered_at": "2026-12-15T01:00:00Z",
+            "agents": {
+                "agy": {
+                    "agent_name": "agy",
+                    "adapter": "agy",
+                    "available": True,
+                    "default_model": "gemini-default",
+                    "models": [{"id": "gemini-3-pro", "label": "Gemini 3 Pro"}],
+                    "detail": "",
+                }
+            },
+        }
+
+    monkeypatch.setattr(settings, "discover_domain_models", _initial_probe)
+
+    # Initial cache_only: true -> empty cache miss with 0 subprocess probes.
+    miss_resp = _asgi_request(
+        app,
+        "POST",
+        "/api/models/discover",
+        base_url=base_url,
+        headers=bearer_hdr,
+        json_body={"cache_only": True},
+    )
+    assert miss_resp.status_code == 200
+    assert miss_resp.json() == {"cached": False, "discovered_at": None, "agents": None}
+    assert probe_calls == 0
+
+    # refresh: true populates cache and returns cached: false.
+    refresh_resp = _asgi_request(
+        app,
+        "POST",
+        "/api/models/discover",
+        base_url=base_url,
+        headers=bearer_hdr,
+        json_body={"refresh": True},
+    )
+    assert refresh_resp.status_code == 200
+    refresh_data = refresh_resp.json()
+    assert refresh_data["cached"] is False
+    assert refresh_data["discovered_at"] == "2026-12-15T01:00:00Z"
+    assert refresh_data["agents"]["agy"]["default_model"] == "gemini-default"
+    assert probe_calls == 1
+
+    # Saving model/effort/enabled keeps (name, adapter, binary) fingerprint unchanged -> cache_only: true still hits!
+    save_resp = _asgi_request(
+        app,
+        "POST",
+        "/api/agents/agy",
+        base_url=base_url,
+        headers=bearer_hdr,
+        json_body={"model": "gemini-3-pro", "effort": "high", "enabled": False},
+    )
+    assert save_resp.status_code == 200
+
+    hit_resp = _asgi_request(
+        app,
+        "POST",
+        "/api/models/discover",
+        base_url=base_url,
+        headers=bearer_hdr,
+        json_body={"cache_only": True},
+    )
+    assert hit_resp.status_code == 200
+    hit_data = hit_resp.json()
+    assert hit_data["cached"] is True
+    assert hit_data["discovered_at"] == "2026-12-15T01:00:00Z"
+    assert hit_data["agents"]["agy"]["default_model"] == "gemini-default"
+    assert probe_calls == 1
+
+    # Warm-cache hits via {} and {"refresh": False} also avoid re-probing.
+    for warm_body in ({}, {"refresh": False}):
+        warm_resp = _asgi_request(
+            app,
+            "POST",
+            "/api/models/discover",
+            base_url=base_url,
+            headers=bearer_hdr,
+            json_body=warm_body,
+        )
+        assert warm_resp.status_code == 200
+        warm_data = warm_resp.json()
+        assert warm_data["cached"] is True
+        assert warm_data["discovered_at"] == "2026-12-15T01:00:00Z"
+        assert warm_data["agents"]["agy"]["default_model"] == "gemini-default"
+    assert probe_calls == 1
+
+    # Concurrent cache_only: true does not block behind active probe, and binary mutation triggers TOCTOU guard.
+    async def _run_concurrent_and_toctou() -> None:
+        probe_entered = anyio.Event()
+        release_probe = anyio.Event()
+
+        async def _blocking_probe(repo_root: Path) -> tuple[Any, dict[str, Any]]:
+            nonlocal probe_calls
+            probe_calls += 1
+            cfg = load_config(repo_root / ".rika")
+            fp = settings.compute_discovery_fingerprint(cfg)
+            probe_entered.set()
+            await release_probe.wait()
+            return fp, {
+                "discovered_at": "2026-12-15T02:00:00Z",
+                "agents": {
+                    "agy": {
+                        "agent_name": "agy",
+                        "adapter": "agy",
+                        "available": True,
+                        "default_model": "stale-probed-model",
+                        "models": [],
+                        "detail": "",
+                    }
+                },
+            }
+
+        monkeypatch.setattr(settings, "discover_domain_models", _blocking_probe)
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url=base_url,
+            headers=bearer_hdr,
+            trust_env=False,
+        ) as client:
+            refresh_result: dict[str, Any] = {}
+
+            async def _do_refresh() -> None:
+                resp = await client.post("/api/models/discover", json={"refresh": True})
+                refresh_result["status"] = resp.status_code
+                refresh_result["body"] = resp.json()
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(_do_refresh)
+                await probe_entered.wait()
+
+                # cache_only: true returns immediately while discovery_lock is held.
+                with anyio.fail_after(1.0):
+                    concurrent_cache = await client.post(
+                        "/api/models/discover", json={"cache_only": True}
+                    )
+                assert concurrent_cache.status_code == 200
+                assert concurrent_cache.json()["cached"] is True
+                assert (
+                    concurrent_cache.json()["agents"]["agy"]["default_model"]
+                    == "gemini-default"
+                )
+
+                # Mutate binary in config.toml before releasing the suspended probe.
+                cfg_path = repo / ".rika" / "config.toml"
+                cfg_text = cfg_path.read_text(encoding="utf-8")
+                cfg_path.write_text(
+                    cfg_text.replace('binary = ""', 'binary = "custom-agy-v2"', 1),
+                    encoding="utf-8",
+                )
+                release_probe.set()
+
+            assert refresh_result["status"] == 200
+            assert refresh_result["body"]["cached"] is False
+            assert (
+                refresh_result["body"]["agents"]["agy"]["default_model"]
+                == "stale-probed-model"
+            )
+
+            # Because fp_probed != fp_after, stale discovery was NOT cached and fingerprint changed.
+            after_toctou = await client.post(
+                "/api/models/discover", json={"cache_only": True}
+            )
+            assert after_toctou.status_code == 200
+            assert after_toctou.json() == {
+                "cached": False,
+                "discovered_at": None,
+                "agents": None,
+            }
+
+    anyio.run(_run_concurrent_and_toctou)
+
+
+def test_serve_ui_domain_uninit_message(tmp_path: Path) -> None:
+    from rika.ui_server import UiServerError, serve_ui
+
+    empty_dir = tmp_path / "uninit"
+    empty_dir.mkdir()
+    with pytest.raises(UiServerError, match="Rika domain is not initialized") as exc_info:
+        serve_ui(empty_dir)
+    assert "not initialized" in str(exc_info.value)
+
+    import contextlib
+
+    bad_state_repo = tmp_path / "bad_state"
+    init_blackboard(bad_state_repo)
+    db_path = bad_state_repo / ".rika" / "state.sqlite"
+    with contextlib.closing(sqlite3.connect(db_path)) as conn:
+        with conn:
+            conn.execute("DELETE FROM rooms")
+    with pytest.raises(UiServerError, match="Failed to prepare Rika domain state"):
+        serve_ui(bad_state_repo)
+
+
+def test_unified_error_mapping_precedence() -> None:
+    import tomllib
+
+    from pydantic import BaseModel, ValidationError
+
+    from rika.bakeoff import BakeoffError
+    from rika.cleanliness import CleanlinessError
+    from rika.db import PhaseTransitionError
+    from rika.fs_safety import SymlinkEscapeError
+    from rika.lock import LockError
+    from rika.orchestrator import OrchestrationError
+    from rika.queries import (
+        ArtifactNotFoundError,
+        ForbiddenPathError,
+        InvalidQueryParamError,
+        RepoScopeError,
+        RoomNotInitializedError,
+    )
+    from rika.ui_server import _error_message_for_exception, _error_status_for_exception
+
+    class _Dummy(BaseModel):
+        x: int
+
+    try:
+        _Dummy.model_validate({"x": "bad"})
+    except ValidationError as exc:
+        val_err = exc
+
+    try:
+        tomllib.loads("invalid = [")
+    except tomllib.TOMLDecodeError as exc:
+        toml_err = exc
+
+    try:
+        raise LeaseError("held")
+    except LeaseError as le:
+        try:
+            raise OrchestrationError("wrapped lease") from le
+        except OrchestrationError as wrapped:
+            wrapped_lease = wrapped
+
+    try:
+        raise SymlinkEscapeError("escape")
+    except SymlinkEscapeError as se:
+        try:
+            raise OSError("wrapped symlink") from se
+        except OSError as wrapped:
+            wrapped_symlink = wrapped
+
+    # 1. LeaseError or __cause__ -> 409 (before OrchestrationError/LockError/BakeoffError)
+    assert _error_status_for_exception(LeaseError("direct")) == 409
+    assert _error_status_for_exception(wrapped_lease) == 409
+
+    # 2. ForbiddenPathError / SymlinkEscapeError or __cause__ -> 403 (before OSError)
+    assert _error_status_for_exception(ForbiddenPathError("forbidden")) == 403
+    assert _error_status_for_exception(SymlinkEscapeError("symlink")) == 403
+    assert _error_status_for_exception(wrapped_symlink) == 403
+
+    # 3. RoomNotInitializedError / ArtifactNotFoundError / FileNotFoundError / KeyError -> 404 (before OSError/LookupError)
+    assert _error_status_for_exception(RoomNotInitializedError("uninit")) == 404
+    assert _error_status_for_exception(ArtifactNotFoundError("missing")) == 404
+    assert _error_status_for_exception(FileNotFoundError("no file")) == 404
+    assert _error_status_for_exception(KeyError("missing_key")) == 404
+
+    # 4. Validation / query / value / TOML / LookupError / domain errors -> 400
+    for exc in (
+        val_err,
+        InvalidQueryParamError("bad param"),
+        RepoScopeError("bad scope"),
+        ValueError("bad val"),
+        toml_err,
+        IndexError("lookup"),
+        LockError("lock"),
+        OrchestrationError("orch"),
+        BakeoffError("bakeoff"),
+        CleanlinessError("dirty"),
+        PhaseTransitionError("phase"),
+    ):
+        assert _error_status_for_exception(exc) == 400
+
+    # 5. sqlite3.Error / OSError -> 500
+    assert _error_status_for_exception(sqlite3.OperationalError("db")) == 500
+    assert _error_status_for_exception(PermissionError("os")) == 500
+
+    # KeyError unwrapping
+    assert _error_message_for_exception(KeyError("Unknown agent 'x'")) == "Unknown agent 'x'"
+    assert _error_message_for_exception(KeyError("a", "b")) == "('a', 'b')"
+    assert _error_message_for_exception(ValueError("plain")) == "plain"
+
+
+

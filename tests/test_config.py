@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import sys
 from pathlib import Path
 
@@ -235,3 +236,112 @@ def test_agent_profile_names_reject_traversal_and_reserved_rika() -> None:
     for bad_name in ("../../evil", "bad name", "", "rika", "RIKA", "a/b"):
         with pytest.raises(ValidationError):
             RikaConfig(agents={bad_name: AgentProfileConfig(adapter="codex")})
+
+
+def test_wave5_config_defaults_and_model_effort_validation(tmp_path: Path) -> None:
+    cfg = RikaConfig()
+    assert cfg.room.smoke_timeout_sec == 90
+    with pytest.raises(ValidationError):
+        RikaConfig(room={"smoke_timeout_sec": 0})
+
+    ok_agent = AgentProfileConfig(
+        adapter="claude",
+        model="  anthropic/claude-opus-4-6  ",
+        effort="  HIGH ",
+    )
+    assert ok_agent.model == "anthropic/claude-opus-4-6"
+    assert ok_agent.effort == "high"
+    assert AgentProfileConfig(adapter="codex", effort="minimal").effort == "minimal"
+    assert AgentProfileConfig(adapter="unknown_cli", effort="").effort == ""
+
+    for bad_model in ("/abs/model", "bad\\model", "a..b", "-flag", "has space", "line\n", "a" * 129):
+        with pytest.raises(ValidationError):
+            AgentProfileConfig(adapter="agy", model=bad_model)
+
+    for bad_adapter, bad_effort in (("agy", "minimal"), ("claude", "minimal"), ("claude", "none"), ("unknown_cli", "low")):
+        with pytest.raises(ValidationError):
+            AgentProfileConfig(adapter=bad_adapter, effort=bad_effort)
+
+    # Control characters rejected BEFORE .strip()
+    for ctrl_val in ("\tclaude", "claude\n", "claude\r", "claude\x00", "claude\x7f"):
+        with pytest.raises(ValidationError):
+            AgentProfileConfig(adapter="claude", model=ctrl_val)
+    for ctrl_effort in ("\thigh", "high\n", "high\r", "high\x00", "high\x7f"):
+        with pytest.raises(ValidationError):
+            AgentProfileConfig(adapter="claude", effort=ctrl_effort)
+
+    # Legacy config without Wave 5 fields still loads cleanly with defaults.
+    legacy_dir = tmp_path / ".rika"
+    legacy_dir.mkdir()
+    (legacy_dir / "config.toml").write_text("[room]\nmin_quorum = 3\n", encoding="utf-8")
+    loaded = load_config(legacy_dir)
+    assert loaded.room.min_quorum == 3
+    assert loaded.room.smoke_timeout_sec == 90
+    assert loaded.agents["agy"].model == "" and loaded.agents["agy"].effort == ""
+
+
+def test_save_config_load_config_roundtrip_non_default_wave5_fields(tmp_path: Path) -> None:
+    from rika.config import save_config
+
+    rika_dir = tmp_path / ".rika"
+    cfg = RikaConfig(
+        room={"smoke_timeout_sec": 150},
+        agents={
+            "agy": AgentProfileConfig(
+                adapter="agy",
+                enabled=True,
+                model="gemini-4-carbon-low",
+                effort="low",
+            ),
+            "codex": AgentProfileConfig(
+                adapter="codex",
+                enabled=True,
+                model="gpt-6.3-astra",
+                effort="minimal",
+            ),
+            "claude": AgentProfileConfig(
+                adapter="claude",
+                enabled=False,
+                model="opus",
+                effort="xhigh",
+            ),
+        },
+    )
+    cfg_path = save_config(rika_dir, cfg)
+    assert cfg_path == rika_dir / "config.toml"
+
+    loaded = load_config(rika_dir)
+    assert loaded == cfg
+    assert loaded.room.smoke_timeout_sec == 150
+    assert loaded.agents["agy"].model == "gemini-4-carbon-low"
+    assert loaded.agents["agy"].effort == "low"
+    assert loaded.agents["codex"].model == "gpt-6.3-astra"
+    assert loaded.agents["codex"].effort == "minimal"
+    assert loaded.agents["claude"].enabled is False
+    assert loaded.agents["claude"].model == "opus"
+    assert loaded.agents["claude"].effort == "xhigh"
+
+
+def test_save_config_rejects_dangling_symlink_and_symlink_dir(tmp_path: Path) -> None:
+    from rika.config import save_config
+    from rika.fs_safety import SymlinkEscapeError
+
+    fresh_dir = tmp_path / "fresh" / ".rika"
+    written = save_config(fresh_dir, RikaConfig())
+    assert written == fresh_dir / "config.toml" and written.is_file()
+
+    # Dangling symlink at config.toml rejected even before file creation.
+    dangling_dir = tmp_path / "dangling" / ".rika"
+    dangling_dir.mkdir(parents=True)
+    try:
+        os.symlink(tmp_path / "outside.toml", dangling_dir / "config.toml")
+    except OSError:
+        pytest.skip("symlinks unavailable on this Windows configuration")
+    with pytest.raises(SymlinkEscapeError):
+        save_config(dangling_dir, RikaConfig())
+
+    sym_dir = tmp_path / "sym" / ".rika"
+    sym_dir.parent.mkdir(parents=True)
+    os.symlink(dangling_dir, sym_dir, target_is_directory=True)
+    with pytest.raises(SymlinkEscapeError):
+        save_config(sym_dir, RikaConfig())

@@ -1,7 +1,7 @@
 # Adapter Verification Notes — Project Rika
 
 **Verified On:** Windows 11 (`PowerShell 5.1`, `Python 3.14.3`, `uv 0.9.30`, `git 2.56.1.windows.2`)  
-**Scope:** Live non-mutating capability spike, Python 3.14.3 wheel check, Win32 Job Object process-tree verification (Wave 0), live `READ_ONLY` dogfood fix (Wave 2), bounded `WORKTREE_WRITE` git worktree spikes (Wave 3), and live `--help` MCP-suppression flag audit (Wave 4).
+**Scope:** Live non-mutating capability spike, Python 3.14.3 wheel check, Win32 Job Object process-tree verification (Wave 0), live `READ_ONLY` dogfood fix (Wave 2), bounded `WORKTREE_WRITE` git worktree spikes (Wave 3), live `--help` MCP-suppression flag audit (Wave 4), and Wave 5 live model/effort flag & discovery verification (`2026-12-15`).
 
 ---
 
@@ -27,7 +27,7 @@ Verified via `C:\Python314\python.exe` `ctypes` spike spawning `cmd.exe /c pytho
 
 ## 2. Verified CLI Matrix (`agy`, `codex`, `claude`)
 
-### `agy` (`agy.exe` `1.5.30`)
+### `agy` (`agy.exe` `1.5.31`, originally verified on `1.5.30`)
 - **Discovery:** Not on `$env:PATH`. Installed at `C:\Users\admin\.gemini\bin\agy.exe`. Discovery order: `config.toml` override -> `shutil.which("agy")` -> `%USERPROFILE%\.gemini\bin\agy.exe` (Windows) / `~/.local/bin/agy` (POSIX).
 - **Auth Check (0-token):** `agy.exe usage --json`
   - **Verified Live:** Exit `0`, JSON envelope `{"status":"SUCCESS", "command":{"name":"usage","data":{"groups":[...]}}}` with per-group `remaining_fraction` and `reset_time`.
@@ -35,11 +35,20 @@ Verified via `C:\Python314\python.exe` `ctypes` spike spawning `cmd.exe /c pytho
   - `--print` (`-p`) requires an explicit string value (`--print=""`) and **ignores `stdin` under default `--input-format text`**, returning `EXIT=1` (`"error": "Error: empty prompt..."`).
   - **Verified Working Invocation:**
     `agy.exe --print="" --input-format stream-json --output-format stream-json --mode plan --sandbox --print-timeout <sec>s`
-    (with `-r <conversation_id>` when resuming).
+    (with `-r <conversation_id>` when resuming, plus optional `--model <MODEL>` and `--effort <LEVEL>`).
   - **Critical Flag Interaction:** **Never** combine `--mode plan` with `--disable-slash-commands`. Live spike proved `--disable-slash-commands` emits `stderr`: `warning: --mode plan has no effect while slash command expansion is disabled.`
   - **`stdin` Payload Format:** UTF-8 **without BOM** NDJSON line:
     `{"event": "user", "message": {"role": "user", "content": "<prompt>"}}\n`
     (Sending `"type": "user"` instead of `"event": "user"`, or omitting `"message"`, returns `EXIT=1` with `"stream input message is missing the \"event\" field"`).
+- **Model & Effort Flags + Discovery (Verified Live in Wave 5 on `agy.exe 1.5.31`):**
+  - `--help` flags:
+    - `--model <MODEL>` — Model for the current CLI session.
+    - `--effort <LEVEL>` — Reasoning effort for the current CLI session (`none|low|medium|high|xhigh|max`).
+  - **Verified Live Turn Behavior:**
+    - Running `--print="" --input-format stream-json --output-format stream-json --mode plan --sandbox --model gemini-4-carbon-low --effort low --print-timeout 90s` exited `0`, `STDERR=""`, `usage.thinking_tokens: 0`, and emitted `"model": "gemini-4-carbon-low"` inside `init` (`event == "init"` -> `init.model`).
+    - When `--model` is omitted (CLI default), `agy 1.5.31` omits `model` from `init`, `step_update`, and `result`.
+    - Warm minimal smoke prompt (`Reply OK only.`) elapsed `19.4s` (`ELAPSED_MS=19440`, `duration_seconds: 11.49`), confirming that `doctor --smoke`'s old hardcoded `30s` timeout is too tight for cold MCP startups; Wave 5 raises default `room.smoke_timeout_sec` to `90s`.
+  - **Zero-Token Model Discovery:** `agy.exe models` outputs `Fetching available models...` followed by tab-separated `<id>\t<label>` lines (20 models verified live, e.g. `gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)`, `gemini-4-carbon-low\tGemini 4 Carbon (Low)`, `claude-opus-5-5-high\tClaude Opus 5.5 (High)`).
 - **Structured Output Events (`--output-format stream-json`):**
   - `{"event": "init", "conversation_id": "<uuid>", "init": {"cwd": ..., "tools": [...], "permission_mode": "request-review"}}`
   - `{"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE"|"DONE", "text_delta": "..."}}`
@@ -55,13 +64,22 @@ Verified via `C:\Python314\python.exe` `ctypes` spike spawning `cmd.exe /c pytho
   - Because global MCP configs remain loaded during child turns, Rika relies on `CliAdapterBase.run_turn()` setting `RIKA_NESTED=1` in the child environment: `rika mcp` detects `RIKA_NESTED=1` and returns a valid empty-tool (`tools: []`) MCP handshake instead of crashing or exposing Rika tools inside child turns.
 
 ### `codex` (`codex-cli 0.177.4`)
-- **Discovery:** Not on `$env:PATH`. Found at `C:\Users\admin\.vscode\extensions\openai.chatgpt-26.1209.41427-win32-x64\bin\windows-x86_64\codex.exe`. Discovery order: `config.toml` override -> `shutil.which("codex")` -> sorted newest match of `%USERPROFILE%\.vscode\extensions\openai.chatgpt-*\bin\windows-x86_64\codex.exe` (and `win32-arm64` / `~/.vscode/extensions` on POSIX).
+- **Discovery:** Present on `$env:PATH` (`C:\Users\admin\AppData\Local\Programs\OpenAI\Codex\bin\codex.exe` as of Wave 5) and in the VS Code extension at `C:\Users\admin\.vscode\extensions\openai.chatgpt-26.1209.41427-win32-x64\bin\windows-x86_64\codex.exe`. Discovery order: `config.toml` override -> `shutil.which("codex")` -> sorted newest match of `%USERPROFILE%\.vscode\extensions\openai.chatgpt-*\bin\windows-x86_64\codex.exe` (and `win32-arm64` / `~/.vscode/extensions` on POSIX).
 - **Auth Check (0-token):** `codex.exe login status`
   - **Verified Live:** Exit `0`, stdout `Logged in using ChatGPT`.
 - **Headless `stdin` Invocation (`READ_ONLY`, Verified Live):**
   - Turn 1: `codex.exe -a never exec -s read-only --config approval_policy="never" --config sandbox_mode="read-only" -C <cwd> --color never --skip-git-repo-check --json -o <staging_out_file> -`
   - Passing `-a never` alone emitted a thread config warning suggesting `--config 'approval_policy="never"'`; including `--config` overrides on both Turn 1 and `exec resume` eliminated all warnings.
   - Prompt passed as UTF-8 (no BOM) via `stdin` (indicated by `-`). Outer `-o <staging_out_file>` wrote final message cleanly even under `-s read-only`.
+- **Model & Effort Flags + Discovery (Verified Live in Wave 5 on `codex-cli 0.177.4`):**
+  - `--help` flags (`codex exec --help` and `codex exec resume --help`):
+    - `-m, --model <MODEL>` — Model the agent should use (supported on both `exec` and `exec resume`).
+    - `--config model_reasoning_effort="<LEVEL>"` (alias `-c`) — Reasoning effort override (supported on both `exec` and `exec resume`).
+  - **Verified Live Turn Behavior:**
+    - Running `codex exec --json -m gpt-6.3-astra --config 'model_reasoning_effort="low"'` exited `0`, `STDERR=""`, `usage.reasoning_output_tokens: 0`.
+    - Passing an invalid effort value returned live API validation enumerating the exact supported values: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`.
+    - Confirmed `codex exec --json` does **not** emit a `model` field in `thread.started`, `turn.started`, `item.completed`, or `turn.completed` even when `-m` is passed.
+  - **Zero-Token Default Model Discovery:** `codex doctor --json` emits a machine-readable report containing `checks["config.load"]["details"]["model"]` (`"gpt-6.3-astra"` on this host, 0 tokens).
 - **Structured Output Events (`--json` JSONL):**
   - `{"type": "thread.started", "thread_id": "<uuid>"}` (captures `cli_session_id`)
   - `{"type": "item.completed", "item": {"id": "...", "type": "agent_message", "text": "...", "phase": "final_answer"}}`
@@ -77,10 +95,14 @@ Verified via `C:\Python314\python.exe` `ctypes` spike spawning `cmd.exe /c pytho
   - `codex.exe` (`codex-cli 0.177.4`) exposes **no** `--strict-mcp-config` or `--no-mcp` flag (`mcp` is a top-level management subcommand).
   - `codex exec --help` and `codex exec resume --help` expose `--ignore-user-config` ("Do not load `$CODEX_HOME/config.toml`; auth still uses `CODEX_HOME`"), deprecated `-c, --config <key=value>`, and `--disable <FEATURE>`. Rika intentionally does **not** pass `--ignore-user-config` so user model/provider configuration in `config.toml` stays intact; instead, `RIKA_NESTED=1` triggers `rika mcp`'s empty-tool (`tools: []`) handshake, guaranteeing safe non-crashing child startup even when global MCP configs remain loaded.
 
-### `claude` (`2.1.77 (Claude Code)`)
-- **Discovery & Windows Shim Resolution:** On `$env:PATH` as `C:\Users\admin\AppData\Roaming\npm\claude.cmd` / `claude.ps1`. Inspected `claude.cmd`: delegates via `"%_prog%" "%dp0%\node_modules\@anthropic-ai\claude-code\cli.js" %*`. On Windows, resolve `.cmd` to `[node_exe, "<npm_dir>/node_modules/@anthropic-ai/claude-code/cli.js"]` so `create_subprocess_exec` bypasses `cmd.exe` completely.
+### `claude` (`2.1.346 (Claude Code)`, originally verified on `2.1.77`)
+- **Discovery & Windows Shim Resolution:** Native executable on `$env:PATH` at `C:\Users\admin\.local\bin\claude.exe` (as of Wave 5; earlier npm installs used `claude.cmd` / `claude.ps1` delegating via `"%_prog%" "%dp0%\node_modules\@anthropic-ai\claude-code\cli.js" %*`). Keep `.cmd`/`.ps1` -> `[node_exe, cli_js]` shim resolution in `config.py` for npm-based hosts so `create_subprocess_exec` bypasses `cmd.exe` completely.
 - **Auth Check (0-token):** `claude auth status`
-  - **Verified Live (re-checked in Wave 3):** Exit `0`/`1` (Exit `1` in `2.1.77` Wave 3 re-check), JSON stdout: `{"loggedIn": false, "authMethod": "none", "apiProvider": "firstParty"}`. **Claude Code remains unauthenticated on this machine (`NEEDS_USER_AUTH`).**
+  - **Verified Live (re-checked in Wave 5 on `2.1.346`):** Exit `1`, JSON stdout: `{"loggedIn": false, "authMethod": "none", "apiProvider": "firstParty", ...}`. **Claude Code remains unauthenticated on this machine (`NEEDS_USER_AUTH`, intentionally deferred).**
+- **Model & Effort Flags (Verified in Wave 5 via `claude.exe --help` on `2.1.346`):**
+  - `--model <model>` — Model for the current session; accepts an alias (`'fable'`, `'opus'`, `'sonnet'`) or a model's full name.
+  - `--effort <level>` — Effort level for the current session (`low`, `medium`, `high`, `xhigh`, `max`).
+  - *(Note: Parsing `model` from authenticated Claude Code `result`/`assistant` JSON remains unverified until live `claude auth login` succeeds; `reported_model` stays `None` for `ClaudeAdapter` in Wave 5.)*
 - **Headless Unauthenticated Behavior (Verified Live):**
   - Invoking `claude -p --output-format json --permission-mode dontAsk --tools Read,Glob,Grep --disable-slash-commands --strict-mcp-config` with prompt on `stdin` exited `1` and emitted:
     `{"type": "result", "subtype": "success", "is_error": true, "result": "Not logged in · Please run /login", "session_id": "<uuid>"}`.

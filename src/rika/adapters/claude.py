@@ -6,7 +6,13 @@ import json
 from pathlib import Path
 from typing import Literal
 
-from rika.adapters.base import CliAdapterBase, ParsedTurnOutcome, TurnOutputParser
+from rika.adapters.base import (
+    AgentDiscoveryResult,
+    CliAdapterBase,
+    ModelOption,
+    ParsedTurnOutcome,
+    TurnOutputParser,
+)
 from rika.blackboard import redact_secrets
 from rika.proc import RunOutput
 
@@ -165,7 +171,26 @@ class ClaudeAdapter(CliAdapterBase):
             )
         if session_id:
             argv.extend(["-r", session_id])
+        if self.profile.model:
+            argv.extend(["--model", self.profile.model])
+        if self.profile.effort:
+            argv.extend(["--effort", self.profile.effort])
         return argv
+
+    async def _discover_models_with_prefix(
+        self, prefix: list[str]
+    ) -> AgentDiscoveryResult:
+        del prefix
+        return AgentDiscoveryResult(
+            agent_name=self.agent_name,
+            adapter=self.profile.adapter,
+            available=True,
+            models=[
+                ModelOption(id="sonnet", label="sonnet (Claude alias)"),
+                ModelOption(id="opus", label="opus (Claude alias)"),
+                ModelOption(id="fable", label="fable (Claude alias)"),
+            ],
+        )
 
     def new_turn_parser(self, staging_dir: Path) -> TurnOutputParser:
         del staging_dir

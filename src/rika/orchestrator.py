@@ -98,6 +98,8 @@ class _PreparedTurn:
     prev_turn_count: int
     executable: str
     stream_log_path: Path
+    configured_model: str = ""
+    configured_effort: str = ""
 
 
 def _utc_now() -> datetime:
@@ -151,7 +153,7 @@ def _prepare_council_plan(
                 "use 'rika critique' or 'rika retry'."
             )
         raise OrchestrationError(
-            f"Cannot run 'council' while room is in phase {room['phase']} "
+            f"Cannot run 'council' while domain is in phase {room['phase']} "
             f"(current_round={room['current_round']})."
         )
 
@@ -240,7 +242,7 @@ def _prepare_critique_plan(
     room = db.get_room()
     if room["phase"] not in ("COUNCIL", "CRITIQUE", "LOCKED"):
         raise OrchestrationError(
-            f"Cannot run 'critique' while room is in phase {room['phase']}; "
+            f"Cannot run 'critique' while domain is in phase {room['phase']}; "
             "run 'rika council' first."
         )
 
@@ -306,7 +308,7 @@ def _prepare_retry_plan(
     ):
         raise OrchestrationError(
             f"Cannot retry round {latest_round['round_no']} ({prior_status}) "
-            f"while room is in phase {room['phase']}."
+            f"while domain is in phase {room['phase']}."
         )
 
     round_no = int(latest_round["round_no"])
@@ -592,9 +594,17 @@ def _prepare_agent_turns(
             max_session_turns=cfg.room.max_session_turns,
             force_fresh=force_fresh,
             now_utc=now_utc,
+            current_model=profile.model,
+            current_effort=profile.effort,
         )
 
-        if active_session is not None and not decision.use_resume:
+        archived_drift = db.reconcile_agent_config_drift(
+            name,
+            configured_model=profile.model,
+            configured_effort=profile.effort,
+            lease_token=lease_token,
+        )
+        if active_session is not None and not decision.use_resume and not archived_drift:
             db.archive_session(name, lease_token=lease_token)
 
         if plan.mode == "COUNCIL":
@@ -638,6 +648,8 @@ def _prepare_agent_turns(
                 prev_turn_count=decision.turn_count if decision.use_resume else 0,
                 executable=executable,
                 stream_log_path=stream_log_path,
+                configured_model=profile.model,
+                configured_effort=profile.effort,
             )
         )
 
@@ -725,7 +737,7 @@ async def _abort_on_heartbeat_done(
         raise asyncio.CancelledError()
     hb_exc = heartbeat_task.exception()
     raise OrchestrationError(
-        f"Room lease lost during round execution: {hb_exc}"
+        f"Domain lease lost during round execution: {hb_exc}"
     ) from hb_exc
 
 
@@ -932,9 +944,19 @@ def _persist_non_ok_outcomes(
     failed_results: dict[str, TurnResult],
     skipped_cooldowns: dict[str, str],
     lease_token: str,
+    turns_by_agent: dict[str, _PreparedTurn] | None = None,
 ) -> None:
     now = _utc_now()
     for name, res in failed_results.items():
+        turn = turns_by_agent.get(name) if turns_by_agent is not None else None
+        if turn is not None:
+            configured_model = turn.configured_model
+            configured_effort = turn.configured_effort
+        else:
+            profile = cfg.agents.get(name)
+            configured_model = profile.model if profile is not None else ""
+            configured_effort = profile.effort if profile is not None else ""
+
         if res.status == "RATE_LIMITED":
             cooldown_sec = (
                 res.cooldown_sec
@@ -949,6 +971,10 @@ def _persist_non_ok_outcomes(
                 cooldown_until=cooldown_until,
                 last_error=err_msg,
                 lease_token=lease_token,
+                reported_model=res.reported_model,
+                configured_model=configured_model,
+                configured_effort=configured_effort,
+                clear_on_provenance_mismatch=True,
             )
             db.archive_session(name, lease_token=lease_token)
             db.log_event(
@@ -968,6 +994,10 @@ def _persist_non_ok_outcomes(
                 cooldown_until=None,
                 last_error="TIMEOUT",
                 lease_token=lease_token,
+                reported_model=res.reported_model,
+                configured_model=configured_model,
+                configured_effort=configured_effort,
+                clear_on_provenance_mismatch=True,
             )
             db.archive_session(name, lease_token=lease_token)
             db.log_event(
@@ -987,6 +1017,10 @@ def _persist_non_ok_outcomes(
                 cooldown_until=None,
                 last_error=err_msg,
                 lease_token=lease_token,
+                reported_model=res.reported_model,
+                configured_model=configured_model,
+                configured_effort=configured_effort,
+                clear_on_provenance_mismatch=True,
             )
             db.archive_session(name, lease_token=lease_token)
             db.log_event(
@@ -1067,6 +1101,10 @@ def _record_turn_ok_updates(
             cooldown_until=None,
             last_error=None,
             lease_token=lease_token,
+            reported_model=res.reported_model,
+            configured_model=turn.configured_model,
+            configured_effort=turn.configured_effort,
+            clear_reported_model=not (res.reported_model and res.reported_model.strip()),
         )
         db.log_event(
             plan.round_no,
@@ -1091,6 +1129,8 @@ def _record_turn_ok_updates(
                 last_turn_status="OK",
                 last_turn_at=now_iso,
                 lease_token=lease_token,
+                model=turn.configured_model,
+                effort=turn.configured_effort,
             )
 
 
@@ -1127,6 +1167,7 @@ def _finalize_unmet_round(
         failed_results=failed_results,
         skipped_cooldowns=skipped_cooldowns,
         lease_token=lease_token,
+        turns_by_agent=turns_by_agent,
     )
     fail_status: Literal["FAILED", "QUORUM_NOT_MET"] = (
         "FAILED" if total_succeeded == 0 else "QUORUM_NOT_MET"
@@ -1217,6 +1258,7 @@ def _publish_and_finalize_round(
             failed_results=failed_results,
             skipped_cooldowns=skipped_cooldowns,
             lease_token=lease_token,
+            turns_by_agent=turns_by_agent,
         )
         db.finish_round(
             plan.round_no,
@@ -1296,7 +1338,7 @@ def _publish_and_finalize_round(
             db.assert_lease_held(conn, lease_token)
     except LeaseError as exc:
         raise OrchestrationError(
-            f"Lost room lease before publishing round {plan.round_no}: {exc}"
+            f"Lost domain lease before publishing round {plan.round_no}: {exc}"
         ) from exc
 
     # Atomic publish of artifacts, delta, and MANIFEST.md.
@@ -1351,6 +1393,7 @@ def _publish_and_finalize_round(
         failed_results=failed_results,
         skipped_cooldowns=skipped_cooldowns,
         lease_token=lease_token,
+        turns_by_agent=turns_by_agent,
     )
 
     db.log_event(
@@ -1408,7 +1451,7 @@ def _run_orchestrated_round(
     db_path = rika_dir / "state.sqlite"
     if not db_path.is_file():
         raise OrchestrationError(
-            "Rika room is not initialized (missing .rika/state.sqlite). Run 'rika init' first."
+            "Rika domain is not initialized (missing .rika/state.sqlite). Run 'rika init' first."
         )
 
     db = Database(db_path)
@@ -1422,7 +1465,7 @@ def _run_orchestrated_round(
             ttl_sec=_LEASE_TTL_SEC,
         )
     except LeaseError as exc:
-        raise OrchestrationError(f"Could not acquire room lease: {exc}") from exc
+        raise OrchestrationError(f"Could not acquire domain lease: {exc}") from exc
 
     try:
         try:

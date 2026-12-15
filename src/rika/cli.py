@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
 app = typer.Typer(
     name="rika",
-    help="Rika — Deterministic multi-agent orchestration room.",
+    help="Rika — Deterministic multi-agent orchestration domain.",
     no_args_is_help=True,
 )
 
@@ -137,6 +137,7 @@ async def _probe_single_adapter(
     profile: AgentProfileConfig,
     default_cooldown_sec: int,
     smoke: bool,
+    smoke_timeout_sec: int = 90,
 ) -> tuple[str, AdapterHealth | None, str | None]:
     try:
         adapter = _lazy("get_adapter")(
@@ -146,7 +147,9 @@ async def _probe_single_adapter(
         return name, None, str(exc)
 
     try:
-        health = await adapter.check_health(smoke=smoke)
+        health = await adapter.check_health(
+            smoke=smoke, smoke_timeout_sec=smoke_timeout_sec
+        )
     except OSError as exc:
         return name, None, str(exc)
     return name, health, None
@@ -155,6 +158,7 @@ async def _probe_single_adapter(
 async def _probe_enabled_adapters(
     cfg: RikaConfig,
     smoke: bool,
+    smoke_timeout_sec: int = 90,
 ) -> dict[str, tuple[AdapterHealth | None, str | None]]:
     tasks = [
         _probe_single_adapter(
@@ -162,6 +166,7 @@ async def _probe_enabled_adapters(
             profile=profile,
             default_cooldown_sec=cfg.room.default_cooldown_sec,
             smoke=smoke,
+            smoke_timeout_sec=smoke_timeout_sec,
         )
         for name, profile in cfg.agents.items()
         if profile.enabled
@@ -199,6 +204,28 @@ def _format_auth_state(authenticated: bool | None) -> str:
     return "auth=UNKNOWN"
 
 
+def _format_profile_model_effort_suffix(model: str, effort: str) -> str:
+    """Format non-empty configured `model`/`effort` tags for doctor lines."""
+    parts: list[str] = []
+    if model:
+        parts.append(f"model={model}")
+    if effort:
+        parts.append(f"effort={effort}")
+    return (" " + " ".join(parts)) if parts else ""
+
+
+def _format_health_model_effort_suffix(health: AdapterHealth) -> str:
+    """Format configured or detected-default `model` and `effort` tags for FOUND lines."""
+    parts: list[str] = []
+    if health.configured_model:
+        parts.append(f"model={health.configured_model}")
+    elif health.detected_default_model:
+        parts.append(f"model={health.detected_default_model}(default)")
+    if health.configured_effort:
+        parts.append(f"effort={health.configured_effort}")
+    return (" " + " ".join(parts)) if parts else ""
+
+
 @app.command()
 def init() -> None:
     """Initialize `.rika/` blackboard, config, `.gitignore`, and SQLite state."""
@@ -206,10 +233,10 @@ def init() -> None:
     try:
         rika_dir = _lazy("init_blackboard")(Path.cwd())
     except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
-        typer.echo(f"Failed to initialize Rika room: {exc}", err=True)
+        typer.echo(f"Failed to initialize Rika domain: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
-    typer.echo(f"Initialized Rika room at {rika_dir}")
+    typer.echo(f"Initialized Rika domain at {rika_dir}")
 
 
 @app.command()
@@ -219,8 +246,16 @@ def doctor(
         "--smoke",
         help="Run a minimal read-only prompt check against found enabled adapters.",
     ),
+    smoke_timeout: Annotated[
+        int | None,
+        typer.Option(
+            "--smoke-timeout",
+            min=1,
+            help="Per-adapter smoke turn timeout in seconds (defaults to room.smoke_timeout_sec).",
+        ),
+    ] = None,
 ) -> None:
-    """Verify git and configured agent CLI binaries without mutating room state."""
+    """Verify git and configured agent CLI binaries without mutating domain state."""
     _reject_if_nested("doctor")
     rika_dir = Path.cwd() / ".rika"
     queries_mod = _lazy("queries")
@@ -234,32 +269,44 @@ def doctor(
     git_ok, git_detail = _check_git_version()
     typer.echo(f"git: {'OK' if git_ok else 'MISSING/ERROR'} - {git_detail}")
 
-    probe_results = asyncio.run(_probe_enabled_adapters(cfg, smoke=smoke))
+    effective_smoke_timeout = (
+        smoke_timeout if smoke_timeout is not None else cfg.room.smoke_timeout_sec
+    )
+    probe_results = asyncio.run(
+        _probe_enabled_adapters(
+            cfg, smoke=smoke, smoke_timeout_sec=effective_smoke_timeout
+        )
+    )
 
     any_smoke_failed = False
     typer.echo("agents:")
     for name, profile in cfg.agents.items():
+        cfg_suffix = _format_profile_model_effort_suffix(
+            profile.model, profile.effort
+        )
         if not profile.enabled:
-            typer.echo(f"  {name}: DISABLED (adapter={profile.adapter})")
+            typer.echo(f"  {name}: DISABLED (adapter={profile.adapter}){cfg_suffix}")
             continue
 
         health, probe_error = probe_results[name]
         if probe_error is not None:
-            typer.echo(f"  {name}: ERROR - {probe_error}")
+            typer.echo(f"  {name}: ERROR - {probe_error}{cfg_suffix}")
             if smoke:
                 any_smoke_failed = True
             continue
 
         assert health is not None
         if not health.found:
-            typer.echo(f"  {name}: MISSING - {health.detail}")
+            typer.echo(f"  {name}: MISSING - {health.detail}{cfg_suffix}")
             continue
 
         version_str = health.version or "unknown"
         auth_str = _format_auth_state(health.authenticated)
+        model_effort_suffix = _format_health_model_effort_suffix(health)
         detail_suffix = f" ({health.detail})" if health.detail else ""
         typer.echo(
-            f"  {name}: FOUND path={health.binary_path} version={version_str} {auth_str}{detail_suffix}"
+            f"  {name}: FOUND path={health.binary_path} version={version_str} "
+            f"{auth_str}{model_effort_suffix}{detail_suffix}"
         )
         if smoke and _smoke_failed(health, probe_error):
             any_smoke_failed = True
@@ -276,7 +323,7 @@ def status(
         help="Reset cooldown/error state for a specific agent name or 'all'.",
     ),
 ) -> None:
-    """Display room phase, latest round, active worktrees, and agent health."""
+    """Display domain phase, latest round, active worktrees, and agent health."""
     _reject_if_nested("status")
     repo_root = Path.cwd()
     queries_mod = _lazy("queries")
@@ -290,7 +337,7 @@ def status(
             typer.echo(str(exc), err=True)
             raise typer.Exit(code=1) from exc
         except query_error_cls as exc:
-            typer.echo(f"Room state error: {exc}", err=True)
+            typer.echo(f"Domain state error: {exc}", err=True)
             raise typer.Exit(code=1) from exc
 
         rika_dir = resolved_root / ".rika"
@@ -314,7 +361,7 @@ def status(
                 ro_db.get_room()
                 health_rows = ro_db.list_agent_health()
         except (KeyError, sqlite3.Error, OSError, ValueError) as exc:
-            typer.echo(f"Room state error: {exc}", err=True)
+            typer.echo(f"Domain state error: {exc}", err=True)
             raise typer.Exit(code=1) from exc
 
         known_agents = set(cfg.agents.keys()) | {
@@ -332,7 +379,7 @@ def status(
         try:
             db.reconcile_startup_recovery(reap_fn)
         except (sqlite3.Error, OSError) as exc:
-            typer.echo(f"Room state error: {exc}", err=True)
+            typer.echo(f"Domain state error: {exc}", err=True)
             raise typer.Exit(code=1) from exc
 
         try:
@@ -344,7 +391,7 @@ def status(
             )
         except lease_error_cls as exc:
             typer.echo(
-                f"Cannot clear cooldown while another command holds the room lease: {exc}",
+                f"Cannot clear cooldown while another command holds the domain lease: {exc}",
                 err=True,
             )
             raise typer.Exit(code=1) from exc
@@ -374,7 +421,7 @@ def status(
         OSError,
         KeyError,
     ) as exc:
-        typer.echo(f"Room state error: {exc}", err=True)
+        typer.echo(f"Domain state error: {exc}", err=True)
         raise typer.Exit(code=1) from exc
 
     room = summary["room"]
@@ -383,7 +430,7 @@ def status(
     agents = summary["agents"]
 
     typer.echo(
-        f"Room: phase={room['phase']} status={room['status']} "
+        f"Domain: phase={room['phase']} status={room['status']} "
         f"current_round={room['current_round']} decisions_rev={room['decisions_rev']}"
     )
 
@@ -415,7 +462,23 @@ def status(
 
     typer.echo("Agents:")
     for agent in agents:
-        parts = [f"  {agent['name']}: {agent['status']}", f"turns={agent['turns']}"]
+        configured_model = agent.get("configured_model")
+        reported_model = agent.get("reported_model")
+        if configured_model and reported_model and configured_model != reported_model:
+            model_str = f"model={configured_model} (reported={reported_model})"
+        elif configured_model:
+            model_str = f"model={configured_model}"
+        elif reported_model:
+            model_str = f"model={reported_model} (reported)"
+        else:
+            model_str = "model=default"
+        parts = [
+            f"  {agent['name']}: {agent['status']}",
+            f"turns={agent['turns']}",
+            model_str,
+        ]
+        if agent.get("configured_effort"):
+            parts.append(f"effort={agent['configured_effort']}")
         if not agent["enabled"]:
             parts.append("(disabled)")
         if agent.get("cooldown_until"):

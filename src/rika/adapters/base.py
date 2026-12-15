@@ -9,13 +9,13 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, runtime_checkable
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 import rika.config as _rika_config
 from rika.blackboard import atomic_write_text, redact_secrets
-from rika.config import AgentProfileConfig
+from rika.config import MODEL_ID_RE, AgentProfileConfig
 from rika.config import resolve_binary as _orig_resolve_binary
 from rika.proc import RunOutput, run_subprocess
 
@@ -66,6 +66,27 @@ class AdapterHealth(BaseModel):
     authenticated: bool | None
     detail: str
     smoke_ok: bool | None = None
+    configured_model: str | None = None
+    configured_effort: str | None = None
+    detected_default_model: str | None = None
+
+
+class ModelOption(BaseModel):
+    """Single model option discovered for a CLI adapter."""
+
+    id: str
+    label: str
+
+
+class AgentDiscoveryResult(BaseModel):
+    """Model discovery probe result for a single configured agent."""
+
+    agent_name: str
+    adapter: str
+    available: bool
+    default_model: str | None = None
+    models: list[ModelOption] = Field(default_factory=list)
+    detail: str = ""
 
 
 class StreamEvent(BaseModel):
@@ -87,13 +108,18 @@ class TurnResult(BaseModel):
     stderr_snippet: str
     cooldown_sec: int | None
     duration_ms: int
+    reported_model: str | None = None
 
 
 @runtime_checkable
 class BaseAdapter(Protocol):
     """Protocol implemented by all CLI adapters."""
 
-    async def check_health(self, smoke: bool = False) -> AdapterHealth: ...
+    async def check_health(
+        self, smoke: bool = False, smoke_timeout_sec: int = 90
+    ) -> AdapterHealth: ...
+
+    async def discover_models(self) -> AgentDiscoveryResult: ...
 
     async def run_turn(
         self,
@@ -118,6 +144,7 @@ class ParsedTurnOutcome:
     is_error: bool
     response_text: str
     error_detail: str = ""
+    reported_model: str | None = None
 
 
 class TurnOutputParser(Protocol):
@@ -224,6 +251,20 @@ def _build_stderr_snippet(
     return redacted[-_STDERR_SNIPPET_MAX_CHARS:]
 
 
+def _validate_discovered_model_id(raw: Any) -> str | None:
+    """Validate and sanitize a model identifier returned by CLI discovery probes."""
+    if not isinstance(raw, str):
+        return None
+    val = raw.strip()
+    if not val or ".." in val:
+        return None
+    if redact_secrets(val) != val:
+        return None
+    if MODEL_ID_RE.fullmatch(val) is None:
+        return None
+    return val
+
+
 class CliAdapterBase:
     """Shared implementation for CLI-backed adapters."""
 
@@ -260,7 +301,54 @@ class CliAdapterBase:
     def new_turn_parser(self, staging_dir: Path) -> TurnOutputParser:
         raise NotImplementedError
 
-    async def check_health(self, smoke: bool = False) -> AdapterHealth:
+    async def _run_probe(
+        self, argv: list[str], *, timeout_sec: float = 15.0
+    ) -> RunOutput:
+        """Execute a short non-mutating CLI probe in an isolated temporary directory."""
+        with tempfile.TemporaryDirectory(
+            prefix="rika_probe_", ignore_cleanup_errors=True
+        ) as tmp_dir:
+            return await run_subprocess(
+                argv,
+                stdin_text="",
+                cwd=Path(tmp_dir),
+                timeout_sec=timeout_sec,
+                env={"RIKA_NESTED": "1"},
+            )
+
+    async def detect_default_model(self, prefix: list[str]) -> str | None:
+        """Detect the adapter's CLI-configured default model without burning tokens."""
+        del prefix
+        return None
+
+    async def _discover_models_with_prefix(
+        self, prefix: list[str]
+    ) -> AgentDiscoveryResult:
+        """Discover models given a resolved binary prefix."""
+        del prefix
+        return AgentDiscoveryResult(
+            agent_name=self.agent_name,
+            adapter=self.profile.adapter,
+            available=True,
+        )
+
+    async def discover_models(self) -> AgentDiscoveryResult:
+        """Discover available/default models for this adapter without burning tokens."""
+        prefix = resolve_adapter_binary(self.profile)
+        if not prefix:
+            return AgentDiscoveryResult(
+                agent_name=self.agent_name,
+                adapter=self.profile.adapter,
+                available=False,
+                detail=f"Executable not found for adapter '{self.profile.adapter}'",
+            )
+        return await self._discover_models_with_prefix(prefix)
+
+    async def check_health(
+        self, smoke: bool = False, smoke_timeout_sec: int = 90
+    ) -> AdapterHealth:
+        configured_model = self.profile.model or None
+        configured_effort = self.profile.effort or None
         prefix = resolve_adapter_binary(self.profile)
         if not prefix:
             return AdapterHealth(
@@ -270,18 +358,15 @@ class CliAdapterBase:
                 version=None,
                 authenticated=None,
                 detail=f"Executable not found for adapter '{self.profile.adapter}'",
+                configured_model=configured_model,
+                configured_effort=configured_effort,
+                detected_default_model=None,
             )
 
         binary_path = prefix[-1] if len(prefix) > 1 else prefix[0]
-        probe_cwd = Path.cwd()
         details: list[str] = []
 
-        version_out = await run_subprocess(
-            [*prefix, "--version"],
-            stdin_text="",
-            cwd=probe_cwd,
-            timeout_sec=15,
-        )
+        version_out = await self._run_probe([*prefix, "--version"], timeout_sec=15)
         version: str | None = None
         if not version_out.timed_out and version_out.exit_code == 0:
             version = _first_non_empty_line(version_out.stdout) or _first_non_empty_line(
@@ -292,19 +377,20 @@ class CliAdapterBase:
                 f"version probe failed (exit={version_out.exit_code}, timed_out={version_out.timed_out})"
             )
 
-        auth_out = await run_subprocess(
-            [*prefix, *self.auth_check_argv()],
-            stdin_text="",
-            cwd=probe_cwd,
-            timeout_sec=15,
-        )
+        auth_out = await self._run_probe([*prefix, *self.auth_check_argv()], timeout_sec=15)
         authenticated, auth_detail = self.parse_auth_status(auth_out)
         if auth_detail:
             details.append(auth_detail)
 
+        detected_default_model: str | None = None
+        if not self.profile.model:
+            detected_default_model = await self.detect_default_model(prefix)
+
         smoke_ok: bool | None = None
         if smoke and authenticated is not False:
-            with tempfile.TemporaryDirectory(prefix=f"rika_smoke_{self.agent_name}_") as tmp_dir:
+            with tempfile.TemporaryDirectory(
+                prefix=f"rika_smoke_{self.agent_name}_", ignore_cleanup_errors=True
+            ) as tmp_dir:
                 smoke_root = Path(tmp_dir)
                 smoke_res = await self.run_turn(
                     "Reply with OK only.",
@@ -312,7 +398,7 @@ class CliAdapterBase:
                     staging_dir=smoke_root / "staging",
                     stream_log_path=smoke_root / "smoke.ndjson",
                     mode="READ_ONLY",
-                    timeout_sec=30,
+                    timeout_sec=max(1, int(smoke_timeout_sec)),
                 )
             if smoke_res.status == "OK":
                 if authenticated is None:
@@ -335,6 +421,9 @@ class CliAdapterBase:
             authenticated=authenticated,
             detail="; ".join(details),
             smoke_ok=smoke_ok,
+            configured_model=configured_model,
+            configured_effort=configured_effort,
+            detected_default_model=detected_default_model,
         )
 
     async def run_turn(
@@ -415,6 +504,11 @@ class CliAdapterBase:
             )
 
         parsed = parser.finalize(run_out)
+        reported_model = (
+            redact_secrets(parsed.reported_model.strip()) or None
+            if isinstance(parsed.reported_model, str)
+            else None
+        )
 
         if run_out.timed_out:
             return TurnResult(
@@ -430,6 +524,7 @@ class CliAdapterBase:
                 ),
                 cooldown_sec=None,
                 duration_ms=run_out.duration_ms,
+                reported_model=reported_model,
             )
 
         failed = run_out.exit_code != 0 or parsed.is_error
@@ -461,6 +556,7 @@ class CliAdapterBase:
                 ),
                 cooldown_sec=cooldown,
                 duration_ms=run_out.duration_ms,
+                reported_model=reported_model,
             )
 
         artifact_path: str | None = None
@@ -478,4 +574,5 @@ class CliAdapterBase:
             stderr_snippet=_build_stderr_snippet(run_out.stderr, is_failure=False),
             cooldown_sec=None,
             duration_ms=run_out.duration_ms,
+            reported_model=reported_model,
         )

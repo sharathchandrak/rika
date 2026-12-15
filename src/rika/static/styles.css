@@ -438,6 +438,52 @@ body {
   font-style: italic;
 }
 
+.agent-discovery-detail {
+  color: var(--muted);
+  font-size: 11px;
+  font-family: var(--mono);
+  word-break: break-word;
+}
+
+.agent-editor {
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.agent-editor-grid {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 6px;
+}
+
+.agent-editor-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.input-select {
+  width: 100%;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 5px;
+  padding: 6px 8px;
+  font-family: var(--sans);
+  font-size: 13px;
+}
+
+.agent-editor-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
 .hidden {
   display: none;
 }

@@ -62,6 +62,9 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         cooldown_until TEXT,
         last_error TEXT,
         updated_at TEXT NOT NULL,
+        reported_model TEXT,
+        reported_for_model TEXT,
+        reported_for_effort TEXT,
         PRIMARY KEY (room_id, agent_name)
     )
     """,
@@ -78,7 +81,9 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         last_turn_status TEXT,
         last_turn_at TEXT,
         is_active INTEGER NOT NULL DEFAULT 1,
-        archived_at TEXT
+        archived_at TEXT,
+        model TEXT,
+        effort TEXT
     )
     """,
     """
@@ -235,16 +240,95 @@ def _default_agent_health(agent_name: str, room_id: str) -> dict[str, Any]:
         "cooldown_until": None,
         "last_error": None,
         "updated_at": None,
+        "reported_model": None,
+        "reported_for_model": None,
+        "reported_for_effort": None,
     }
 
 
-def _project_health_row(row: sqlite3.Row | dict[str, Any], now: datetime) -> dict[str, Any]:
+def _normalize_health_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     data = _row_to_dict(row) if isinstance(row, sqlite3.Row) else dict(row)
+    data.setdefault("reported_model", None)
+    data.setdefault("reported_for_model", None)
+    data.setdefault("reported_for_effort", None)
+    return data
+
+
+def _project_health_row(row: sqlite3.Row | dict[str, Any], now: datetime) -> dict[str, Any]:
+    data = _normalize_health_row(row)
     if data["cooldown_until"] is not None and _parse_utc(str(data["cooldown_until"])) <= now:
         data["status"] = "READY"
         data["cooldown_until"] = None
         data["last_error"] = None
     return data
+
+
+_AGENT_HEALTH_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("reported_model", "TEXT"),
+    ("reported_for_model", "TEXT"),
+    ("reported_for_effort", "TEXT"),
+)
+_AGENT_SESSIONS_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("model", "TEXT"),
+    ("effort", "TEXT"),
+)
+
+
+def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str] | None:
+    rows = conn.execute(f"PRAGMA table_info({table_name})").fetchall()
+    if not rows:
+        return None
+    return {
+        str(row["name"] if isinstance(row, sqlite3.Row) else row[1])
+        for row in rows
+    }
+
+
+def _ensure_schema_migrations(conn: sqlite3.Connection) -> bool:
+    """Idempotently add Wave 5 columns; return True iff both tables exist with all columns."""
+    all_present = True
+    for table_name, columns in (
+        ("agent_health", _AGENT_HEALTH_MIGRATIONS),
+        ("agent_sessions", _AGENT_SESSIONS_MIGRATIONS),
+    ):
+        existing = _table_columns(conn, table_name)
+        if existing is None:
+            all_present = False
+            continue
+        for col_name, col_type in columns:
+            if col_name not in existing:
+                conn.execute(
+                    f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_type}"
+                )
+                existing.add(col_name)
+    return all_present
+
+
+def _normalize_reported_model(value: str | None) -> str | None:
+    if not isinstance(value, str):
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    from rika.blackboard import redact_secrets
+
+    redacted = redact_secrets(stripped).strip()
+    return redacted or None
+
+
+def _has_provenance_mismatch(
+    row: sqlite3.Row | None,
+    norm_model: str,
+    norm_effort: str,
+) -> bool:
+    if row is None:
+        return False
+    rep_model = row["reported_for_model"]
+    rep_effort = row["reported_for_effort"]
+    return (
+        (rep_model is not None and str(rep_model).strip() != norm_model)
+        or (rep_effort is not None and str(rep_effort).strip().lower() != norm_effort)
+    )
 
 
 def _sql_get_room(conn: sqlite3.Connection, room_id: str) -> dict[str, Any]:
@@ -552,6 +636,22 @@ class _ReadQueryMixin:
         with self._read_connection() as conn:
             return _sql_get_worktree(conn, worktree_id, room_id)
 
+    def is_lease_active(
+        self,
+        room_id: str = "default",
+        now_utc: datetime | None = None,
+    ) -> bool:
+        """Return whether `room_id` currently holds a live, unexpired lease."""
+        now = _normalize_utc(now_utc)
+        with self._read_connection() as conn:
+            row = conn.execute(
+                "SELECT owner_pid, owner_create_time, expires_at FROM leases WHERE room_id = ?",
+                (room_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            return _is_lease_row_live(row, now)
+
 
 class ReadOnlyDatabase(_ReadQueryMixin):
     """Strictly read-only SQLite query facade with snapshot and pure health projection."""
@@ -636,6 +736,8 @@ class Database(_ReadQueryMixin):
     def __init__(self, db_path: Path) -> None:
         """Initialize the database wrapper for `db_path`."""
         self.db_path = Path(db_path)
+        self._schema_migrated = False
+        self._migration_lock = threading.Lock()
 
     @contextmanager
     def connect(self) -> Iterator[sqlite3.Connection]:
@@ -664,9 +766,13 @@ class Database(_ReadQueryMixin):
         """Run a `BEGIN IMMEDIATE` write transaction with optional lease fencing."""
         with self.connect() as conn:
             conn.execute("BEGIN IMMEDIATE")
+            migrated_now = False
             try:
                 if lease_token is not None:
                     self.assert_lease_held(conn, lease_token, room_id=room_id)
+                with self._migration_lock:
+                    if not self._schema_migrated:
+                        migrated_now = _ensure_schema_migrations(conn)
                 yield conn
             except BaseException:
                 if conn.in_transaction:
@@ -675,12 +781,20 @@ class Database(_ReadQueryMixin):
             else:
                 if conn.in_transaction:
                     conn.execute("COMMIT")
+                if migrated_now:
+                    with self._migration_lock:
+                        self._schema_migrated = True
 
     def init_schema(self) -> None:
         """Create all tables and indexes idempotently."""
+        migrated = False
         with self._write_tx() as conn:
             for statement in _SCHEMA_STATEMENTS:
                 conn.execute(statement)
+            migrated = _ensure_schema_migrations(conn)
+        if migrated:
+            with self._migration_lock:
+                self._schema_migrated = True
 
     def ensure_default_room(self) -> None:
         """Insert the default room row if it does not already exist."""
@@ -712,6 +826,37 @@ class Database(_ReadQueryMixin):
             raise LeaseError(f"Invalid or stale lease token for room '{room_id}'")
         if _parse_utc(row["expires_at"]) <= _utc_now():
             raise LeaseError(f"Lease expired for room '{room_id}'")
+
+    def verify_lease_held(self, lease_token: str, room_id: str = "default") -> None:
+        """Verify `lease_token` matches an active, unexpired lease via a read-only check."""
+        with self.connect() as conn:
+            self.assert_lease_held(conn, lease_token, room_id=room_id)
+
+    @contextmanager
+    def lease_session(
+        self,
+        command: str,
+        owner_pid: int,
+        owner_create_time: float | None,
+        *,
+        ttl_sec: int = 60,
+        room_id: str = "default",
+    ) -> Iterator[str]:
+        """Acquire a room lease for a context block and release it cleanly on exit."""
+        lease_token = self.acquire_lease(
+            command=command,
+            owner_pid=owner_pid,
+            owner_create_time=owner_create_time,
+            ttl_sec=ttl_sec,
+            room_id=room_id,
+        )
+        try:
+            yield lease_token
+        finally:
+            try:
+                self.release_lease(lease_token, room_id=room_id)
+            except LeaseError:
+                pass
 
     def _is_lease_live(
         self,
@@ -859,23 +1004,152 @@ class Database(_ReadQueryMixin):
         last_error: str | None = None,
         lease_token: str | None = None,
         room_id: str = "default",
+        *,
+        reported_model: str | None = None,
+        configured_model: str = "",
+        configured_effort: str = "",
+        clear_reported_model: bool = False,
+        clear_on_provenance_mismatch: bool = False,
     ) -> None:
-        """Upsert an agent's health and cooldown state."""
+        """Upsert an agent's health, cooldown state, and provenance-checked reported model."""
         updated_at = _format_utc(_utc_now())
+        norm_reported = _normalize_reported_model(reported_model)
+        norm_model = configured_model.strip()
+        norm_effort = configured_effort.strip().lower()
+
         with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
-            conn.execute(
+            should_clear = clear_reported_model
+            if not should_clear and norm_reported is None and clear_on_provenance_mismatch:
+                existing = conn.execute(
+                    """
+                    SELECT reported_for_model, reported_for_effort
+                    FROM agent_health
+                    WHERE room_id = ? AND agent_name = ?
+                    """,
+                    (room_id, agent_name),
+                ).fetchone()
+                should_clear = _has_provenance_mismatch(existing, norm_model, norm_effort)
+
+            if should_clear:
+                conn.execute(
+                    """
+                    INSERT INTO agent_health (
+                        room_id, agent_name, status, cooldown_until, last_error, updated_at,
+                        reported_model, reported_for_model, reported_for_effort
+                    ) VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL)
+                    ON CONFLICT(room_id, agent_name) DO UPDATE SET
+                        status = excluded.status,
+                        cooldown_until = excluded.cooldown_until,
+                        last_error = excluded.last_error,
+                        updated_at = excluded.updated_at,
+                        reported_model = NULL,
+                        reported_for_model = NULL,
+                        reported_for_effort = NULL
+                    """,
+                    (room_id, agent_name, status, cooldown_until, last_error, updated_at),
+                )
+            elif norm_reported is not None:
+                conn.execute(
+                    """
+                    INSERT INTO agent_health (
+                        room_id, agent_name, status, cooldown_until, last_error, updated_at,
+                        reported_model, reported_for_model, reported_for_effort
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(room_id, agent_name) DO UPDATE SET
+                        status = excluded.status,
+                        cooldown_until = excluded.cooldown_until,
+                        last_error = excluded.last_error,
+                        updated_at = excluded.updated_at,
+                        reported_model = excluded.reported_model,
+                        reported_for_model = excluded.reported_for_model,
+                        reported_for_effort = excluded.reported_for_effort
+                    """,
+                    (
+                        room_id,
+                        agent_name,
+                        status,
+                        cooldown_until,
+                        last_error,
+                        updated_at,
+                        norm_reported,
+                        norm_model,
+                        norm_effort,
+                    ),
+                )
+            else:
+                conn.execute(
+                    """
+                    INSERT INTO agent_health (
+                        room_id, agent_name, status, cooldown_until, last_error, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(room_id, agent_name) DO UPDATE SET
+                        status = excluded.status,
+                        cooldown_until = excluded.cooldown_until,
+                        last_error = excluded.last_error,
+                        updated_at = excluded.updated_at
+                    """,
+                    (room_id, agent_name, status, cooldown_until, last_error, updated_at),
+                )
+
+    def reconcile_agent_config_drift(
+        self,
+        agent_name: str,
+        *,
+        configured_model: str,
+        configured_effort: str,
+        lease_token: str,
+        room_id: str = "default",
+    ) -> bool:
+        """Archive mismatched active session and clear stale health provenance under lease."""
+        norm_model = configured_model.strip()
+        norm_effort = configured_effort.strip().lower()
+        session_archived = False
+
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            sess = conn.execute(
                 """
-                INSERT INTO agent_health (
-                    room_id, agent_name, status, cooldown_until, last_error, updated_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(room_id, agent_name) DO UPDATE SET
-                    status = excluded.status,
-                    cooldown_until = excluded.cooldown_until,
-                    last_error = excluded.last_error,
-                    updated_at = excluded.updated_at
+                SELECT id, model, effort
+                FROM agent_sessions
+                WHERE room_id = ? AND agent_name = ? AND is_active = 1
                 """,
-                (room_id, agent_name, status, cooldown_until, last_error, updated_at),
-            )
+                (room_id, agent_name),
+            ).fetchone()
+            if sess is not None:
+                sess_model = str(sess["model"] or "").strip()
+                sess_effort = str(sess["effort"] or "").strip().lower()
+                if (sess_model, sess_effort) != (norm_model, norm_effort):
+                    archived_at = _format_utc(_utc_now())
+                    conn.execute(
+                        """
+                        UPDATE agent_sessions
+                        SET is_active = 0, archived_at = ?
+                        WHERE id = ?
+                        """,
+                        (archived_at, int(sess["id"])),
+                    )
+                    session_archived = True
+
+            health = conn.execute(
+                """
+                SELECT reported_for_model, reported_for_effort
+                FROM agent_health
+                WHERE room_id = ? AND agent_name = ?
+                """,
+                (room_id, agent_name),
+            ).fetchone()
+            if _has_provenance_mismatch(health, norm_model, norm_effort):
+                conn.execute(
+                    """
+                    UPDATE agent_health
+                    SET reported_model = NULL,
+                        reported_for_model = NULL,
+                        reported_for_effort = NULL
+                    WHERE room_id = ? AND agent_name = ?
+                    """,
+                    (room_id, agent_name),
+                )
+
+        return session_archived
 
     def _reset_expired_health_rows(
         self,
@@ -937,7 +1211,7 @@ class Database(_ReadQueryMixin):
 
         if row is None:
             return _default_agent_health(agent_name, room_id)
-        return _row_to_dict(row)
+        return _normalize_health_row(row)
 
     def list_agent_health(
         self,
@@ -961,7 +1235,7 @@ class Database(_ReadQueryMixin):
                         conn.execute("ROLLBACK")
                     raise
                 rows = _sql_list_agent_health(conn, room_id)
-        return [_row_to_dict(row) for row in rows]
+        return [_normalize_health_row(row) for row in rows]
 
     def clear_cooldown(
         self,
@@ -1008,8 +1282,12 @@ class Database(_ReadQueryMixin):
         last_turn_at: str | None,
         lease_token: str | None = None,
         room_id: str = "default",
+        model: str = "",
+        effort: str = "",
     ) -> int:
         """Create or update the active session row for `agent_name`, returning its ID."""
+        norm_model = model.strip()
+        norm_effort = effort.strip().lower()
         with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
             existing = conn.execute(
                 "SELECT id FROM agent_sessions WHERE room_id = ? AND agent_name = ? AND is_active = 1",
@@ -1026,7 +1304,9 @@ class Database(_ReadQueryMixin):
                         decisions_rev = ?,
                         cwd = ?,
                         last_turn_status = ?,
-                        last_turn_at = ?
+                        last_turn_at = ?,
+                        model = ?,
+                        effort = ?
                     WHERE id = ?
                     """,
                     (
@@ -1037,6 +1317,8 @@ class Database(_ReadQueryMixin):
                         cwd,
                         last_turn_status,
                         last_turn_at,
+                        norm_model,
+                        norm_effort,
                         session_id,
                     ),
                 )
@@ -1046,8 +1328,9 @@ class Database(_ReadQueryMixin):
                 """
                 INSERT INTO agent_sessions (
                     room_id, agent_name, cli_session_id, last_seen_seq, turn_count,
-                    decisions_rev, cwd, last_turn_status, last_turn_at, is_active, archived_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL)
+                    decisions_rev, cwd, last_turn_status, last_turn_at, is_active, archived_at,
+                    model, effort
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, NULL, ?, ?)
                 """,
                 (
                     room_id,
@@ -1059,6 +1342,8 @@ class Database(_ReadQueryMixin):
                     cwd,
                     last_turn_status,
                     last_turn_at,
+                    norm_model,
+                    norm_effort,
                 ),
             )
             assert cur.lastrowid is not None
