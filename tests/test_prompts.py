@@ -452,3 +452,45 @@ def test_protocol_prompts_include_nested_non_activation_notice() -> None:
         assert "rika" in text.lower() and "mcp" in text.lower()
 
 
+def test_evaluate_session_resume_invalidates_on_model_or_effort_change(tmp_path: Path) -> None:
+    now = datetime(2026, 12, 15, 12, 0, tzinfo=timezone.utc)
+    sess = {
+        "cli_session_id": "sid-1", "last_turn_status": "OK", "decisions_rev": 0,
+        "turn_count": 1, "cwd": str(tmp_path), "last_turn_at": "2026-12-15T11:59:00Z",
+        "last_seen_seq": 1, "model": "gemini-4-carbon-low", "effort": "low",
+    }
+    assert evaluate_session_resume(
+        sess,
+        room_decisions_rev=0,
+        current_cwd=tmp_path,
+        session_cache_ttl_sec=270,
+        max_session_turns=6,
+        now_utc=now,
+        current_model=" gemini-4-carbon-low ",
+        current_effort="LOW",
+    ).use_resume is True
+    dec = evaluate_session_resume(
+        sess,
+        room_decisions_rev=0,
+        current_cwd=tmp_path,
+        session_cache_ttl_sec=270,
+        max_session_turns=6,
+        now_utc=now,
+        current_model="",
+        current_effort="low",
+    )
+    assert dec.use_resume is False and "model/effort" in dec.reason
+    dec_effort = evaluate_session_resume(
+        sess,
+        room_decisions_rev=0,
+        current_cwd=tmp_path,
+        session_cache_ttl_sec=270,
+        max_session_turns=6,
+        now_utc=now,
+        current_model="gemini-4-carbon-low",
+        current_effort="high",
+    )
+    assert dec_effort.use_resume is False and "model/effort" in dec_effort.reason
+
+
+

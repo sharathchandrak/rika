@@ -523,6 +523,9 @@ def _record_turn_outcome(
     lease_token: str,
 ) -> str | None:
     """Persist `agent_health` and turn event without touching `agent_sessions`."""
+    profile = cfg.agents.get(agent_name)
+    configured_model = profile.model if profile is not None else ""
+    configured_effort = profile.effort if profile is not None else ""
     if res.status == "OK":
         db.set_agent_health(
             agent_name,
@@ -530,6 +533,10 @@ def _record_turn_outcome(
             cooldown_until=None,
             last_error=None,
             lease_token=lease_token,
+            reported_model=res.reported_model,
+            configured_model=configured_model,
+            configured_effort=configured_effort,
+            clear_reported_model=not (res.reported_model and res.reported_model.strip()),
         )
         db.log_event(
             None,
@@ -571,6 +578,10 @@ def _record_turn_outcome(
         cooldown_until=cooldown_until,
         last_error=last_error,
         lease_token=lease_token,
+        reported_model=res.reported_model,
+        configured_model=configured_model,
+        configured_effort=configured_effort,
+        clear_on_provenance_mismatch=True,
     )
     db.log_event(
         None,
