@@ -48,10 +48,16 @@ Verified via `C:\Python314\python.exe` `ctypes` spike spawning `cmd.exe /c pytho
     - Running `--print="" --input-format stream-json --output-format stream-json --mode plan --sandbox --model gemini-4-carbon-low --effort low --print-timeout 90s` exited `0`, `STDERR=""`, `usage.thinking_tokens: 0`, and emitted `"model": "gemini-4-carbon-low"` inside `init` (`event == "init"` -> `init.model`).
     - When `--model` is omitted (CLI default), `agy 1.5.31` omits `model` from `init`, `step_update`, and `result`.
     - Warm minimal smoke prompt (`Reply OK only.`) elapsed `19.4s` (`ELAPSED_MS=19440`, `duration_seconds: 11.49`), confirming that `doctor --smoke`'s old hardcoded `30s` timeout is too tight for cold MCP startups; Wave 5 raises default `room.smoke_timeout_sec` to `90s`.
-  - **Zero-Token Model Discovery:** `agy.exe models` outputs `Fetching available models...` followed by tab-separated `<id>\t<label>` lines (20 models verified live, e.g. `gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)`, `gemini-4-carbon-low\tGemini 4 Carbon (Low)`, `claude-opus-5-5-high\tClaude Opus 5.5 (High)`).
-- **Structured Output Events (`--output-format stream-json`):**
-  - `{"event": "init", "conversation_id": "<uuid>", "init": {"cwd": ..., "tools": [...], "permission_mode": "request-review"}}`
-  - `{"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE"|"DONE", "text_delta": "..."}}`
+  - **Zero-Token Model Discovery:** `agy.exe models` outputs `Fetching available models...` (emitted to `stderr`, not `stdout`) followed by tab-separated `<id>\t<label>` lines on `stdout` (20 models verified live, e.g. `gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)`, `gemini-4-carbon-low\tGemini 4 Carbon (Low)`, `claude-opus-5-5-high\tClaude Opus 5.5 (High)`).
+  - **Model-Family & `--effort` Matrix (Verified Live `2026-12-16` on `agy.exe 1.5.31`):**
+    - `agy models` returns 20 flattened rows across 8 underlying model families: `gemini-4-neon` (`low|medium|high|xhigh`), `gemini-4-carbon` (`low|medium|high`), `gemini-4-hydrogen` (`low|medium|high|xhigh`), `claude-opus-5-5` (`low|medium|high`), `claude-sonnet-5-5` (`low|medium|high`), plus 3 orchestrator models (`gemini-pro-orchestrator`, `gemini-pro-orchestrator-neon`, `gemini-pro-orchestrator-argon`).
+    - Passing base family + valid effort works cleanly (`--model gemini-4-neon --effort high`, `--model claude-opus-5-5 --effort high`), and base family / orchestrator without `--effort` works cleanly (`--model gemini-4-neon`, `--model gemini-pro-orchestrator`).
+    - Passing a suffixed ID alongside a mismatched effort fails (`--model gemini-4-neon-low --effort high` -> `--model gemini-4-neon-low conflicts with --effort=high`; `--model gemini-4-neon-xhigh --effort max` -> `conflicts with --effort=max`).
+    - Passing an effort tier unsupported by that base family fails (`--model gemini-4-neon --effort max` -> `gemini-4-neon has no "max" effort (available: low, medium, high, xhigh)`; `--model gemini-4-carbon --effort xhigh` -> `gemini-4-carbon has no "xhigh" effort (available: low, medium, high)`).
+    - Passing any `--effort` with an orchestrator model fails (`--model gemini-pro-orchestrator --effort max` -> `--effort is not supported for model "gemini-pro-orchestrator"`).
+- **Structured Output Events (`--output-format stream-json`, Verified Live `2026-12-16` on `agy.exe 1.5.31`):**
+  - `{"event": "init", "conversation_id": "<uuid>", "init": {"model": ..., "cwd": ..., "tools": [...], "permission_mode": "request-review"}}`
+  - `{"event": "step_update", "step_update": {"step_type": "user_input"|"system_message"|"agent_response"|"tool", "state": "ACTIVE"|"DONE", "text_delta": "...", "tool_name": "read_file"|"write_file"|..., "tool_info": {"name": "...", "parameters": {...}}}}` (verified live on `view_file`/`read_file` and `write_file` tool invocations)
   - `{"event": "result", "result": {"conversation_id": "<uuid>", "status": "SUCCESS"|"ERROR", "response": "...", "error": "...", "usage": {...}}}`
 - **Session Resume (Verified Live):** `-r <conversation_id>` resumed `5397feab-b64f-4bb1-af7d-946723206f09` cleanly (`num_turns: 2`, `cache_read_tokens: 20888`, `EXIT=0`).
 - **Modes & Caveats:**
@@ -80,9 +86,11 @@ Verified via `C:\Python314\python.exe` `ctypes` spike spawning `cmd.exe /c pytho
     - Passing an invalid effort value returned live API validation enumerating the exact supported values: `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, and `max`.
     - Confirmed `codex exec --json` does **not** emit a `model` field in `thread.started`, `turn.started`, `item.completed`, or `turn.completed` even when `-m` is passed.
   - **Zero-Token Default Model Discovery:** `codex doctor --json` emits a machine-readable report containing `checks["config.load"]["details"]["model"]` (`"gpt-6.3-astra"` on this host, 0 tokens).
-- **Structured Output Events (`--json` JSONL):**
+- **Structured Output Events (`--json` JSONL, Verified Live `2026-12-16` on `codex-cli 0.177.4`):**
   - `{"type": "thread.started", "thread_id": "<uuid>"}` (captures `cli_session_id`)
-  - `{"type": "item.completed", "item": {"id": "...", "type": "agent_message", "text": "...", "phase": "final_answer"}}`
+  - `{"type": "turn.started"}`
+  - `{"type": "item.started", "item": {"id": "...", "type": "command_execution", "command": "...", "status": "in_progress"}}`
+  - `{"type": "item.completed", "item": {"id": "...", "type": "agent_message"|"command_execution", "text": "...", "phase": "commentary"|"final_answer", "status": "completed"}}`
   - `{"type": "turn.completed", "usage": {"input_tokens": ..., "cached_input_tokens": ..., "output_tokens": ...}}`
 - **Session Resume (Verified Live):**
   - `codex.exe exec resume <thread_id> --config approval_policy="never" --config sandbox_mode="read-only" --skip-git-repo-check --json -o <staging_out_file> -` (run with `cwd=<cwd>` since `exec resume --help` omits `-C`, `-s`, `-a`).

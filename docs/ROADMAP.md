@@ -18,12 +18,33 @@ Delivered in Wave 5 (`62c5a7a`) and released as `v0.3.0`:
 
 ---
 
-## 3. v1.x Adversarial Relay Mode
-- **`Builder -> Reviewer -> Verifier` Staged Execution:** Structured relay pipeline deferred from v1 scope in [RIKA_ARCHITECTURE_SPEC.md](designs/RIKA_ARCHITECTURE_SPEC.md) (brainstorming → Spec Rev 1.2 → implementation plan).
+## 3. Wave 6 (`v0.4.0`): Cyber-Dojo UI Studio, Structured Live Telemetry & Model Discovery Ergonomics *(Track A — Design Spec Drafted)*
+- **Design Doc:** [2026-12-16-wave6-cyber-dojo-ui-studio-design.md](superpowers/specs/2026-12-16-wave6-cyber-dojo-ui-studio-design.md)
+- **Scope:**
+  - `agy` model-family deduplication, per-model `supported_efforts` validation (preventing `--effort` conflicts/errors on orchestrator and bounded-effort models), and benign `stderr` progress cleanup.
+  - Out-of-tree disk-persisted model cache (`model_cache.json`) for `0ms` startup model loading.
+  - Additive structured activity telemetry on `StreamEvent` (`activity`, `detail`, `sub_activity`) emitted across adapters, `orchestrator.py`, and `bakeoff.py`.
+  - Placeholder `# Brief` guard preventing accidental empty Round 1 council execution.
+  - Zero-build **Option A / Style A (Cyber-Dojo / Domain Expansion) / Layout 1 (Stage-First Cockpit)** UI overhaul: anchored searchable Model Picker Popover + Effort Guard, above-the-fold Task Composer, responsive HTML+SVG Mecha-Orb Stage, collapsible Raw SSE Console, persistent shared Inspector beside Tabbed Workspace, and WCAG Pause Motion toggle.
 
 ---
 
-## 4. Maintenance & Verification Backlog
+## 4. Wave 7 (`v0.5.0` / `v2.0`): Lead Orchestrator & Bounded Divide-and-Conquer Swarms *(Track B — Planned)*
+- **Scope Expansion Beyond v1:** Explicitly relaxes the original v1 "no 4th-LLM moderator" scope lock into a dedicated third orchestration mode alongside Blind Council and Parallel Bake-Off:
+  - **Selectable Lead Orchestrator Model:** Any authenticated CLI (`agy`, `codex`, or `claude`) decomposes complex tasks into a structured **Task Graph (DAG)** of specialized roles (absorbing the prior `Builder -> Reviewer -> Verifier` relay concept) with **disjoint file scopes** to prevent git merge conflicts.
+  - **Mandatory Human Checkpoint Before Fan-Out:** User reviews and edits the proposed Swarm DAG on the Style A Cyber-Dojo Canvas before launching workers.
+  - **Bounded Quota & Safety Guardrails:** `max_concurrent_workers`, `max_total_subtasks`, `max_depth = 2`, per-provider concurrency caps, isolated worktree execution per coding subtask, graceful 429 cooldown fallback, and orbiting sub-agent orbs rendered natively in the Cyber-Dojo UI slot prepared in Wave 6.
+
+---
+
+## 5. Deferred Future Advancements
+- **Optional `rika[ui]` Extra / Split UI Wheel:** Separate Starlette/Uvicorn UI dependencies into an optional `rika[ui]` extra (or companion wheel) if UI dependencies ever grow beyond the current thin local server footprint.
+- **Optional BYOK Vendor Python SDK Adapters:** Add optional API-key (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`) adapters behind `BaseAdapter` for headless CI/automation without replacing Rika's core unmodified official CLI subprocess engine (preserving flat-rate subscription compatibility and ToS boundaries).
+- **Long-Term Rust Core Rewrite Evaluation:** Re-evaluate porting the CLI/state/daemon core to Rust only after Track A and Track B UX/orchestration settle (cloud LLM inference dominates 99%+ of runtime today, so Python ergonomics take priority while the protocol evolves).
+
+---
+
+## 6. Maintenance & Verification Backlog
 - **Resolved in `475d8c2` (`v0.2.0`):**
   - Reordered `run_bakeoff` to check `phase` before `rooms.status == "ERROR"` and removed duplicate `_validate_agent_name` ([src/rika/bakeoff.py](../src/rika/bakeoff.py)).
   - Materialized a filtered read-only `.rika/` subset (`BRIEF.md`, `DECISIONS.md`, filtered `MANIFEST.md`, redacted `< N` artifacts; excluding Round `>= N`, `state.sqlite*`, `config.toml`, `deltas/`, `archive/`) inside `_IsolatedRetryWorkspace` ([src/rika/orchestrator.py](../src/rika/orchestrator.py)).
