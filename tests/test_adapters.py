@@ -1177,3 +1177,76 @@ def test_discover_models_edge_cases_and_reported_model_propagation(
     )
     assert turn_timeout.status == "TIMEOUT"
     assert turn_timeout.reported_model == "gemini-4-carbon-low"
+
+
+def test_run_probe_and_smoke_ignore_tempdir_cleanup_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rika.adapters.base as base_mod
+
+    recorded_calls: list[tuple[str | None, bool]] = []
+
+    class _CleanupGuardedTempDir:
+        def __init__(
+            self,
+            *,
+            prefix: str | None = None,
+            ignore_cleanup_errors: bool = False,
+        ) -> None:
+            recorded_calls.append((prefix, ignore_cleanup_errors))
+            self._ignore = ignore_cleanup_errors
+            self._path = tmp_path / f"td_{len(recorded_calls)}"
+            self._path.mkdir(parents=True, exist_ok=True)
+
+        def __enter__(self) -> str:
+            return str(self._path)
+
+        def __exit__(self, exc_type, exc, tb) -> None:
+            if not self._ignore:
+                raise PermissionError(
+                    32,
+                    "The process cannot access the file because it is being used by another process",
+                    str(self._path),
+                )
+
+    monkeypatch.setattr(base_mod.tempfile, "TemporaryDirectory", _CleanupGuardedTempDir)
+
+    async def _fake_run_subprocess(*args, **kwargs) -> RunOutput:
+        return RunOutput(
+            exit_code=0,
+            stdout="gemini-4-carbon-low\tGemini 4 Carbon\n",
+            stderr="",
+            timed_out=False,
+            duration_ms=5,
+            pid=1,
+            pgid=None,
+        )
+
+    monkeypatch.setattr(base_mod, "run_subprocess", _fake_run_subprocess)
+    monkeypatch.setattr(base_mod, "resolve_adapter_binary", lambda _prof: ["agy"])
+
+    adapter = AgyAdapter("agy", AgentProfileConfig(adapter="agy", model="gemini-4-carbon-low"))
+    probe_out = asyncio.run(adapter._run_probe(["agy", "models"]))
+    assert probe_out.exit_code == 0
+    assert "gemini-4-carbon-low" in probe_out.stdout
+
+    async def _fake_run_turn(*args, **kwargs) -> TurnResult:
+        return TurnResult(
+            status="OK",
+            cli_session_id=None,
+            artifact_path=None,
+            exit_code=0,
+            stderr_snippet="",
+            cooldown_sec=None,
+            duration_ms=5,
+        )
+
+    monkeypatch.setattr(adapter, "run_turn", _fake_run_turn)
+    health = asyncio.run(adapter.check_health(smoke=True))
+    assert health.smoke_ok is True
+    assert recorded_calls == [
+        ("rika_probe_", True),
+        ("rika_probe_", True),
+        ("rika_probe_", True),
+        ("rika_smoke_agy_", True),
+    ]

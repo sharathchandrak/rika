@@ -305,7 +305,9 @@ class CliAdapterBase:
         self, argv: list[str], *, timeout_sec: float = 15.0
     ) -> RunOutput:
         """Execute a short non-mutating CLI probe in an isolated temporary directory."""
-        with tempfile.TemporaryDirectory(prefix="rika_probe_") as tmp_dir:
+        with tempfile.TemporaryDirectory(
+            prefix="rika_probe_", ignore_cleanup_errors=True
+        ) as tmp_dir:
             return await run_subprocess(
                 argv,
                 stdin_text="",
@@ -386,7 +388,9 @@ class CliAdapterBase:
 
         smoke_ok: bool | None = None
         if smoke and authenticated is not False:
-            with tempfile.TemporaryDirectory(prefix=f"rika_smoke_{self.agent_name}_") as tmp_dir:
+            with tempfile.TemporaryDirectory(
+                prefix=f"rika_smoke_{self.agent_name}_", ignore_cleanup_errors=True
+            ) as tmp_dir:
                 smoke_root = Path(tmp_dir)
                 smoke_res = await self.run_turn(
                     "Reply with OK only.",
