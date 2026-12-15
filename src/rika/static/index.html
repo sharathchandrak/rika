@@ -3,15 +3,15 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Rika Discussion Room</title>
+    <title>Rika Domain</title>
     <link rel="stylesheet" href="/static/styles.css" />
     <script src="/static/app.js" defer></script>
   </head>
   <body>
     <header class="topbar">
       <div class="topbar-brand">
-        <h1 class="topbar-title">Rika</h1>
-        <span id="room-name-badge" class="badge badge-neutral">Room</span>
+        <h1 class="topbar-title">Rika Domain</h1>
+        <span id="room-name-badge" class="badge badge-neutral">default</span>
       </div>
       <div class="topbar-meta">
         <span id="sse-badge" class="badge badge-warn">SSE: Connecting</span>
@@ -30,10 +30,10 @@
     ></div>
 
     <main class="workspace-grid">
-      <!-- Left Column: Room status, Agent roster, Phase actions, Lock form -->
-      <section class="column col-left" aria-label="Room Controls and Agents">
+      <!-- Left Column: Domain status, Agent roster, Phase actions, Lock form -->
+      <section class="column col-left" aria-label="Domain Controls and Agents">
         <article class="card">
-          <h2 class="card-title">Room State</h2>
+          <h2 class="card-title">Domain State</h2>
           <dl class="kv-grid">
             <dt>Phase</dt>
             <dd id="room-phase">-</dd>
@@ -49,7 +49,16 @@
         </article>
 
         <article class="card">
-          <h2 class="card-title">Agent Roster</h2>
+          <div class="card-header-row">
+            <h2 class="card-title">Agent Roster</h2>
+            <button
+              id="detect-models-btn"
+              type="button"
+              class="btn btn-small btn-secondary"
+            >
+              Detect Models
+            </button>
+          </div>
           <ul id="agent-list" class="stack-list"></ul>
         </article>
 

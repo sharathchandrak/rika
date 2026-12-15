@@ -23,6 +23,10 @@ def test_static_ui_assets_exist_follow_csp_and_forbid_unsafe_dom() -> None:
 
     assert '<script src="/static/app.js"' in html
     assert '<link rel="stylesheet" href="/static/styles.css"' in html
+    assert "<title>Rika Domain</title>" in html
+    assert "Rika Domain" in html
+    assert "Domain State" in html
+    assert "detect-models-btn" in html
     assert "style=" not in html and "onclick=" not in html and "<style" not in html
 
     # No inline <script> blocks without a src attribute, and no inline on* handlers.
@@ -58,8 +62,11 @@ def test_static_ui_assets_exist_follow_csp_and_forbid_unsafe_dom() -> None:
         "/api/lock",
         "/api/bakeoff",
         "/api/clean",
+        "/api/agents/",
+        "/api/models/discover",
     ):
         assert endpoint in js, f"Missing endpoint reference in app.js: {endpoint}"
+    assert "detect-models-btn" in js
 
     for sse_event in ("snapshot", "stream", "heartbeat"):
         assert sse_event in js, f"Missing SSE event handler in app.js: {sse_event}"
@@ -121,30 +128,62 @@ def test_static_ui_served_over_authenticated_asgi(
         assert resp.headers.get("referrer-policy") == "no-referrer"
 
 
-def test_app_js_inspector_seq_prevents_stale_and_cleared_overwrites() -> None:
-    node_bin = shutil.which("node")
-    if not node_bin:
-        pytest.skip("node not installed")
-
-    app_js_path = STATIC_DIR / "app.js"
-    node_script = """
-const fs = require("fs");
-const vm = require("vm");
-
+_NODE_MAKE_ELEMENT_JS = """
 function makeElement(tag = "div") {
+  const classes = new Set();
+  const attributes = {};
   const el = {
     tagName: tag.toUpperCase(),
-    className: "",
+    id: "",
+    type: "",
+    title: "",
+    htmlFor: "",
     textContent: "",
     value: "",
     checked: false,
     disabled: false,
+    dataset: {},
     childNodes: [],
     listeners: {},
     classList: {
-      add() {},
-      remove() {},
-      toggle() {},
+      add(...names) {
+        for (const name of names) {
+          if (name) classes.add(name);
+        }
+      },
+      remove(...names) {
+        for (const name of names) {
+          classes.delete(name);
+        }
+      },
+      toggle(name, force) {
+        if (force === undefined) {
+          if (classes.has(name)) {
+            classes.delete(name);
+            return false;
+          }
+          classes.add(name);
+          return true;
+        }
+        if (force) {
+          classes.add(name);
+          return true;
+        }
+        classes.delete(name);
+        return false;
+      },
+      contains(name) {
+        return classes.has(name);
+      },
+    },
+    setAttribute(name, value) {
+      attributes[name] = String(value);
+      if (name === "id") this.id = String(value);
+    },
+    getAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(attributes, name)
+        ? attributes[name]
+        : null;
     },
     appendChild(child) {
       this.childNodes.push(child);
@@ -164,13 +203,55 @@ function makeElement(tag = "div") {
       }
     },
   };
+  Object.defineProperty(el, "className", {
+    get() {
+      return Array.from(classes).join(" ");
+    },
+    set(val) {
+      classes.clear();
+      for (const token of String(val || "").trim().split(/\\s+/)) {
+        if (token) classes.add(token);
+      }
+    },
+    enumerable: true,
+  });
   Object.defineProperty(el, "firstChild", {
     get() {
       return this.childNodes[0] || null;
     },
   });
+  Object.defineProperty(el, "children", {
+    get() {
+      return this.childNodes;
+    },
+  });
   return el;
 }
+"""
+
+
+def _run_app_js_in_node(script_body: str) -> None:
+    node_bin = shutil.which("node")
+    if not node_bin:
+        pytest.skip("node not installed")
+
+    app_js_path = STATIC_DIR / "app.js"
+    proc = subprocess.run(
+        [node_bin, "-e", _NODE_MAKE_ELEMENT_JS + "\n" + script_body, str(app_js_path)],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
+    assert "PASS" in proc.stdout
+
+
+def test_app_js_inspector_seq_prevents_stale_and_cleared_overwrites() -> None:
+    node_script = """
+const fs = require("fs");
+const vm = require("vm");
 
 const elements = {};
 for (const id of [
@@ -195,6 +276,7 @@ for (const id of [
   "heartbeat-meta",
   "inspector-title",
   "inspector-output",
+  "detect-models-btn",
   "refresh-state-btn",
   "toggle-decisions-view-btn",
   "clear-stream-btn",
@@ -232,7 +314,7 @@ FakeEventSource.prototype.addEventListener = function () {};
 FakeEventSource.prototype.close = function () {};
 
 const pendingInspector = [];
-const fetch = (url) => {
+const fetch = (url, opts) => {
   if (url === "/api/state") {
     return Promise.resolve({
       ok: true,
@@ -257,8 +339,15 @@ const fetch = (url) => {
       }),
     });
   }
+  if (url === "/api/models/discover") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ cached: false, discovered_at: null, agents: null }),
+    });
+  }
   return new Promise((resolve, reject) => {
-    pendingInspector.push({ url, resolve, reject });
+    pendingInspector.push({ url, opts, resolve, reject });
   });
 };
 
@@ -342,14 +431,532 @@ function collectButtons(root) {
   process.exit(1);
 });
 """
-    proc = subprocess.run(
-        [node_bin, "-e", node_script, str(app_js_path)],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
-    assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
-    assert "PASS" in proc.stdout
+    _run_app_js_in_node(node_script)
+
+
+def test_app_js_agent_reconciliation_preserves_drafts_and_enforces_phase_actions() -> None:
+    node_script = """
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const elements = {};
+for (const id of [
+  "action-feedback",
+  "sse-badge",
+  "room-name-badge",
+  "room-phase",
+  "room-status",
+  "room-round",
+  "room-decisions-rev",
+  "room-quorum",
+  "agent-list",
+  "decisions-list",
+  "decisions-md-view",
+  "rounds-list",
+  "brief-content",
+  "artifacts-list",
+  "worktrees-list",
+  "events-list",
+  "sse-stream-feed",
+  "heartbeat-meta",
+  "inspector-title",
+  "inspector-output",
+  "detect-models-btn",
+  "refresh-state-btn",
+  "toggle-decisions-view-btn",
+  "clear-stream-btn",
+  "inspector-clear-btn",
+  "council-form",
+  "critique-form",
+  "retry-form",
+  "bakeoff-form",
+  "clean-form",
+  "lock-form",
+]) {
+  elements[id] = makeElement();
+}
+elements["action-feedback"].className = "feedback-banner hidden";
+
+const actionButtons = {};
+const actionButtonList = [];
+for (const action of ["council", "critique", "retry", "lock", "bakeoff", "clean"]) {
+  const btn = makeElement("button");
+  btn.dataset.action = action;
+  btn.setAttribute("data-action", action);
+  actionButtons[action] = btn;
+  actionButtonList.push(btn);
+}
+
+const docListeners = {};
+const document = {
+  getElementById(id) {
+    if (!elements[id]) elements[id] = makeElement();
+    return elements[id];
+  },
+  createElement(tag) {
+    return makeElement(tag);
+  },
+  querySelectorAll(selector) {
+    if (selector === "button[data-action]") {
+      return actionButtonList;
+    }
+    return [];
+  },
+  addEventListener(type, fn) {
+    (docListeners[type] ||= []).push(fn);
+  },
+};
+
+let latestEventSource = null;
+function FakeEventSource(url) {
+  this.url = url;
+  this.listeners = {};
+  this.readyState = 1;
+  latestEventSource = this;
+}
+FakeEventSource.CLOSED = 2;
+FakeEventSource.prototype.addEventListener = function (type, fn) {
+  (this.listeners[type] ||= []).push(fn);
+};
+FakeEventSource.prototype.emit = function (type, ev) {
+  for (const fn of this.listeners[type] || []) {
+    fn(ev);
+  }
+};
+FakeEventSource.prototype.close = function () {
+  this.readyState = 2;
+};
+
+let currentState = {
+  room: { name: "", phase: "INIT", status: "IDLE", current_round: 0, decisions_rev: 0 },
+  quorum: { min_quorum: 2, effective_quorum: 2 },
+  lease_active: false,
+  brief_md: "Initial brief",
+  decisions_md: "",
+  decisions: [],
+  agents: [
+    {
+      name: "agy",
+      adapter: "agy",
+      enabled: true,
+      status: "READY",
+      turns: 1,
+      cooldown_until: null,
+      last_error: null,
+      configured_model: null,
+      configured_effort: null,
+      reported_model: null,
+      configurable: true,
+      effort_options: ["none", "low", "medium", "high", "xhigh", "max"],
+    },
+    {
+      name: "codex",
+      adapter: "codex",
+      enabled: true,
+      status: "READY",
+      turns: 0,
+      cooldown_until: null,
+      last_error: null,
+      configured_model: "gpt-5.3-codex",
+      configured_effort: "medium",
+      reported_model: null,
+      configurable: true,
+      effort_options: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+    },
+    {
+      name: "legacy_bot",
+      adapter: "legacy_bot",
+      enabled: false,
+      status: "READY",
+      turns: 0,
+      cooldown_until: null,
+      last_error: null,
+      configured_model: null,
+      configured_effort: null,
+      reported_model: null,
+      configurable: false,
+      effort_options: [],
+    },
+  ],
+  rounds: [],
+  events: [],
+  artifacts: [],
+  worktrees: [],
+};
+
+const fetchCalls = [];
+let nextAgentSaveResponse = null;
+const fetch = (url, opts = {}) => {
+  const parsedBody = opts.body ? JSON.parse(opts.body) : null;
+  fetchCalls.push({ url, method: opts.method || "GET", body: parsedBody });
+  if (url === "/api/state") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => currentState,
+    });
+  }
+  if (url === "/api/models/discover") {
+    if (parsedBody && parsedBody.cache_only) {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({ cached: false, discovered_at: null, agents: null }),
+      });
+    }
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        cached: false,
+        discovered_at: "2026-12-15T12:00:00Z",
+        agents: {
+          agy: {
+            agent_name: "agy",
+            adapter: "agy",
+            available: true,
+            default_model: "gemini-2.5-pro",
+            models: [
+              { id: "gemini-3-pro", label: "Gemini 3 Pro" },
+              { id: "gemini-2.5-flash", label: "Gemini 2.5 Flash" },
+            ],
+            detail: "",
+          },
+          codex: {
+            agent_name: "codex",
+            adapter: "codex",
+            available: false,
+            default_model: null,
+            models: [],
+            detail: "codex binary not found <img src=x onerror=alert(1)>",
+          },
+        },
+      }),
+    });
+  }
+  if (url === "/api/council") {
+    currentState = JSON.parse(JSON.stringify(currentState));
+    currentState.room.phase = "COUNCIL";
+    currentState.room.current_round = 1;
+    currentState.rounds = [{ round_no: 1, status: "COMPLETED" }];
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ status: "COMPLETED" }),
+    });
+  }
+  if (url.startsWith("/api/agents/")) {
+    const resp = nextAgentSaveResponse;
+    return Promise.resolve(resp);
+  }
+  return Promise.reject(new Error("Unexpected fetch: " + url));
+};
+
+const context = {
+  document,
+  EventSource: FakeEventSource,
+  fetch,
+  Date,
+  JSON,
+  String,
+  Array,
+  Object,
+  Promise,
+  encodeURIComponent,
+};
+
+vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), context);
+
+function collectByTag(root, tag) {
+  const out = [];
+  if (root.tagName === tag.toUpperCase()) out.push(root);
+  for (const ch of root.childNodes || []) {
+    out.push(...collectByTag(ch, tag));
+  }
+  return out;
+}
+
+function findFirstByClass(root, cls) {
+  if (root.classList && root.classList.contains(cls)) return root;
+  for (const ch of root.childNodes || []) {
+    const found = findFirstByClass(ch, cls);
+    if (found) return found;
+  }
+  return null;
+}
+
+(async () => {
+  // 1) Initial DOMContentLoaded disables all button[data-action] immediately and fires silent cache_only discover.
+  let resolveStateOnInit;
+  const origFetch = context.fetch;
+  let holdInitialState = true;
+  context.fetch = (url, opts) => {
+    if (url === "/api/state" && holdInitialState) {
+      fetchCalls.push({ url, method: (opts && opts.method) || "GET", body: null });
+      return new Promise((resolve) => {
+        resolveStateOnInit = resolve;
+      });
+    }
+    return origFetch(url, opts);
+  };
+
+  for (const fn of docListeners["DOMContentLoaded"] || []) fn();
+
+  for (const action of ["council", "critique", "retry", "lock", "bakeoff", "clean"]) {
+    assert.strictEqual(actionButtons[action].disabled, true, action + " should be disabled before snapshot");
+    assert.ok(actionButtons[action].title.length > 0, action + " should have disabled tooltip before snapshot");
+  }
+
+  // Let cache_only preload resolve before /api/state arrives; action-feedback must stay hidden.
+  await new Promise((r) => setTimeout(r, 10));
+  assert.strictEqual(elements["action-feedback"].classList.contains("hidden"), true);
+  const preloadCall = fetchCalls.find((c) => c.url === "/api/models/discover");
+  assert.ok(preloadCall, "Missing initial cache_only discovery call");
+  assert.deepStrictEqual(preloadCall.body, { cache_only: true });
+
+  // Resolve initial /api/state (INIT phase, round 0, quorum 2).
+  holdInitialState = false;
+  resolveStateOnInit({ ok: true, status: 200, json: async () => currentState });
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.strictEqual(elements["room-name-badge"].textContent, "default");
+  assert.strictEqual(actionButtons.council.disabled, false);
+  assert.strictEqual(actionButtons.clean.disabled, false);
+  assert.strictEqual(actionButtons.critique.disabled, true);
+  assert.strictEqual(actionButtons.retry.disabled, true);
+  assert.strictEqual(actionButtons.lock.disabled, true);
+  assert.strictEqual(actionButtons.bakeoff.disabled, true);
+
+  // 2) Detect Models button triggers refresh:true without locking Phase Actions.
+  elements["detect-models-btn"].dispatchEvent("click");
+  await new Promise((r) => setTimeout(r, 10));
+  const refreshCall = fetchCalls.filter((c) => c.url === "/api/models/discover")[1];
+  assert.deepStrictEqual(refreshCall.body, { refresh: true });
+  assert.strictEqual(actionButtons.council.disabled, false);
+
+  const agentRows = elements["agent-list"].children;
+  assert.strictEqual(agentRows.length, 3);
+  const agyLi = agentRows[0];
+  const codexLi = agentRows[1];
+  const legacyLi = agentRows[2];
+  assert.strictEqual(agyLi.dataset.agent, "agy");
+
+  const agyMeta = findFirstByClass(agyLi, "list-item-meta");
+  assert.strictEqual(agyMeta.textContent, "model: CLI default (detected: gemini-2.5-pro) | turns: 1");
+
+  const codexDiscovery = findFirstByClass(codexLi, "agent-discovery-detail");
+  assert.strictEqual(codexDiscovery.classList.contains("hidden"), false);
+  assert.ok(codexDiscovery.textContent.includes("<img src=x onerror=alert(1)>"));
+
+  const legacyButtons = collectByTag(legacyLi, "button");
+  const legacyConfigureBtn = legacyButtons.find((b) => b.textContent === "Configure" || b.textContent === "Close");
+  assert.ok(legacyConfigureBtn && legacyConfigureBtn.classList.contains("hidden"));
+
+  // Open Configure on agy, edit draft values, then emit 1 Hz SSE snapshot.
+  const agyButtons = collectByTag(agyLi, "button");
+  const agyConfigureBtn = agyButtons[0];
+  assert.strictEqual(agyConfigureBtn.textContent, "Configure");
+  agyConfigureBtn.dispatchEvent("click");
+  assert.strictEqual(agyConfigureBtn.textContent, "Close");
+
+  const agyEditor = findFirstByClass(agyLi, "agent-editor");
+  assert.strictEqual(agyEditor.classList.contains("hidden"), false);
+
+  const agyInputs = collectByTag(agyEditor, "input");
+  const enabledInput = agyInputs.find((i) => i.type === "checkbox");
+  const modelInput = agyInputs.find((i) => i.type === "text");
+  const effortSelect = collectByTag(agyEditor, "select")[0];
+  const datalistEl = collectByTag(agyEditor, "datalist")[0];
+  assert.ok(enabledInput && modelInput && effortSelect && datalistEl);
+  assert.strictEqual(modelInput.getAttribute("list"), datalistEl.id);
+  assert.strictEqual(datalistEl.children.length, 3);
+  assert.strictEqual(effortSelect.children.length, 7); // "" CLI default + 6 options
+
+  const datalistOpt0Before = datalistEl.children[0];
+  const effortOpt0Before = effortSelect.children[0];
+
+  enabledInput.checked = false;
+  enabledInput.dispatchEvent("change");
+  modelInput.value = "gemini-3-pro";
+  modelInput.dispatchEvent("input");
+  effortSelect.value = "high";
+  effortSelect.dispatchEvent("change");
+
+  const sseState1 = JSON.parse(JSON.stringify(currentState));
+  sseState1.agents[0].reported_model = "gemini-2.5-pro";
+  sseState1.agents[1].reported_model = "gpt-5.2";
+  latestEventSource.emit("snapshot", { data: JSON.stringify(sseState1) });
+
+  assert.strictEqual(elements["agent-list"].children[0], agyLi, "1 Hz SSE rebuilt <li> instead of reconciling in place");
+  assert.strictEqual(agyEditor.classList.contains("hidden"), false, "Editor closed during SSE tick");
+  assert.strictEqual(enabledInput.checked, false, "Enabled draft lost during SSE tick");
+  assert.strictEqual(modelInput.value, "gemini-3-pro", "Model draft lost during SSE tick");
+  assert.strictEqual(effortSelect.value, "high", "Effort draft lost during SSE tick");
+  assert.strictEqual(datalistEl.children[0], datalistOpt0Before, "<datalist> options rebuilt despite unchanged key");
+  assert.strictEqual(effortSelect.children[0], effortOpt0Before, "<select> options rebuilt despite unchanged key");
+
+  assert.strictEqual(agyMeta.textContent, "model: CLI default (reported: gemini-2.5-pro) | turns: 1");
+  const codexMeta = findFirstByClass(codexLi, "list-item-meta");
+  assert.strictEqual(codexMeta.textContent, "model: gpt-5.3-codex (reported: gpt-5.2) | effort: medium | turns: 0");
+
+  // 3) Cancel clears draft and resets inputs; Save failure preserves draft; Save success closes editor.
+  const editorBtns = collectByTag(agyEditor, "button");
+  const saveBtn = editorBtns.find((b) => b.textContent === "Save");
+  const cancelBtn = editorBtns.find((b) => b.textContent === "Cancel");
+  assert.ok(saveBtn && cancelBtn);
+
+  cancelBtn.dispatchEvent("click");
+  assert.strictEqual(agyEditor.classList.contains("hidden"), true);
+  assert.strictEqual(agyConfigureBtn.textContent, "Configure");
+  assert.strictEqual(enabledInput.checked, true);
+  assert.strictEqual(modelInput.value, "");
+  assert.strictEqual(effortSelect.value, "");
+
+  // Re-open, edit invalid draft, fail Save -> keep editor & draft open.
+  agyConfigureBtn.dispatchEvent("click");
+  modelInput.value = "../bad";
+  modelInput.dispatchEvent("input");
+  nextAgentSaveResponse = {
+    ok: false,
+    status: 400,
+    json: async () => ({ error: "Invalid model identifier" }),
+  };
+  saveBtn.dispatchEvent("click");
+  await new Promise((r) => setTimeout(r, 10));
+
+  assert.strictEqual(agyEditor.classList.contains("hidden"), false, "Failed save must keep editor open");
+  assert.strictEqual(modelInput.value, "../bad", "Failed save must preserve draft");
+  assert.ok(elements["action-feedback"].textContent.includes("Invalid model identifier"));
+
+  // Fix draft, succeed Save -> POST /api/agents/agy, close editor, refresh state.
+  modelInput.value = "gemini-3-pro";
+  modelInput.dispatchEvent("input");
+  effortSelect.value = "high";
+  effortSelect.dispatchEvent("change");
+  enabledInput.checked = true;
+  enabledInput.dispatchEvent("change");
+
+  currentState = JSON.parse(JSON.stringify(currentState));
+  currentState.agents[0].configured_model = "gemini-3-pro";
+  currentState.agents[0].configured_effort = "high";
+
+  nextAgentSaveResponse = {
+    ok: true,
+    status: 200,
+    json: async () => ({
+      agent_name: "agy",
+      adapter: "agy",
+      enabled: true,
+      configured_model: "gemini-3-pro",
+      configured_effort: "high",
+      session_archived: true,
+    }),
+  };
+  saveBtn.dispatchEvent("click");
+  await new Promise((r) => setTimeout(r, 10));
+
+  const saveCall = fetchCalls.find((c) => c.url === "/api/agents/agy" && c.body && c.body.model === "gemini-3-pro");
+  assert.ok(saveCall);
+  assert.deepStrictEqual(saveCall.body, { enabled: true, model: "gemini-3-pro", effort: "high" });
+  assert.strictEqual(agyEditor.classList.contains("hidden"), true);
+  assert.strictEqual(agyMeta.textContent, "model: gemini-3-pro | effort: high | turns: 1");
+
+  // Phase/lease/quorum availability matrix via SSE snapshots.
+  const emitPhase = (overrides) => {
+    const s = JSON.parse(JSON.stringify(currentState));
+    Object.assign(s, overrides);
+    if (overrides.room) s.room = Object.assign({}, currentState.room, overrides.room);
+    if (overrides.quorum) s.quorum = Object.assign({}, currentState.quorum, overrides.quorum);
+    latestEventSource.emit("snapshot", { data: JSON.stringify(s) });
+  };
+
+  // lease_active: true disables all 6
+  emitPhase({ lease_active: true });
+  for (const a of ["council", "critique", "retry", "lock", "bakeoff", "clean"]) {
+    assert.strictEqual(actionButtons[a].disabled, true);
+    assert.strictEqual(actionButtons[a].title, "Domain lease active");
+  }
+
+  // effective_quorum === 0 in COUNCIL with PARTIAL_OK
+  emitPhase({
+    lease_active: false,
+    room: { phase: "COUNCIL", status: "IDLE", current_round: 1 },
+    quorum: { min_quorum: 2, effective_quorum: 0 },
+    rounds: [{ round_no: 1, status: "PARTIAL_OK" }],
+  });
+  assert.strictEqual(actionButtons.council.disabled, true);
+  assert.strictEqual(actionButtons.critique.disabled, true);
+  assert.strictEqual(actionButtons.critique.title, "Enable at least one agent");
+  assert.strictEqual(actionButtons.retry.disabled, true);
+  assert.strictEqual(actionButtons.retry.title, "Enable at least one agent");
+  assert.strictEqual(actionButtons.lock.disabled, false);
+  assert.strictEqual(actionButtons.bakeoff.disabled, true);
+  assert.strictEqual(actionButtons.clean.disabled, false);
+
+  // INIT + QUORUM_NOT_MET -> retry enabled, council disabled
+  emitPhase({
+    room: { phase: "INIT", status: "IDLE", current_round: 0 },
+    quorum: { min_quorum: 2, effective_quorum: 2 },
+    rounds: [{ round_no: 1, status: "QUORUM_NOT_MET" }],
+  });
+  assert.strictEqual(actionButtons.council.disabled, true);
+  assert.strictEqual(actionButtons.retry.disabled, false);
+  assert.strictEqual(actionButtons.critique.disabled, true);
+  assert.strictEqual(actionButtons.lock.disabled, true);
+  assert.strictEqual(actionButtons.bakeoff.disabled, true);
+  assert.strictEqual(actionButtons.clean.disabled, false);
+
+  // LOCKED + PARTIAL_OK -> retry disabled, critique/lock/bakeoff/clean enabled
+  emitPhase({
+    room: { phase: "LOCKED", status: "IDLE", current_round: 1 },
+    rounds: [{ round_no: 1, status: "PARTIAL_OK" }],
+  });
+  assert.strictEqual(actionButtons.council.disabled, true);
+  assert.strictEqual(actionButtons.critique.disabled, false);
+  assert.strictEqual(actionButtons.retry.disabled, true);
+  assert.strictEqual(actionButtons.lock.disabled, false);
+  assert.strictEqual(actionButtons.bakeoff.disabled, false);
+  assert.strictEqual(actionButtons.clean.disabled, false);
+
+  // LOCKED + ERROR -> bakeoff disabled with hint
+  emitPhase({
+    room: { phase: "LOCKED", status: "ERROR", current_round: 1 },
+    rounds: [{ round_no: 1, status: "COMPLETED" }],
+  });
+  assert.strictEqual(actionButtons.bakeoff.disabled, true);
+  assert.strictEqual(actionButtons.bakeoff.title, "Bake-off requires LOCKED or BAKEOFF phase and non-ERROR status");
+
+  // BAKEOFF + IDLE + PARTIAL_OK -> critique & retry disabled, lock/bakeoff/clean enabled
+  emitPhase({
+    room: { phase: "BAKEOFF", status: "IDLE", current_round: 2 },
+    rounds: [{ round_no: 2, status: "PARTIAL_OK" }],
+  });
+  assert.strictEqual(actionButtons.council.disabled, true);
+  assert.strictEqual(actionButtons.critique.disabled, true);
+  assert.strictEqual(actionButtons.retry.disabled, true);
+  assert.strictEqual(actionButtons.lock.disabled, false);
+  assert.strictEqual(actionButtons.bakeoff.disabled, false);
+  assert.strictEqual(actionButtons.clean.disabled, false);
+
+  // postAction finally re-evaluates availability instead of blindly enabling all buttons.
+  emitPhase({
+    room: { phase: "INIT", status: "IDLE", current_round: 0 },
+    quorum: { min_quorum: 2, effective_quorum: 2 },
+    rounds: [],
+  });
+  elements["council-form"].dispatchEvent("submit");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.strictEqual(actionButtons.council.disabled, true);
+  assert.strictEqual(actionButtons.critique.disabled, false);
+  assert.strictEqual(actionButtons.lock.disabled, false);
+  assert.strictEqual(actionButtons.bakeoff.disabled, true);
+
+  console.log("PASS");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    _run_app_js_in_node(node_script)
 

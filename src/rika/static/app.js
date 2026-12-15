@@ -4,10 +4,19 @@
   const MAX_STREAM_LINES = 250;
 
   let actionInFlight = false;
+  let discoverInFlight = false;
+  let hasLiveDiscovery = false;
   let showDecisionsMarkdown = false;
   let lastSnapshot = null;
   let eventSource = null;
   let inspectorSeq = 0;
+  let agentRowSeq = 0;
+  let discoveredModels = {};
+  let openEditors = {};
+  let editorDrafts = {};
+  let savingAgents = {};
+  let renderedDatalistKeys = {};
+  let renderedEffortKeys = {};
 
   function byId(id) {
     return document.getElementById(id);
@@ -76,12 +85,172 @@
     banner.textContent = text;
   }
 
-  function setActionsDisabled(disabled) {
-    actionInFlight = disabled;
-    const buttons = document.querySelectorAll("button[data-action]");
-    for (let i = 0; i < buttons.length; i += 1) {
-      buttons[i].disabled = disabled;
+  function setActionButtonState(btn, enabled, disabledHint) {
+    btn.disabled = !enabled;
+    btn.title = enabled ? "" : disabledHint;
+  }
+
+  function evaluatePhaseAction(
+    action,
+    phase,
+    roomStatus,
+    currentRound,
+    effectiveQuorum,
+    latestStatus
+  ) {
+    if (action === "council") {
+      if (
+        phase === "INIT" &&
+        currentRound === 0 &&
+        latestStatus !== "QUORUM_NOT_MET" &&
+        effectiveQuorum >= 1
+      ) {
+        return { enabled: true, hint: "" };
+      }
+      if (effectiveQuorum < 1) {
+        return { enabled: false, hint: "Enable at least one agent" };
+      }
+      if (latestStatus === "QUORUM_NOT_MET") {
+        return { enabled: false, hint: "Use Retry Round after QUORUM_NOT_MET" };
+      }
+      return {
+        enabled: false,
+        hint: "Council is only available in INIT phase before round 1",
+      };
     }
+    if (action === "critique") {
+      if (
+        (phase === "COUNCIL" || phase === "CRITIQUE" || phase === "LOCKED") &&
+        latestStatus !== "QUORUM_NOT_MET" &&
+        effectiveQuorum >= 1
+      ) {
+        return { enabled: true, hint: "" };
+      }
+      if (effectiveQuorum < 1) {
+        return { enabled: false, hint: "Enable at least one agent" };
+      }
+      if (latestStatus === "QUORUM_NOT_MET") {
+        return { enabled: false, hint: "Use Retry Round after QUORUM_NOT_MET" };
+      }
+      return {
+        enabled: false,
+        hint: "Critique requires COUNCIL, CRITIQUE, or LOCKED phase",
+      };
+    }
+    if (action === "retry") {
+      if (
+        (latestStatus === "PARTIAL_OK" || latestStatus === "QUORUM_NOT_MET") &&
+        phase !== "BAKEOFF" &&
+        !(phase === "LOCKED" && latestStatus === "PARTIAL_OK") &&
+        effectiveQuorum >= 1
+      ) {
+        return { enabled: true, hint: "" };
+      }
+      if (effectiveQuorum < 1) {
+        return { enabled: false, hint: "Enable at least one agent" };
+      }
+      if (phase === "BAKEOFF") {
+        return { enabled: false, hint: "Retry is unavailable in BAKEOFF phase" };
+      }
+      if (phase === "LOCKED" && latestStatus === "PARTIAL_OK") {
+        return {
+          enabled: false,
+          hint: "Retry is unavailable in LOCKED phase after PARTIAL_OK",
+        };
+      }
+      return {
+        enabled: false,
+        hint: "Retry requires PARTIAL_OK or QUORUM_NOT_MET latest round",
+      };
+    }
+    if (action === "lock") {
+      const ok = phase !== "INIT";
+      return {
+        enabled: ok,
+        hint: ok ? "" : "Lock Decision requires leaving INIT phase",
+      };
+    }
+    if (action === "bakeoff") {
+      if (
+        (phase === "LOCKED" || phase === "BAKEOFF") &&
+        roomStatus !== "ERROR" &&
+        effectiveQuorum >= 1
+      ) {
+        return { enabled: true, hint: "" };
+      }
+      if (effectiveQuorum < 1) {
+        return { enabled: false, hint: "Enable at least one agent" };
+      }
+      return {
+        enabled: false,
+        hint: "Bake-off requires LOCKED or BAKEOFF phase and non-ERROR status",
+      };
+    }
+    if (action === "clean") {
+      return { enabled: true, hint: "" };
+    }
+    return null;
+  }
+
+  function updateActionAvailability(state) {
+    const buttons = document.querySelectorAll("button[data-action]");
+    if (!buttons || buttons.length === 0) {
+      return;
+    }
+
+    if (!state || typeof state !== "object") {
+      for (let i = 0; i < buttons.length; i += 1) {
+        setActionButtonState(buttons[i], false, "Waiting for domain state");
+      }
+      return;
+    }
+
+    if (actionInFlight) {
+      for (let i = 0; i < buttons.length; i += 1) {
+        setActionButtonState(buttons[i], false, "Action in progress");
+      }
+      return;
+    }
+
+    if (Boolean(state.lease_active)) {
+      for (let i = 0; i < buttons.length; i += 1) {
+        setActionButtonState(buttons[i], false, "Domain lease active");
+      }
+      return;
+    }
+
+    const room = state.room || {};
+    const phase = room.phase;
+    const roomStatus = room.status;
+    const currentRound = Number(room.current_round || 0);
+    const quorum = state.quorum || {};
+    const effectiveQuorum = Number(quorum.effective_quorum || 0);
+    const rounds = Array.isArray(state.rounds) ? state.rounds : [];
+    const latestStatus = rounds.length > 0 ? rounds[rounds.length - 1].status : null;
+
+    for (let i = 0; i < buttons.length; i += 1) {
+      const btn = buttons[i];
+      const action =
+        (btn.dataset && btn.dataset.action) ||
+        (typeof btn.getAttribute === "function" ? btn.getAttribute("data-action") : "") ||
+        "";
+      const result = evaluatePhaseAction(
+        action,
+        phase,
+        roomStatus,
+        currentRound,
+        effectiveQuorum,
+        latestStatus
+      );
+      if (result) {
+        setActionButtonState(btn, result.enabled, result.hint);
+      }
+    }
+  }
+
+  function setActionsDisabled(disabled) {
+    actionInFlight = Boolean(disabled);
+    updateActionAvailability(lastSnapshot);
   }
 
   function setSseStatus(label, variant) {
@@ -98,7 +267,7 @@
     const quorum = state.quorum || {};
     const nameBadge = byId("room-name-badge");
     if (nameBadge) {
-      nameBadge.textContent = room.name ? String(room.name) : "Room";
+      nameBadge.textContent = room.name ? String(room.name) : "default";
     }
     byId("room-phase").textContent = room.phase ? String(room.phase) : "-";
     byId("room-status").textContent = room.status ? String(room.status) : "-";
@@ -117,10 +286,487 @@
     byId("room-quorum").textContent = String(eff) + " / " + String(minQ);
   }
 
+  function snapshotDraftForAgent(agent) {
+    return {
+      enabled: Boolean(agent && agent.enabled),
+      model: agent && agent.configured_model ? String(agent.configured_model) : "",
+      effort: agent && agent.configured_effort ? String(agent.configured_effort) : "",
+    };
+  }
+
+  function formatAgentMeta(name, agent) {
+    const configuredModel =
+      agent && agent.configured_model ? String(agent.configured_model) : "";
+    const reportedModel =
+      agent && agent.reported_model ? String(agent.reported_model) : "";
+    const configuredEffort =
+      agent && agent.configured_effort ? String(agent.configured_effort) : "";
+    const discovery = discoveredModels[name] || null;
+    const detectedDefault =
+      discovery && discovery.default_model ? String(discovery.default_model) : "";
+
+    let modelPart = "";
+    if (configuredModel && reportedModel && configuredModel !== reportedModel) {
+      modelPart =
+        "model: " + configuredModel + " (reported: " + reportedModel + ")";
+    } else if (configuredModel) {
+      modelPart = "model: " + configuredModel;
+    } else if (reportedModel) {
+      modelPart = "model: CLI default (reported: " + reportedModel + ")";
+    } else {
+      modelPart =
+        "model: CLI default" +
+        (detectedDefault ? " (detected: " + detectedDefault + ")" : "");
+    }
+
+    const parts = [modelPart];
+    if (configuredEffort) {
+      parts.push("effort: " + configuredEffort);
+    }
+    parts.push(
+      "turns: " +
+        String(
+          agent && agent.turns !== undefined && agent.turns !== null
+            ? agent.turns
+            : 0
+        )
+    );
+    if (agent && agent.cooldown_until) {
+      parts.push("cooldown_until: " + String(agent.cooldown_until));
+    }
+    return parts.join(" | ");
+  }
+
+  function syncAgentDatalist(name, datalistEl) {
+    const discovery = discoveredModels[name] || null;
+    const models =
+      discovery && Array.isArray(discovery.models) ? discovery.models : [];
+    const items = [];
+    const seen = {};
+    for (let i = 0; i < models.length; i += 1) {
+      const m = models[i];
+      if (m && typeof m.id === "string" && m.id && !seen[m.id]) {
+        seen[m.id] = true;
+        items.push({
+          id: m.id,
+          label: typeof m.label === "string" && m.label ? m.label : m.id,
+        });
+      }
+    }
+    if (
+      discovery &&
+      typeof discovery.default_model === "string" &&
+      discovery.default_model &&
+      !seen[discovery.default_model]
+    ) {
+      seen[discovery.default_model] = true;
+      items.push({
+        id: discovery.default_model,
+        label: discovery.default_model + " (CLI default)",
+      });
+    }
+    const signature = JSON.stringify(items);
+    if (renderedDatalistKeys[name] === signature) {
+      return;
+    }
+    renderedDatalistKeys[name] = signature;
+    clearChildren(datalistEl);
+    for (let i = 0; i < items.length; i += 1) {
+      const opt = document.createElement("option");
+      opt.value = items[i].id;
+      opt.textContent = items[i].label;
+      datalistEl.appendChild(opt);
+    }
+  }
+
+  function syncAgentEffortOptions(name, effortSelect, agent) {
+    const rawOptions =
+      agent && Array.isArray(agent.effort_options) ? agent.effort_options : [];
+    const effortOptions = [];
+    const seen = {};
+    for (let i = 0; i < rawOptions.length; i += 1) {
+      const val = String(rawOptions[i] || "");
+      if (val && !seen[val]) {
+        seen[val] = true;
+        effortOptions.push(val);
+      }
+    }
+    const configuredEffort =
+      agent && agent.configured_effort ? String(agent.configured_effort) : "";
+    if (configuredEffort && !seen[configuredEffort]) {
+      seen[configuredEffort] = true;
+      effortOptions.push(configuredEffort);
+    }
+    const signature = JSON.stringify(effortOptions);
+    if (renderedEffortKeys[name] === signature) {
+      return false;
+    }
+    renderedEffortKeys[name] = signature;
+    clearChildren(effortSelect);
+    const defaultOpt = document.createElement("option");
+    defaultOpt.value = "";
+    defaultOpt.textContent = "CLI default";
+    effortSelect.appendChild(defaultOpt);
+    for (let i = 0; i < effortOptions.length; i += 1) {
+      const opt = document.createElement("option");
+      opt.value = effortOptions[i];
+      opt.textContent = effortOptions[i];
+      effortSelect.appendChild(opt);
+    }
+    return true;
+  }
+
+  function syncEditorButtons(refs, name) {
+    const isSaving = Boolean(savingAgents[name]);
+    refs.saveBtn.disabled = isSaving;
+    refs.saveBtn.textContent = isSaving ? "Saving..." : "Save";
+    refs.cancelBtn.disabled = isSaving;
+    refs.configureBtn.disabled = isSaving;
+  }
+
+  async function saveAgentConfig(name, li) {
+    if (savingAgents[name]) {
+      return false;
+    }
+    const refs = li._rikaRefs;
+    const enabled = Boolean(refs.enabledInput.checked);
+    const rawModel = String(refs.modelInput.value || "").trim();
+    const rawEffort = String(refs.effortSelect.value || "").trim();
+    editorDrafts[name] = {
+      enabled: enabled,
+      model: rawModel,
+      effort: rawEffort,
+    };
+
+    savingAgents[name] = true;
+    syncEditorButtons(refs, name);
+    setFeedback("Saving configuration for " + name + "...", "info");
+
+    try {
+      const resp = await fetch("/api/agents/" + encodeURIComponent(name), {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({
+          enabled: enabled,
+          model: rawModel ? rawModel : null,
+          effort: rawEffort ? rawEffort : null,
+        }),
+      });
+      let data = null;
+      try {
+        data = await resp.json();
+      } catch (parseErr) {
+        data = null;
+      }
+
+      if (!resp.ok) {
+        const msg =
+          data && data.error
+            ? String(data.error)
+            : "HTTP " + String(resp.status);
+        setFeedback(
+          "Failed to save " + name + " (" + String(resp.status) + "): " + msg,
+          "err"
+        );
+        return false;
+      }
+
+      delete openEditors[name];
+      delete editorDrafts[name];
+      if (li._rikaAgent) {
+        li._rikaAgent.enabled = Boolean(
+          data && data.enabled !== undefined ? data.enabled : enabled
+        );
+        li._rikaAgent.configured_model =
+          data && data.configured_model !== undefined
+            ? data.configured_model
+            : rawModel || null;
+        li._rikaAgent.configured_effort =
+          data && data.configured_effort !== undefined
+            ? data.configured_effort
+            : rawEffort || null;
+        updateAgentRow(li, li._rikaAgent, true);
+      }
+      setFeedback("Saved configuration for " + name + ".", "ok");
+      await fetchState();
+      return true;
+    } catch (err) {
+      setFeedback("Failed to save " + name + ": " + String(err), "err");
+      return false;
+    } finally {
+      delete savingAgents[name];
+      syncEditorButtons(refs, name);
+    }
+  }
+
+  function updateAgentRow(li, agent, forceSyncInputs) {
+    li._rikaAgent = agent;
+    const refs = li._rikaRefs;
+    const name = String((agent && agent.name) || li.dataset.agent || "unknown");
+
+    refs.titleEl.textContent =
+      name + " (" + String((agent && agent.adapter) || name || "-") + ")";
+
+    refs.enabledBadge.className =
+      "badge " + (agent && agent.enabled ? "badge-neutral" : "badge-warn");
+    refs.enabledBadge.textContent =
+      agent && agent.enabled ? "ENABLED" : "DISABLED";
+
+    refs.statusBadge.className =
+      "badge " + statusBadgeVariant(agent && agent.status);
+    refs.statusBadge.textContent = String((agent && agent.status) || "READY");
+
+    refs.metaEl.textContent = formatAgentMeta(name, agent);
+
+    const discovery = discoveredModels[name] || null;
+    const showDiscoveryDetail = Boolean(
+      discovery &&
+        (discovery.available === false ||
+          (typeof discovery.detail === "string" && discovery.detail.trim() !== ""))
+    );
+    if (showDiscoveryDetail) {
+      const detailText =
+        typeof discovery.detail === "string" && discovery.detail.trim()
+          ? discovery.detail.trim()
+          : "Adapter unavailable";
+      refs.discoveryEl.textContent = "discovery: " + detailText;
+      refs.discoveryEl.classList.remove("hidden");
+    } else {
+      refs.discoveryEl.textContent = "";
+      refs.discoveryEl.classList.add("hidden");
+    }
+
+    if (agent && agent.last_error) {
+      refs.errEl.textContent = String(agent.last_error);
+      refs.errEl.classList.remove("hidden");
+    } else {
+      refs.errEl.textContent = "";
+      refs.errEl.classList.add("hidden");
+    }
+
+    const configurable = !(agent && agent.configurable === false);
+    if (!configurable) {
+      delete openEditors[name];
+      delete editorDrafts[name];
+    }
+    refs.configureBtn.classList.toggle("hidden", !configurable);
+
+    const isOpen = configurable && Boolean(openEditors[name]);
+    refs.configureBtn.textContent = isOpen ? "Close" : "Configure";
+    refs.editorEl.classList.toggle("hidden", !isOpen);
+
+    const prevEffort = isOpen
+      ? String(
+          refs.effortSelect.value ||
+            (editorDrafts[name] ? editorDrafts[name].effort : "") ||
+            ""
+        )
+      : "";
+    syncAgentDatalist(name, refs.datalistEl);
+    const effortRebuilt = syncAgentEffortOptions(name, refs.effortSelect, agent);
+
+    if (!isOpen) {
+      const base = snapshotDraftForAgent(agent);
+      refs.enabledInput.checked = base.enabled;
+      refs.modelInput.value = base.model;
+      refs.effortSelect.value = base.effort;
+    } else if (forceSyncInputs) {
+      const draft = editorDrafts[name] || snapshotDraftForAgent(agent);
+      refs.enabledInput.checked = Boolean(draft.enabled);
+      refs.modelInput.value = String(draft.model || "");
+      refs.effortSelect.value = String(draft.effort || "");
+    } else if (effortRebuilt) {
+      refs.effortSelect.value = prevEffort;
+    }
+
+    syncEditorButtons(refs, name);
+  }
+
+  function buildAgentRow(name, agent) {
+    const rowUid = ++agentRowSeq;
+    const li = document.createElement("li");
+    li.className = "list-item";
+    li.dataset.agent = name;
+
+    const row = document.createElement("div");
+    row.className = "list-item-row";
+
+    const titleEl = document.createElement("span");
+    titleEl.className = "list-item-title";
+    row.appendChild(titleEl);
+
+    const badges = document.createElement("div");
+    badges.className = "list-item-row";
+    const enabledBadge = makeBadge("ENABLED", "badge-neutral");
+    const statusBadge = makeBadge("READY", "badge-ok");
+    const configureBtn = document.createElement("button");
+    configureBtn.type = "button";
+    configureBtn.className = "btn btn-small btn-secondary";
+    configureBtn.textContent = "Configure";
+    badges.appendChild(enabledBadge);
+    badges.appendChild(statusBadge);
+    badges.appendChild(configureBtn);
+    row.appendChild(badges);
+    li.appendChild(row);
+
+    const metaEl = document.createElement("div");
+    metaEl.className = "list-item-meta";
+    li.appendChild(metaEl);
+
+    const discoveryEl = document.createElement("div");
+    discoveryEl.className = "agent-discovery-detail hidden";
+    li.appendChild(discoveryEl);
+
+    const errEl = document.createElement("div");
+    errEl.className = "list-item-error hidden";
+    li.appendChild(errEl);
+
+    const editorEl = document.createElement("div");
+    editorEl.className = "agent-editor hidden";
+
+    const grid = document.createElement("div");
+    grid.className = "agent-editor-grid";
+
+    const enabledLabel = document.createElement("label");
+    enabledLabel.className = "checkbox-row";
+    const enabledInput = document.createElement("input");
+    enabledInput.type = "checkbox";
+    enabledInput.id = "agent-enabled-" + String(rowUid);
+    enabledLabel.htmlFor = enabledInput.id;
+    const enabledText = document.createElement("span");
+    enabledText.textContent = "Enabled";
+    enabledLabel.appendChild(enabledInput);
+    enabledLabel.appendChild(enabledText);
+    grid.appendChild(enabledLabel);
+
+    const modelField = document.createElement("div");
+    modelField.className = "agent-editor-field";
+    const modelLabel = document.createElement("label");
+    modelLabel.className = "field-label";
+    modelLabel.textContent = "Model";
+    const modelInput = document.createElement("input");
+    modelInput.type = "text";
+    modelInput.className = "input-text";
+    modelInput.id = "agent-model-" + String(rowUid);
+    modelInput.placeholder = "CLI default";
+    modelLabel.htmlFor = modelInput.id;
+    const datalistEl = document.createElement("datalist");
+    datalistEl.id = "agent-models-" + String(rowUid);
+    modelInput.setAttribute("list", datalistEl.id);
+    modelField.appendChild(modelLabel);
+    modelField.appendChild(modelInput);
+    modelField.appendChild(datalistEl);
+    grid.appendChild(modelField);
+
+    const effortField = document.createElement("div");
+    effortField.className = "agent-editor-field";
+    const effortLabel = document.createElement("label");
+    effortLabel.className = "field-label";
+    effortLabel.textContent = "Effort";
+    const effortSelect = document.createElement("select");
+    effortSelect.className = "input-select";
+    effortSelect.id = "agent-effort-" + String(rowUid);
+    effortLabel.htmlFor = effortSelect.id;
+    effortField.appendChild(effortLabel);
+    effortField.appendChild(effortSelect);
+    grid.appendChild(effortField);
+
+    editorEl.appendChild(grid);
+
+    const actionsRow = document.createElement("div");
+    actionsRow.className = "agent-editor-actions";
+    const saveBtn = document.createElement("button");
+    saveBtn.type = "button";
+    saveBtn.className = "btn btn-small btn-primary";
+    saveBtn.textContent = "Save";
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "btn btn-small btn-secondary";
+    cancelBtn.textContent = "Cancel";
+    actionsRow.appendChild(saveBtn);
+    actionsRow.appendChild(cancelBtn);
+    editorEl.appendChild(actionsRow);
+
+    li.appendChild(editorEl);
+
+    li._rikaRefs = {
+      titleEl: titleEl,
+      enabledBadge: enabledBadge,
+      statusBadge: statusBadge,
+      configureBtn: configureBtn,
+      metaEl: metaEl,
+      discoveryEl: discoveryEl,
+      errEl: errEl,
+      editorEl: editorEl,
+      enabledInput: enabledInput,
+      modelInput: modelInput,
+      datalistEl: datalistEl,
+      effortSelect: effortSelect,
+      saveBtn: saveBtn,
+      cancelBtn: cancelBtn,
+    };
+    li._rikaAgent = agent;
+
+    configureBtn.addEventListener("click", function () {
+      if (openEditors[name]) {
+        delete openEditors[name];
+        delete editorDrafts[name];
+        updateAgentRow(li, li._rikaAgent, true);
+      } else {
+        openEditors[name] = true;
+        editorDrafts[name] = snapshotDraftForAgent(li._rikaAgent);
+        updateAgentRow(li, li._rikaAgent, true);
+      }
+    });
+
+    enabledInput.addEventListener("change", function () {
+      if (!editorDrafts[name]) {
+        editorDrafts[name] = snapshotDraftForAgent(li._rikaAgent);
+      }
+      editorDrafts[name].enabled = Boolean(enabledInput.checked);
+    });
+
+    const syncModelDraft = function () {
+      if (!editorDrafts[name]) {
+        editorDrafts[name] = snapshotDraftForAgent(li._rikaAgent);
+      }
+      editorDrafts[name].model = String(modelInput.value || "");
+    };
+    modelInput.addEventListener("input", syncModelDraft);
+    modelInput.addEventListener("change", syncModelDraft);
+
+    effortSelect.addEventListener("change", function () {
+      if (!editorDrafts[name]) {
+        editorDrafts[name] = snapshotDraftForAgent(li._rikaAgent);
+      }
+      editorDrafts[name].effort = String(effortSelect.value || "");
+    });
+
+    cancelBtn.addEventListener("click", function () {
+      delete openEditors[name];
+      delete editorDrafts[name];
+      updateAgentRow(li, li._rikaAgent, true);
+    });
+
+    saveBtn.addEventListener("click", function () {
+      saveAgentConfig(name, li);
+    });
+
+    return li;
+  }
+
   function renderAgents(agents) {
     const list = byId("agent-list");
-    clearChildren(list);
+    if (!list) {
+      return;
+    }
     if (!Array.isArray(agents) || agents.length === 0) {
+      renderedDatalistKeys = {};
+      renderedEffortKeys = {};
+      clearChildren(list);
       const empty = document.createElement("li");
       empty.className = "empty-note";
       empty.textContent = "No agents configured.";
@@ -128,56 +774,52 @@
       return;
     }
 
+    const existingItems = list.children;
+    let canReconcile =
+      existingItems && existingItems.length === agents.length;
+    if (canReconcile) {
+      for (let i = 0; i < agents.length; i += 1) {
+        const expectedName = String((agents[i] && agents[i].name) || "unknown");
+        const li = existingItems[i];
+        if (!li || !li.dataset || li.dataset.agent !== expectedName || !li._rikaRefs) {
+          canReconcile = false;
+          break;
+        }
+      }
+    }
+
+    if (canReconcile) {
+      for (let i = 0; i < agents.length; i += 1) {
+        updateAgentRow(existingItems[i], agents[i], false);
+      }
+      return;
+    }
+
+    const activeNames = {};
+    for (let i = 0; i < agents.length; i += 1) {
+      activeNames[String((agents[i] && agents[i].name) || "unknown")] = true;
+    }
+    const openKeys = Object.keys(openEditors);
+    for (let i = 0; i < openKeys.length; i += 1) {
+      if (!activeNames[openKeys[i]]) {
+        delete openEditors[openKeys[i]];
+      }
+    }
+    const draftKeys = Object.keys(editorDrafts);
+    for (let i = 0; i < draftKeys.length; i += 1) {
+      if (!activeNames[draftKeys[i]]) {
+        delete editorDrafts[draftKeys[i]];
+      }
+    }
+    renderedDatalistKeys = {};
+    renderedEffortKeys = {};
+
+    clearChildren(list);
     for (let i = 0; i < agents.length; i += 1) {
       const agent = agents[i];
-      const li = document.createElement("li");
-      li.className = "list-item";
-
-      const row = document.createElement("div");
-      row.className = "list-item-row";
-
-      const title = document.createElement("span");
-      title.className = "list-item-title";
-      title.textContent =
-        String(agent.name || "unknown") +
-        " (" +
-        String(agent.adapter || agent.name || "-") +
-        ")";
-      row.appendChild(title);
-
-      const badges = document.createElement("div");
-      badges.className = "list-item-row";
-      badges.appendChild(
-        makeBadge(
-          agent.enabled ? "ENABLED" : "DISABLED",
-          agent.enabled ? "badge-neutral" : "badge-warn"
-        )
-      );
-      badges.appendChild(
-        makeBadge(
-          String(agent.status || "READY"),
-          statusBadgeVariant(agent.status)
-        )
-      );
-      row.appendChild(badges);
-      li.appendChild(row);
-
-      const meta = document.createElement("div");
-      meta.className = "list-item-meta";
-      let metaText = "turns: " + String(agent.turns !== undefined ? agent.turns : 0);
-      if (agent.cooldown_until) {
-        metaText += " | cooldown_until: " + String(agent.cooldown_until);
-      }
-      meta.textContent = metaText;
-      li.appendChild(meta);
-
-      if (agent.last_error) {
-        const err = document.createElement("div");
-        err.className = "list-item-error";
-        err.textContent = String(agent.last_error);
-        li.appendChild(err);
-      }
-
+      const name = String((agent && agent.name) || "unknown");
+      const li = buildAgentRow(name, agent);
+      updateAgentRow(li, agent, true);
       list.appendChild(li);
     }
   }
@@ -491,6 +1133,7 @@
     renderEvents(state.events);
     renderArtifacts(state.artifacts);
     renderWorktrees(state.worktrees);
+    updateActionAvailability(state);
   }
 
   function appendStreamLine(entry) {
@@ -565,6 +1208,106 @@
       "/api/worktrees/" + safeId + "/diff",
       "Diff: #" + String(worktreeId) + " " + String(agentName || "") + " (" + String(runId || "") + ")"
     );
+  }
+
+  function updateDiscoverButtonState() {
+    const btn = byId("detect-models-btn");
+    if (!btn) {
+      return;
+    }
+    btn.disabled = discoverInFlight;
+    btn.textContent = discoverInFlight ? "Detecting..." : "Detect Models";
+  }
+
+  async function discoverModels(options) {
+    const opts = options || {};
+    const refresh = Boolean(opts.refresh);
+    const cacheOnly = Boolean(opts.cacheOnly);
+    const silent = Boolean(opts.silent);
+
+    if (!cacheOnly && discoverInFlight) {
+      return false;
+    }
+    if (!cacheOnly) {
+      discoverInFlight = true;
+      updateDiscoverButtonState();
+    }
+    if (!silent) {
+      setFeedback("Detecting agent models...", "info");
+    }
+
+    try {
+      const payload = cacheOnly ? { cache_only: true } : { refresh: refresh };
+      const resp = await fetch("/api/models/discover", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(payload),
+      });
+      let data = null;
+      try {
+        data = await resp.json();
+      } catch (parseErr) {
+        data = null;
+      }
+
+      if (!resp.ok) {
+        if (!silent) {
+          const msg =
+            data && data.error
+              ? String(data.error)
+              : "HTTP " + String(resp.status);
+          setFeedback(
+            "Model discovery failed (" + String(resp.status) + "): " + msg,
+            "err"
+          );
+        }
+        return false;
+      }
+
+      if (cacheOnly) {
+        if (
+          !hasLiveDiscovery &&
+          !discoverInFlight &&
+          data &&
+          data.cached &&
+          data.agents &&
+          typeof data.agents === "object"
+        ) {
+          discoveredModels = data.agents;
+          if (lastSnapshot && Array.isArray(lastSnapshot.agents)) {
+            renderAgents(lastSnapshot.agents);
+          }
+        }
+        return true;
+      }
+
+      hasLiveDiscovery = true;
+      if (data && data.agents && typeof data.agents === "object") {
+        discoveredModels = data.agents;
+      } else {
+        discoveredModels = {};
+      }
+      if (lastSnapshot && Array.isArray(lastSnapshot.agents)) {
+        renderAgents(lastSnapshot.agents);
+      }
+      if (!silent) {
+        setFeedback("Model discovery completed.", "ok");
+      }
+      return true;
+    } catch (err) {
+      if (!silent) {
+        setFeedback("Model discovery error: " + String(err), "err");
+      }
+      return false;
+    } finally {
+      if (!cacheOnly) {
+        discoverInFlight = false;
+        updateDiscoverButtonState();
+      }
+    }
   }
 
   async function fetchState() {
@@ -695,6 +1438,13 @@
   }
 
   function bindUiHandlers() {
+    const detectBtn = byId("detect-models-btn");
+    if (detectBtn) {
+      detectBtn.addEventListener("click", function () {
+        discoverModels({ refresh: true, cacheOnly: false, silent: false });
+      });
+    }
+
     byId("refresh-state-btn").addEventListener("click", function () {
       fetchState();
     });
@@ -780,8 +1530,10 @@
   }
 
   document.addEventListener("DOMContentLoaded", function () {
+    updateActionAvailability(null);
     bindUiHandlers();
     fetchState();
+    discoverModels({ cacheOnly: true, silent: true });
     connectSse();
   });
 })();
