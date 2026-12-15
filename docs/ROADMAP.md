@@ -4,9 +4,8 @@ Tracks planned v1.x features, live dogfooding findings, and deferred maintenance
 
 ---
 
-## 1. v1.x Interop Bridges *(In Progress / Next)*
-- **Read-only `rika mcp` server & IDE `SKILL.md`:** Expose `.rika/` blackboard state, decisions, rounds, events, cold artifacts, and bake-off diffs to IDE coding agents without manual copy-paste or violating Rika's single-writer guarantees (including `Database.list_round_agents()` unbounded parity and dynamic `*.dist-info/` wheel checks in `.github/workflows/ci.yml`).
-- **Process:** `superpowers:brainstorming` → Spec Rev 1.2 (`/egm:egm-review`) → `superpowers:writing-plans` + `egm-implementation-readiness` → Subagent-driven TDD implementation.
+## 1. v1.x Interop Bridges *(Completed in Wave 4 / v0.2.0)*
+- **Read-only `rika mcp` server & IDE `SKILL.md`:** Delivered `ReadOnlyDatabase`, shared Layer 1 `src/rika/queries.py`, zero-dependency tool-only stdio `rika mcp`, `RIKA_NESTED=1` recursion guard (including empty-tool nested MCP handshake), bundled pressure-tested `SKILL.md` (`rika skill`), dynamic `*.dist-info/` wheel checks in `.github/workflows/ci.yml`, global `SKILL.md` installation, and live `agy` (`1.5.31`) + `codex` (`0.177.4`) interop dogfood.
 
 ---
 
@@ -28,11 +27,11 @@ Captured from live end-to-end dogfooding of `rika ui` (`v0.1.0`):
 
 ---
 
-## 4. Maintenance & Verification Backlog (`v0.1.1` / Pre-Next-Release)
-- **Optional Core & Packaging Polish (from `v0.1.0` drift audit):**
-  - Check `phase` before `rooms.status == "ERROR"` in `run_bakeoff` ([src/rika/bakeoff.py](../src/rika/bakeoff.py)).
-  - Materialize a filtered read-only `.rika/` subset (`BRIEF.md`, `DECISIONS.md`, filtered `MANIFEST.md` covering rounds `< N` only, `artifacts/r1..r<N-1>_*.md`, excluding Round `N` artifacts and `state.sqlite`) inside `_IsolatedRetryWorkspace` so retried Round `>= 2` critics can inspect prior-round cold artifacts referenced in `MANIFEST.md`.
-  - Add `[project.urls]` (`Homepage`, `Repository`, `Issues`) and a minimum version bound on `hatchling` in [pyproject.toml](../pyproject.toml).
-  - Document `$VISUAL` precedence before `$EDITOR` (with `notepad`/`vi` fallback) for `rika lock --edit` in [README.md](../README.md).
-- **Live `claude` Adapter Verification:** Verify `ClaudeAdapter` Turn 1/2 (`-r` resume) + `WORKTREE_WRITE` live once an authenticated Claude subscription is available and update [ADAPTER_NOTES.md](designs/ADAPTER_NOTES.md).
-- **SonarQube Cloud Onboarding:** Connect the `rika` repository to SonarQube Cloud and record project key / quality gate status.
+## 4. Maintenance & Verification Backlog
+- **Resolved in `475d8c2` (`v0.2.0`):**
+  - Reordered `run_bakeoff` to check `phase` before `rooms.status == "ERROR"` and removed duplicate `_validate_agent_name` ([src/rika/bakeoff.py](../src/rika/bakeoff.py)).
+  - Materialized a filtered read-only `.rika/` subset (`BRIEF.md`, `DECISIONS.md`, filtered `MANIFEST.md`, redacted `< N` artifacts; excluding Round `>= N`, `state.sqlite*`, `config.toml`, `deltas/`, `archive/`) inside `_IsolatedRetryWorkspace` ([src/rika/orchestrator.py](../src/rika/orchestrator.py)).
+  - Added `[project.urls]` and `hatchling>=1.27.0` lower bound in [pyproject.toml](../pyproject.toml).
+  - Documented `$VISUAL` precedence before `$EDITOR` (`notepad`/`vi` fallback) for `rika lock --edit` in [README.md](../README.md) and [src/rika/cli.py](../src/rika/cli.py), and cleaned up unused `tomllib` import/catch in [src/rika/mcp_server.py](../src/rika/mcp_server.py).
+- **Live `claude` Adapter Verification *(Deferred — Low Priority)*:** Pending `claude auth login` on host machine; verify `ClaudeAdapter` Turn 1/2 (`-r` resume) + `WORKTREE_WRITE` live and update [ADAPTER_NOTES.md](designs/ADAPTER_NOTES.md).
+- **SonarQube Cloud Onboarding *(Deferred — Low Priority)*:** Connect `sharathchandrak/rika` to SonarQube Cloud and record project key / quality gate status.
