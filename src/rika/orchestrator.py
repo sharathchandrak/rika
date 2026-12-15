@@ -153,7 +153,7 @@ def _prepare_council_plan(
                 "use 'rika critique' or 'rika retry'."
             )
         raise OrchestrationError(
-            f"Cannot run 'council' while room is in phase {room['phase']} "
+            f"Cannot run 'council' while domain is in phase {room['phase']} "
             f"(current_round={room['current_round']})."
         )
 
@@ -242,7 +242,7 @@ def _prepare_critique_plan(
     room = db.get_room()
     if room["phase"] not in ("COUNCIL", "CRITIQUE", "LOCKED"):
         raise OrchestrationError(
-            f"Cannot run 'critique' while room is in phase {room['phase']}; "
+            f"Cannot run 'critique' while domain is in phase {room['phase']}; "
             "run 'rika council' first."
         )
 
@@ -308,7 +308,7 @@ def _prepare_retry_plan(
     ):
         raise OrchestrationError(
             f"Cannot retry round {latest_round['round_no']} ({prior_status}) "
-            f"while room is in phase {room['phase']}."
+            f"while domain is in phase {room['phase']}."
         )
 
     round_no = int(latest_round["round_no"])
@@ -737,7 +737,7 @@ async def _abort_on_heartbeat_done(
         raise asyncio.CancelledError()
     hb_exc = heartbeat_task.exception()
     raise OrchestrationError(
-        f"Room lease lost during round execution: {hb_exc}"
+        f"Domain lease lost during round execution: {hb_exc}"
     ) from hb_exc
 
 
@@ -1338,7 +1338,7 @@ def _publish_and_finalize_round(
             db.assert_lease_held(conn, lease_token)
     except LeaseError as exc:
         raise OrchestrationError(
-            f"Lost room lease before publishing round {plan.round_no}: {exc}"
+            f"Lost domain lease before publishing round {plan.round_no}: {exc}"
         ) from exc
 
     # Atomic publish of artifacts, delta, and MANIFEST.md.
@@ -1451,7 +1451,7 @@ def _run_orchestrated_round(
     db_path = rika_dir / "state.sqlite"
     if not db_path.is_file():
         raise OrchestrationError(
-            "Rika room is not initialized (missing .rika/state.sqlite). Run 'rika init' first."
+            "Rika domain is not initialized (missing .rika/state.sqlite). Run 'rika init' first."
         )
 
     db = Database(db_path)
@@ -1465,7 +1465,7 @@ def _run_orchestrated_round(
             ttl_sec=_LEASE_TTL_SEC,
         )
     except LeaseError as exc:
-        raise OrchestrationError(f"Could not acquire room lease: {exc}") from exc
+        raise OrchestrationError(f"Could not acquire domain lease: {exc}") from exc
 
     try:
         try:

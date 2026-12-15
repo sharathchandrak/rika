@@ -1,6 +1,6 @@
 # Rika
 
-**Rika** is a deterministic multi-agent orchestration CLI and authenticated localhost discussion room (`127.0.0.1`) for coordinating frontier coding CLIs (`agy`, `codex`, `claude`) without copy-pasting transcripts, burning quotas on repeated context, or causing concurrent file collisions.
+**Rika** is a deterministic multi-agent orchestration CLI and authenticated localhost **Rika Domain** (`127.0.0.1`) for coordinating frontier coding CLIs (`agy`, `codex`, `claude`) without copy-pasting transcripts, burning quotas on repeated context, or causing concurrent file collisions.
 
 ## Overview & v1 Scope
 
@@ -18,7 +18,7 @@ Rika acts as an external, persistent storage and orchestration layer over `.rika
 **Explicit v1 non-goals:**
 - No local LLMs / Ollama, no 4th-LLM autonomous moderators, and no 1-shot LLM self-repair turns on `RIKA:BRIEF`.
 - No OAuth/token extraction or raw API proxying (unmodified official vendor CLIs only).
-- No multi-room `.rika/` workspaces (one `default` room per repository).
+- No multi-domain `.rika/` workspaces (one `default` domain per repository).
 - No Electron/Tauri wrappers, IDE-locked plugins, or Node/Vite frontend build pipelines.
 
 ## Prerequisites & Local Installation
@@ -49,7 +49,7 @@ rika --help
 # 1. Initialize .rika/ blackboard, config.toml, SQLite state, and .gitignore
 rika init
 
-# 2. Verify git and installed vendor CLIs (add --smoke for a minimal live check)
+# 2. Verify git and installed vendor CLIs (add --smoke [--smoke-timeout 90] for a minimal live check)
 rika doctor
 
 # 3. Run Round 1 Blind Council across enabled agents in read-only mode
@@ -64,10 +64,10 @@ rika lock --title "Use exponential backoff" --body "Cap retries at 3 with jitter
 # 6. Run parallel out-of-tree git worktree implementations over locked decisions
 rika bakeoff
 
-# 7. Inspect room phase, round outcomes, worktrees, and agent cooldowns
+# 7. Inspect domain phase, round outcomes, worktrees, agent models/effort, and cooldowns
 rika status
 
-# 8. Open the authenticated localhost 3-column discussion room
+# 8. Open the authenticated localhost 3-column Rika Domain web UI
 rika ui
 
 # 9. Remove bake-off worktrees, rika/* branches, and staging logs
@@ -79,21 +79,21 @@ rika clean --all
 | Command & Flags | Purpose |
 | :--- | :--- |
 | `rika init` | Initialize `.rika/` blackboard, `config.toml`, `BRIEF.md`, `DECISIONS.md`, `.gitignore`, and SQLite state. |
-| `rika doctor [--smoke]` | Verify `git` and configured agent CLI binaries without mutating room state; `--smoke` runs a minimal read-only prompt check. |
-| `rika status [--clear-cooldown <agent\|all>]` | Display room phase, latest round, active worktrees, and agent health/turns/cooldowns; `--clear-cooldown` resets cooldown/error state. |
+| `rika doctor [--smoke] [--smoke-timeout SEC]` | Verify `git` and configured agent CLI binaries without mutating domain state; `--smoke` runs a minimal read-only prompt check (`--smoke-timeout` overrides `room.smoke_timeout_sec`). |
+| `rika status [--clear-cooldown <agent\|all>]` | Display domain phase, latest round, active worktrees, and agent health/model/effort/turns/cooldowns; `--clear-cooldown` resets cooldown/error state. |
 | `rika council [task] [--allow-partial]` | Run Round 1 Blind Council across enabled agents in read-only mode; `[task]` seeds `.rika/BRIEF.md` prior to Round 1; `--allow-partial` completes below quorum. |
 | `rika critique [--fresh] [--allow-partial]` | Run a Blind Critique round over compiled peer deltas; `--fresh` archives active sessions for a cold start; `--allow-partial` completes below quorum. |
 | `rika retry [--force]` | Retry incomplete agents in the latest `PARTIAL_OK` or `QUORUM_NOT_MET` round; `--force` bypasses active cooldowns. |
 | `rika lock [--title TEXT] [--body TEXT] [--supersedes ID] [--edit]` | Lock a canonical decision into SQLite `decisions`, regenerate `.rika/DECISIONS.md`, and archive active sessions; `--edit` opens `$VISUAL` or `$EDITOR` (falling back to `notepad`/`vi`). |
 | `rika bakeoff [spec] [--allow-dirty]` | Run parallel out-of-tree `git worktree` bake-off across enabled agents; `[spec]` appends an implementation addendum; `--allow-dirty` snapshots `HEAD` with uncommitted changes. |
 | `rika clean [--all]` | Remove bake-off worktrees, `rika/*` branches, and expired (`>24h`) staging logs; `--all` prunes all staging stream logs and scratch directories regardless of age. |
-| `rika ui [--port PORT]` | Serve the authenticated localhost web UI on `127.0.0.1` (`--port 0` binds an ephemeral port) and print the one-time login URL. |
+| `rika ui [--port PORT]` | Serve the authenticated localhost Rika Domain web UI on `127.0.0.1` (`--port 0` binds an ephemeral port), print the one-time login URL, and expose phase-aware actions, model discovery, and per-agent `enabled`/`model`/`effort` controls. |
 | `rika mcp [--repo PATH] [--print-config]` | Run the read-only stdio JSON-RPC 2.0 MCP server (`rika_status`, `rika_hot_context`, `rika_get_delta`, `rika_get_artifact`, `rika_get_worktree_diff`), or print `mcpServers.rika` config JSON and exit. |
 | `rika skill [--install project\|global] [--target agents\|gemini\|claude] [--output PATH] [--force]` | Print the bundled `SKILL.md` guide to stdout, install it to project or global agent skill directories, or write it to `--output` (`--force` overwrites existing files). |
 
 ## IDE Interop (`rika mcp` & `SKILL.md`)
 
-Rika exposes an IDE-agnostic read-only MCP server (`rika mcp`) and a bundled agent skill (`rika skill`) so external IDE agents can inspect room state safely without reading raw `.rika/` files directly:
+Rika exposes an IDE-agnostic read-only MCP server (`rika mcp`) and a bundled agent skill (`rika skill`) so external IDE agents can inspect Rika domain state safely without reading raw `.rika/` files directly:
 
 - **Read-Only Stdio MCP (`rika mcp`):**
   - Generate client configuration with `rika mcp --print-config` (global multi-repo mode where tools accept an optional absolute `repo_path`) or `rika mcp --repo <path> --print-config` (pinned to a single repository).
@@ -109,7 +109,7 @@ Rika exposes an IDE-agnostic read-only MCP server (`rika mcp`) and a bundled age
 
 ```text
 .rika/
-├── config.toml                   # Room, budget, bakeoff, UI, and agent profile settings
+├── config.toml                   # Domain ([room]), budget, bakeoff, UI, and agent profile settings
 ├── state.sqlite                  # Canonical SQLite WAL runtime state, health, rounds, decisions, PIDs
 ├── BRIEF.md                      # Task spec + constraints (immutable once Round 1 starts)
 ├── DECISIONS.md                  # Deterministic read-only projection of SQLite decisions
@@ -136,11 +136,11 @@ Rika exposes an IDE-agnostic read-only MCP server (`rika mcp`) and a bundled age
 
 `rika init` generates `.rika/config.toml` with defaults:
 
-- `[room]`: `min_quorum = 2`, `round_timeout_sec = 300`, `straggler_grace_sec = 45`, `default_cooldown_sec = 300`, `session_cache_ttl_sec = 270`, `max_session_turns = 6`
+- `[room]`: `min_quorum = 2`, `round_timeout_sec = 300`, `straggler_grace_sec = 45`, `default_cooldown_sec = 300`, `session_cache_ttl_sec = 270`, `max_session_turns = 6`, `smoke_timeout_sec = 90`
 - `[budgets]`: `brief_max_chars = 2000`, `decisions_max_chars = 4000`, `manifest_max_chars = 1200`, `delta_per_agent_max_chars = 1200`
 - `[bakeoff]`: `worktree_root = ""`, `bootstrap_cmd = []`, `lint_cmd = []`, `test_cmd = []`, `test_parallel = false`, `command_timeout_sec = 300`
 - `[ui]`: `host = "127.0.0.1"`, `port = 0`
-- `[agents.<name>]`: `agy`, `codex`, `claude` profiles (`adapter`, `enabled`, `binary`)
+- `[agents.<name>]`: `agy`, `codex`, `claude` profiles (`adapter`, `enabled`, `binary`, `model`, `effort`)
 
 **Development commands:**
 

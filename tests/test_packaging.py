@@ -126,3 +126,27 @@ def test_ci_workflow_present_with_required_matrix_and_steps() -> None:
     assert "rika-0.1.0.dist-info" not in content, (
         ".github/workflows/ci.yml must discover *.dist-info/ dynamically instead of hardcoding version"
     )
+
+
+def test_wave5_domain_branding_docs_and_package_modules() -> None:
+    readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "Rika Domain" in readme_text or "Rika domain" in readme_text
+    assert "rika domain" in readme_text.lower()
+    assert "--smoke-timeout" in readme_text
+    assert "smoke_timeout_sec" in readme_text
+    assert "model" in readme_text and "effort" in readme_text
+    assert "rika ui" in readme_text
+
+    skill_text = (REPO_ROOT / "src" / "rika" / "skills" / "rika" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    assert ".rika domain" in skill_text.splitlines()[2]
+    assert "--smoke-timeout" in skill_text
+    assert "model/effort" in skill_text or ("model" in skill_text and "effort" in skill_text)
+
+    assert (REPO_ROOT / "src" / "rika" / "fs_safety.py").is_file()
+    assert (REPO_ROOT / "src" / "rika" / "settings.py").is_file()
+    pyproject_data = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    assert pyproject_data["tool"]["hatch"]["build"]["targets"]["wheel"]["packages"] == [
+        "src/rika"
+    ]

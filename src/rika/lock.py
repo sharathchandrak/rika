@@ -199,7 +199,7 @@ def run_lock(
     db_path = rika_dir / "state.sqlite"
     if not db_path.is_file():
         raise LockError(
-            "Rika room is not initialized (missing .rika/state.sqlite). Run 'rika init' first."
+            "Rika domain is not initialized (missing .rika/state.sqlite). Run 'rika init' first."
         )
 
     try:
@@ -220,7 +220,7 @@ def run_lock(
         current_phase, frozenset()
     ):
         raise LockError(
-            f"Cannot lock decision while room is in phase {current_phase}."
+            f"Cannot lock decision while domain is in phase {current_phase}."
         )
 
     supersedes_id = parse_supersedes_id(supersedes)
@@ -278,7 +278,7 @@ def run_lock(
             ttl_sec=_LEASE_TTL_SEC,
         )
     except LeaseError as exc:
-        raise LockError(f"Could not acquire room lease: {exc}") from exc
+        raise LockError(f"Could not acquire domain lease: {exc}") from exc
 
     try:
         try:
@@ -298,7 +298,7 @@ def run_lock(
             with db.connect() as conn:
                 db.assert_lease_held(conn, lease_token)
         except LeaseError as exc:
-            raise LockError(f"Lost room lease before rendering decisions: {exc}") from exc
+            raise LockError(f"Lost domain lease before rendering decisions: {exc}") from exc
 
         rendered = render_decisions_md(
             decisions,
@@ -310,7 +310,7 @@ def run_lock(
             with db.connect() as conn:
                 db.assert_lease_held(conn, lease_token)
         except LeaseError as exc:
-            raise LockError(f"Lost room lease before writing DECISIONS.md: {exc}") from exc
+            raise LockError(f"Lost domain lease before writing DECISIONS.md: {exc}") from exc
 
         atomic_write_text(decisions_md_path, rendered)
 

@@ -30,6 +30,7 @@ def _strip_ansi(text: str) -> str:
 def _patch_fake_health(
     monkeypatch: pytest.MonkeyPatch,
     outcomes: dict[str, AdapterHealth | Exception],
+    recorded_calls: list[tuple[str, bool, int]] | None = None,
 ) -> list[str]:
     """Patch `rika.cli.get_adapter` to return deterministic health probes."""
     called: list[str] = []
@@ -38,9 +39,12 @@ def _patch_fake_health(
         def __init__(self, name: str) -> None:
             self._name = name
 
-        async def check_health(self, smoke: bool = False) -> AdapterHealth:
-            del smoke
+        async def check_health(
+            self, smoke: bool = False, smoke_timeout_sec: int = 90
+        ) -> AdapterHealth:
             called.append(self._name)
+            if recorded_calls is not None:
+                recorded_calls.append((self._name, smoke, smoke_timeout_sec))
             outcome = outcomes[self._name]
             if isinstance(outcome, Exception):
                 raise outcome
@@ -333,7 +337,7 @@ def test_status_before_init_exits_nonzero(
     (tmp_path / ".rika").write_text("not a dir", encoding="utf-8")
     res_bad_rika = runner.invoke(app, ["status", "--clear-cooldown", "codex"])
     assert res_bad_rika.exit_code == 1
-    assert "room state error" in res_bad_rika.output.lower()
+    assert "domain state error" in res_bad_rika.output.lower()
 
 
 def test_init_idempotent_and_status_and_clear_cooldown(
@@ -561,7 +565,7 @@ def test_status_clear_cooldown_respects_live_lease_and_releases_lease(
     )
     res_blocked = runner.invoke(app, ["status", "--clear-cooldown", "codex"])
     assert res_blocked.exit_code == 1
-    assert "lease" in res_blocked.output.lower()
+    assert "domain lease" in res_blocked.output.lower()
     assert db.get_agent_health("codex")["status"] == "RATE_LIMITED"
 
     db.release_lease(live_token)
@@ -739,4 +743,188 @@ def test_python_m_rika_and_cli_lazy_imports() -> None:
         check=True,
     )
     assert lazy_proc.stdout.strip() == ""
+
+
+def test_doctor_forwards_smoke_timeout_and_formats_models(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+
+    root_help = _strip_ansi(runner.invoke(app, ["--help"]).output)
+    assert "Rika — Deterministic multi-agent orchestration domain." in root_help
+    doctor_help = _strip_ansi(runner.invoke(app, ["doctor", "--help"]).output)
+    assert "--smoke-timeout" in doctor_help
+
+    assert runner.invoke(app, ["init"]).exit_code == 0
+
+    outcomes: dict[str, AdapterHealth | Exception] = {
+        "agy": AdapterHealth(
+            agent_name="agy",
+            found=True,
+            binary_path="/usr/bin/agy",
+            version="agy 1.5",
+            authenticated=True,
+            detail="smoke=OK",
+            smoke_ok=True,
+            configured_model="gemini-4-carbon-low",
+            configured_effort="low",
+        ),
+        "codex": AdapterHealth(
+            agent_name="codex",
+            found=True,
+            binary_path="/usr/bin/codex",
+            version="codex 1.0",
+            authenticated=True,
+            detail="",
+            detected_default_model="gpt-6.3-astra",
+            configured_effort="high",
+        ),
+        "claude": AdapterHealth(
+            agent_name="claude",
+            found=False,
+            binary_path=None,
+            version=None,
+            authenticated=None,
+            detail="not found",
+        ),
+    }
+
+    calls_default: list[tuple[str, bool, int]] = []
+    _patch_fake_health(monkeypatch, outcomes, recorded_calls=calls_default)
+    res_default = runner.invoke(app, ["doctor", "--smoke"])
+    assert res_default.exit_code == 0, res_default.output
+    assert all(timeout == 90 and smoke is True for _, smoke, timeout in calls_default)
+    assert (
+        "  agy: FOUND path=/usr/bin/agy version=agy 1.5 auth=OK "
+        "model=gemini-4-carbon-low effort=low (smoke=OK)"
+    ) in res_default.output
+    assert (
+        "  codex: FOUND path=/usr/bin/codex version=codex 1.0 auth=OK "
+        "model=gpt-6.3-astra(default) effort=high"
+    ) in res_default.output
+
+    # Config smoke_timeout_sec is used when --smoke-timeout is omitted; CLI flag overrides it.
+    rika_dir = tmp_path / ".rika"
+    cfg = rika_config.load_config(rika_dir)
+    cfg = cfg.model_copy(
+        update={
+            "room": cfg.room.model_copy(update={"smoke_timeout_sec": 120}),
+            "agents": {
+                **cfg.agents,
+                "agy": cfg.agents["agy"].model_copy(
+                    update={"model": "gemini-4-carbon-low", "effort": "low"}
+                ),
+                "codex": cfg.agents["codex"].model_copy(
+                    update={"model": "gpt-6.3-astra", "effort": "medium"}
+                ),
+                "claude": cfg.agents["claude"].model_copy(
+                    update={"enabled": False, "model": "opus", "effort": "high"}
+                ),
+            },
+        }
+    )
+    rika_config.save_config(rika_dir, cfg)
+
+    calls_cfg: list[tuple[str, bool, int]] = []
+    _patch_fake_health(monkeypatch, outcomes, recorded_calls=calls_cfg)
+    res_cfg = runner.invoke(app, ["doctor"])
+    assert res_cfg.exit_code == 0, res_cfg.output
+    assert all(timeout == 120 and smoke is False for _, smoke, timeout in calls_cfg)
+
+    calls_override: list[tuple[str, bool, int]] = []
+    _patch_fake_health(
+        monkeypatch,
+        {
+            "agy": PermissionError("cannot spawn agy"),
+            "codex": AdapterHealth(
+                agent_name="codex",
+                found=False,
+                binary_path=None,
+                version=None,
+                authenticated=None,
+                detail="Executable not found",
+            ),
+        },
+        recorded_calls=calls_override,
+    )
+    res_override = runner.invoke(app, ["doctor", "--smoke-timeout", "150"])
+    assert res_override.exit_code == 0, res_override.output
+    assert all(timeout == 150 for _, _, timeout in calls_override)
+    assert "  agy: ERROR - cannot spawn agy model=gemini-4-carbon-low effort=low" in res_override.output
+    assert "  codex: MISSING - Executable not found model=gpt-6.3-astra effort=medium" in res_override.output
+    assert "  claude: DISABLED (adapter=claude) model=opus effort=high" in res_override.output
+
+    res_bad_timeout = runner.invoke(app, ["doctor", "--smoke-timeout", "0"])
+    assert res_bad_timeout.exit_code != 0
+
+
+def test_status_renders_domain_heading_model_and_effort(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    init_res = runner.invoke(app, ["init"])
+    assert init_res.exit_code == 0
+    assert "Initialized Rika domain at" in init_res.output
+
+    rika_dir = tmp_path / ".rika"
+    cfg = rika_config.load_config(rika_dir)
+    cfg = cfg.model_copy(
+        update={
+            "agents": {
+                **cfg.agents,
+                "agy": cfg.agents["agy"].model_copy(
+                    update={"model": "gemini-4-carbon-low", "effort": "low"}
+                ),
+                "claude": cfg.agents["claude"].model_copy(
+                    update={"enabled": False, "model": "opus"}
+                ),
+            }
+        }
+    )
+    rika_config.save_config(rika_dir, cfg)
+
+    db = Database(tmp_path / ".rika" / "state.sqlite")
+    db.set_agent_health(
+        "agy",
+        "READY",
+        reported_model="gemini-4-carbon-high",
+        configured_model="gemini-4-carbon-low",
+        configured_effort="low",
+    )
+    db.set_agent_health(
+        "codex",
+        "READY",
+        reported_model="gpt-6.3-astra",
+        configured_model="",
+        configured_effort="",
+    )
+    db.set_agent_health("other", "READY")
+
+    res = runner.invoke(app, ["status"])
+    assert res.exit_code == 0, res.output
+    assert "Domain: phase=INIT status=IDLE current_round=0 decisions_rev=0" in res.output
+    assert "Room:" not in res.output
+    assert (
+        "  agy: READY turns=0 model=gemini-4-carbon-low "
+        "(reported=gemini-4-carbon-high) effort=low"
+    ) in res.output
+    assert "  codex: READY turns=0 model=gpt-6.3-astra (reported)" in res.output
+    assert "  claude: READY turns=0 model=opus (disabled)" in res.output
+    assert "  other: READY turns=0 model=default (disabled)" in res.output
+
+    # When configured_model == reported_model, status omits redundant "(reported=...)".
+    db.set_agent_health(
+        "agy",
+        "READY",
+        reported_model="gemini-4-carbon-low",
+        configured_model="gemini-4-carbon-low",
+        configured_effort="low",
+    )
+    res_match = runner.invoke(app, ["status"])
+    assert res_match.exit_code == 0, res_match.output
+    assert "  agy: READY turns=0 model=gemini-4-carbon-low effort=low\n" in res_match.output
 
