@@ -626,7 +626,10 @@ def lock(
     ] = None,
     edit: Annotated[
         bool,
-        typer.Option("--edit", help="Open $EDITOR to author or edit the decision."),
+        typer.Option(
+            "--edit",
+            help="Open $VISUAL or $EDITOR (falling back to notepad/vi) to author or edit the decision.",
+        ),
     ] = False,
 ) -> None:
     """Lock a canonical decision into SQLite and regenerate `.rika/DECISIONS.md`."""

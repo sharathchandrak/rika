@@ -30,7 +30,7 @@ from rika.blackboard import (
     render_manifest_md,
 )
 from rika.cleanliness import non_rika_status_lines
-from rika.config import AGENT_NAME_RE, RikaConfig, load_config
+from rika.config import RikaConfig, load_config
 from rika.db import UTC_FORMAT, Database, LeaseError
 from rika.proc import (
     RunOutput,
@@ -47,14 +47,6 @@ _SNIPPET_MAX_CHARS = 500
 _CHECK_SUMMARY_MAX_CHARS = 2000
 _STAGING_LOG_EXPIRY_SEC: float = 86400.0
 _ROUND_STAGING_DIR_RE = re.compile(r"^r\d+_a\d+$")
-
-
-def _validate_agent_name(agent_name: str) -> None:
-    if not AGENT_NAME_RE.fullmatch(agent_name):
-        raise BakeoffError(
-            f"Invalid agent name '{agent_name}' in .rika/config.toml: "
-            "must match ^[A-Za-z0-9_-]+$."
-        )
 
 
 def _ensure_within_root(target: Path, root: Path, label: str) -> Path:
@@ -1139,6 +1131,12 @@ def run_bakeoff(
         except KeyError as exc:
             raise BakeoffError(str(exc)) from exc
 
+        if room["phase"] not in ("LOCKED", "BAKEOFF"):
+            raise BakeoffError(
+                f"Cannot run 'bakeoff' while room is in phase {room['phase']}; "
+                "lock at least one decision first ('rika lock')."
+            )
+
         if room["status"] == "ERROR":
             raise BakeoffError(
                 "Cannot run 'bakeoff' while room status is ERROR. "
@@ -1146,17 +1144,9 @@ def run_bakeoff(
                 "(or 'rika lock' then 'rika critique' if in BAKEOFF)."
             )
 
-        if room["phase"] not in ("LOCKED", "BAKEOFF"):
-            raise BakeoffError(
-                f"Cannot run 'bakeoff' while room is in phase {room['phase']}; "
-                "lock at least one decision first ('rika lock')."
-            )
-
         enabled_agents = [name for name, prof in cfg.agents.items() if prof.enabled]
         if not enabled_agents:
             raise BakeoffError("No enabled agents configured in .rika/config.toml.")
-        for name in enabled_agents:
-            _validate_agent_name(name)
 
         try:
             wt_base = get_worktree_root(repo_root, cfg.bakeoff.worktree_root)

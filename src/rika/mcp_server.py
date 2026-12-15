@@ -8,7 +8,6 @@ import json
 import os
 import sqlite3
 import sys
-import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -547,7 +546,7 @@ def run_stdio_server(
     if not nested and repo is not None:
         try:
             pinned_repo: Path | None = resolve_repo_root(pinned_repo=repo)
-        except (QueryError, sqlite3.Error, tomllib.TOMLDecodeError, ValueError, OSError) as exc:
+        except (QueryError, sqlite3.Error, ValueError, OSError) as exc:
             print(f"Error: {exc}", file=err_stream)
             return 1
     else:

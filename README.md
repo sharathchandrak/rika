@@ -84,7 +84,7 @@ rika clean --all
 | `rika council [task] [--allow-partial]` | Run Round 1 Blind Council across enabled agents in read-only mode; `[task]` seeds `.rika/BRIEF.md` prior to Round 1; `--allow-partial` completes below quorum. |
 | `rika critique [--fresh] [--allow-partial]` | Run a Blind Critique round over compiled peer deltas; `--fresh` archives active sessions for a cold start; `--allow-partial` completes below quorum. |
 | `rika retry [--force]` | Retry incomplete agents in the latest `PARTIAL_OK` or `QUORUM_NOT_MET` round; `--force` bypasses active cooldowns. |
-| `rika lock [--title TEXT] [--body TEXT] [--supersedes ID] [--edit]` | Lock a canonical decision into SQLite `decisions`, regenerate `.rika/DECISIONS.md`, and archive active sessions; `--edit` opens `$EDITOR`. |
+| `rika lock [--title TEXT] [--body TEXT] [--supersedes ID] [--edit]` | Lock a canonical decision into SQLite `decisions`, regenerate `.rika/DECISIONS.md`, and archive active sessions; `--edit` opens `$VISUAL` or `$EDITOR` (falling back to `notepad`/`vi`). |
 | `rika bakeoff [spec] [--allow-dirty]` | Run parallel out-of-tree `git worktree` bake-off across enabled agents; `[spec]` appends an implementation addendum; `--allow-dirty` snapshots `HEAD` with uncommitted changes. |
 | `rika clean [--all]` | Remove bake-off worktrees, `rika/*` branches, and expired (`>24h`) staging logs; `--all` prunes all staging stream logs and scratch directories regardless of age. |
 | `rika ui [--port PORT]` | Serve the authenticated localhost web UI on `127.0.0.1` (`--port 0` binds an ephemeral port) and print the one-time login URL. |

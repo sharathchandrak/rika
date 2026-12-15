@@ -1462,3 +1462,195 @@ def test_prepare_council_plan_validates_contained_brief_md(tmp_path: Path) -> No
     with pytest.raises(OrchestrationError):
         orch._prepare_council_plan(rika_dir, cfg, db, task=None, allow_partial=False)
 
+
+def test_partial_ok_retry_round2_materializes_filtered_rika_subset_without_round2_or_sqlite(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _setup_cache_env(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    (repo / "app.py").write_text("ok = True\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "init")
+    init_blackboard(repo)
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-m", "gitignore")
+
+    claude_mode = tmp_path / "claude_mode.txt"
+    claude_mode.write_text("OK", encoding="utf-8")
+    inspect_file = tmp_path / "claude_r2_rika_inspect.json"
+
+    agy_r1 = _brief_reply("Agy R1 unique stance", "Choice R1A")
+    agy_r2 = _brief_reply("Agy R2 critique", "Choice R2A")
+    codex_r1 = _brief_reply("Codex R1 unique stance", "Choice R1B")
+    codex_r2 = _brief_reply("Codex R2 critique", "Choice R2B")
+    claude_r1 = _brief_reply("Claude R1 unique stance", "Choice R1C")
+    claude_r2 = _brief_reply("Claude R2 retry critique", "Choice R2C")
+
+    fake_agy = _make_agy_script(
+        tmp_path,
+        f"""
+resp = {agy_r2!r} if is_resume else {agy_r1!r}
+print(json.dumps({{"event": "init", "conversation_id": session_id}}), flush=True)
+print(json.dumps({{"event": "result", "result": {{"conversation_id": session_id, "status": "SUCCESS", "response": resp}}}}), flush=True)
+""",
+    )
+    fake_codex = _make_codex_script(
+        tmp_path,
+        f"""
+resp = {codex_r2!r} if is_resume else {codex_r1!r}
+out_path.write_text(resp, encoding="utf-8")
+print(json.dumps({{"type": "thread.started", "thread_id": session_id}}), flush=True)
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": resp}}}}), flush=True)
+print(json.dumps({{"type": "turn.completed"}}), flush=True)
+""",
+    )
+    fake_claude = _make_claude_script(
+        tmp_path,
+        f"""
+mode = Path({repr(str(claude_mode))}).read_text(encoding="utf-8").strip()
+if mode == "FAIL":
+    sys.exit(1)
+if mode == "INSPECT_R2":
+    rika_dir = Path(os.getcwd()) / ".rika"
+    artifacts_dir = rika_dir / "artifacts"
+    snapshot = {{
+        "rika_exists": rika_dir.is_dir(),
+        "brief_exists": (rika_dir / "BRIEF.md").is_file(),
+        "decisions_exists": (rika_dir / "DECISIONS.md").is_file(),
+        "manifest_text": (rika_dir / "MANIFEST.md").read_text(encoding="utf-8") if (rika_dir / "MANIFEST.md").is_file() else "",
+        "r1_agy": (artifacts_dir / "r1_agy.md").read_text(encoding="utf-8") if (artifacts_dir / "r1_agy.md").is_file() else "",
+        "r1_codex": (artifacts_dir / "r1_codex.md").read_text(encoding="utf-8") if (artifacts_dir / "r1_codex.md").is_file() else "",
+        "r1_claude": (artifacts_dir / "r1_claude.md").read_text(encoding="utf-8") if (artifacts_dir / "r1_claude.md").is_file() else "",
+        "r2_agy_exists": (artifacts_dir / "r2_agy.md").exists(),
+        "r2_codex_exists": (artifacts_dir / "r2_codex.md").exists(),
+        "sqlite_exists": (rika_dir / "state.sqlite").exists(),
+        "config_exists": (rika_dir / "config.toml").exists(),
+        "deltas_exists": (rika_dir / "deltas").exists(),
+        "archive_exists": (rika_dir / "archive").exists(),
+    }}
+    Path({repr(str(inspect_file))}).write_text(json.dumps(snapshot), encoding="utf-8")
+    resp = {claude_r2!r}
+else:
+    resp = {claude_r1!r}
+print(json.dumps({{"type": "result", "is_error": False, "result": resp, "session_id": session_id}}), flush=True)
+""",
+    )
+    _patch_fake_binaries(
+        monkeypatch,
+        {"agy": fake_agy, "codex": fake_codex, "claude": fake_claude},
+    )
+
+    r1 = run_council(repo, task="Design architecture")
+    assert r1.status == "COMPLETED"
+
+    claude_mode.write_text("FAIL", encoding="utf-8")
+    r2 = run_critique(repo)
+    assert r2.round_no == 2
+    assert r2.status == "PARTIAL_OK"
+
+    claude_mode.write_text("INSPECT_R2", encoding="utf-8")
+    r2_retry = run_retry(repo)
+    assert r2_retry.status == "COMPLETED"
+
+    snap = json.loads(inspect_file.read_text(encoding="utf-8"))
+    assert snap["rika_exists"] is True
+    assert snap["brief_exists"] is True
+    assert snap["decisions_exists"] is True
+    assert ".rika/artifacts/r1_agy.md" in snap["manifest_text"]
+    assert ".rika/artifacts/r1_codex.md" in snap["manifest_text"]
+    assert ".rika/artifacts/r1_claude.md" in snap["manifest_text"]
+    assert "r2_" not in snap["manifest_text"]
+    assert "Agy R1 unique stance" in snap["r1_agy"]
+    assert "Codex R1 unique stance" in snap["r1_codex"]
+    assert "Claude R1 unique stance" in snap["r1_claude"]
+    assert snap["r2_agy_exists"] is False
+    assert snap["r2_codex_exists"] is False
+    assert snap["sqlite_exists"] is False
+    assert snap["config_exists"] is False
+    assert snap["deltas_exists"] is False
+    assert snap["archive_exists"] is False
+
+
+def test_partial_ok_retry_round2_detects_tampering_with_materialized_rika_artifact(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _setup_cache_env(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    (repo / "app.py").write_text("ok = True\n", encoding="utf-8")
+    _git(repo, "add", "app.py")
+    _git(repo, "commit", "-m", "init")
+    init_blackboard(repo)
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-m", "gitignore")
+
+    claude_mode = tmp_path / "claude_mode.txt"
+    claude_mode.write_text("OK", encoding="utf-8")
+
+    agy_r1 = _brief_reply("Agy R1 unique stance", "Choice R1A")
+    agy_r2 = _brief_reply("Agy R2 critique", "Choice R2A")
+    codex_r1 = _brief_reply("Codex R1 unique stance", "Choice R1B")
+    codex_r2 = _brief_reply("Codex R2 critique", "Choice R2B")
+    claude_r1 = _brief_reply("Claude R1 unique stance", "Choice R1C")
+    claude_r2 = _brief_reply("Claude R2 retry critique", "Choice R2C")
+
+    fake_agy = _make_agy_script(
+        tmp_path,
+        f"""
+resp = {agy_r2!r} if is_resume else {agy_r1!r}
+print(json.dumps({{"event": "init", "conversation_id": session_id}}), flush=True)
+print(json.dumps({{"event": "result", "result": {{"conversation_id": session_id, "status": "SUCCESS", "response": resp}}}}), flush=True)
+""",
+    )
+    fake_codex = _make_codex_script(
+        tmp_path,
+        f"""
+resp = {codex_r2!r} if is_resume else {codex_r1!r}
+out_path.write_text(resp, encoding="utf-8")
+print(json.dumps({{"type": "thread.started", "thread_id": session_id}}), flush=True)
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": resp}}}}), flush=True)
+print(json.dumps({{"type": "turn.completed"}}), flush=True)
+""",
+    )
+    fake_claude = _make_claude_script(
+        tmp_path,
+        f"""
+mode = Path({repr(str(claude_mode))}).read_text(encoding="utf-8").strip()
+if mode == "FAIL":
+    sys.exit(1)
+if mode == "TAMPER_R2":
+    target = Path(os.getcwd()) / ".rika" / "artifacts" / "r1_agy.md"
+    target.write_text("tampered content\\n", encoding="utf-8")
+    resp = {claude_r2!r}
+else:
+    resp = {claude_r1!r}
+print(json.dumps({{"type": "result", "is_error": False, "result": resp, "session_id": session_id}}), flush=True)
+""",
+    )
+    _patch_fake_binaries(
+        monkeypatch,
+        {"agy": fake_agy, "codex": fake_codex, "claude": fake_claude},
+    )
+
+    r1 = run_council(repo, task="Design architecture")
+    assert r1.status == "COMPLETED"
+
+    claude_mode.write_text("FAIL", encoding="utf-8")
+    r2 = run_critique(repo)
+    assert r2.round_no == 2
+    assert r2.status == "PARTIAL_OK"
+
+    r1_agy_before = (repo / ".rika" / "artifacts" / "r1_agy.md").read_text(encoding="utf-8")
+    claude_mode.write_text("TAMPER_R2", encoding="utf-8")
+    with pytest.raises(OrchestrationError, match="Read-only cleanliness violation"):
+        run_retry(repo)
+
+    db = Database(repo / ".rika" / "state.sqlite")
+    latest = db.get_latest_round()
+    assert latest is not None and latest["round_no"] == 2
+    assert latest["status"] == "FAILED"
+    assert db.get_room()["status"] == "ERROR"
+    assert (repo / ".rika" / "artifacts" / "r1_agy.md").read_text(encoding="utf-8") == r1_agy_before

@@ -5,6 +5,8 @@ from __future__ import annotations
 import tomllib
 from pathlib import Path
 
+import rika
+
 REPO_ROOT = Path(__file__).resolve().parent.parent
 
 CLI_COMMANDS = (
@@ -29,11 +31,17 @@ def test_pyproject_metadata_and_dependencies() -> None:
     project = data["project"]
 
     assert project["name"] == "rika"
-    assert project["version"] == "0.1.0"
+    assert project["version"] == rika.__version__
     assert project["readme"] == "README.md"
     assert project["license"] == "MIT"
     assert project["license-files"] == ["LICENSE"]
     assert "anyio>=4.16.0" in project["dependencies"]
+    assert project["urls"] == {
+        "Homepage": "https://github.com/sharathchandrak/rika",
+        "Repository": "https://github.com/sharathchandrak/rika",
+        "Issues": "https://github.com/sharathchandrak/rika/issues",
+    }
+    assert data["build-system"]["requires"] == ["hatchling>=1.27.0"]
 
 
 def test_readme_exists_and_documents_all_commands() -> None:
@@ -42,6 +50,7 @@ def test_readme_exists_and_documents_all_commands() -> None:
     content = readme_path.read_text(encoding="utf-8")
     assert content.strip()
     assert "pip install rika" not in content
+    assert "$VISUAL" in content and "$EDITOR" in content
 
     for cmd in CLI_COMMANDS:
         assert f"rika {cmd}" in content, f"README.md must document 'rika {cmd}'"

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import re
 import shutil
 import sqlite3
 import subprocess
@@ -40,6 +41,7 @@ from rika.queries import ArtifactNotFoundError, QueryError
 
 _HEARTBEAT_INTERVAL_SEC = 15.0
 _LEASE_TTL_SEC = 60
+_PRIOR_ARTIFACT_RE = re.compile(r"^r(\d+)_[A-Za-z0-9_-]+\.md$")
 _collect_manifest_entries = collect_round_manifest_entries
 
 
@@ -405,12 +407,85 @@ def _is_git_repo_with_head(repo_root: Path) -> bool:
 class _IsolatedRetryWorkspace:
     """Temporary HEAD worktree (or clean temp dir) for blind `PARTIAL_OK` retries."""
 
-    def __init__(self, repo_root: Path, round_no: int) -> None:
+    def __init__(
+        self,
+        repo_root: Path,
+        round_no: int,
+        *,
+        brief_md: str | None = None,
+        decisions_md: str | None = None,
+        manifest_md: str | None = None,
+        manifest_entries: list[str] | None = None,
+    ) -> None:
         self.repo_root = repo_root
         self.round_no = round_no
+        self.brief_md = brief_md
+        self.decisions_md = decisions_md
+        self.manifest_md = manifest_md
+        self.manifest_entries = list(manifest_entries) if manifest_entries else []
         self.tmp_parent: Path | None = None
         self.wt_dir: Path | None = None
         self.created_git_worktree = False
+
+    def _materialize_filtered_rika(self, wt_dir: Path) -> None:
+        if self.round_no < 2:
+            return
+
+        dst_rika = wt_dir / ".rika"
+        dst_rika.mkdir(parents=True, exist_ok=True)
+        if self.brief_md is not None:
+            atomic_write_text(dst_rika / "BRIEF.md", self.brief_md)
+        if self.decisions_md is not None:
+            atomic_write_text(dst_rika / "DECISIONS.md", self.decisions_md)
+        if self.manifest_md is not None:
+            atomic_write_text(dst_rika / "MANIFEST.md", self.manifest_md)
+
+        if not self.manifest_entries:
+            return
+
+        src_rika = self.repo_root / ".rika"
+        src_artifacts = src_rika / "artifacts"
+        is_junction = getattr(os.path, "isjunction", None)
+        if (
+            src_rika.is_symlink()
+            or (is_junction is not None and is_junction(src_rika))
+            or not src_rika.is_dir()
+        ):
+            raise OrchestrationError(f"Invalid .rika directory: {src_rika}")
+        if (
+            src_artifacts.is_symlink()
+            or (is_junction is not None and is_junction(src_artifacts))
+            or not src_artifacts.is_dir()
+        ):
+            raise OrchestrationError(f"Invalid .rika/artifacts directory: {src_artifacts}")
+
+        real_rika = Path(os.path.normcase(os.path.realpath(src_rika)))
+        real_artifacts_norm = Path(os.path.normcase(os.path.realpath(src_artifacts)))
+        if real_artifacts_norm == real_rika or not real_artifacts_norm.is_relative_to(real_rika):
+            raise OrchestrationError(f".rika/artifacts escapes .rika/: {src_artifacts}")
+        real_artifacts = Path(os.path.realpath(src_artifacts))
+
+        dst_artifacts = dst_rika / "artifacts"
+        dst_artifacts.mkdir(parents=True, exist_ok=True)
+        for rel_entry in self.manifest_entries:
+            filename = Path(rel_entry).name
+            if rel_entry != f".rika/artifacts/{filename}":
+                raise OrchestrationError(f"Invalid manifest entry for retry workspace: {rel_entry}")
+            match = _PRIOR_ARTIFACT_RE.fullmatch(filename)
+            if match is None or int(match.group(1)) >= self.round_no:
+                raise OrchestrationError(
+                    f"Refusing to materialize non-prior artifact in Round {self.round_no}: {rel_entry}"
+                )
+            try:
+                content = queries.read_contained_text(
+                    src_artifacts / filename,
+                    real_artifacts,
+                    missing_is_ok=False,
+                    redact=True,
+                )
+            except QueryError as exc:
+                raise OrchestrationError(str(exc)) from exc
+            atomic_write_text(dst_artifacts / filename, content)
 
     def __enter__(self) -> Path:
         self.tmp_parent = Path(tempfile.mkdtemp(prefix=f"rika_retry_r{self.round_no}_"))
@@ -434,6 +509,7 @@ class _IsolatedRetryWorkspace:
             else:
                 wt_dir.mkdir(parents=True, exist_ok=True)
             self.wt_dir = wt_dir
+            self._materialize_filtered_rika(wt_dir)
             return wt_dir
         except BaseException:
             self.cleanup()
@@ -1407,10 +1483,18 @@ def _run_orchestrated_round(
                 manifest_entries, cfg.budgets.manifest_max_chars
             )
         else:
+            manifest_entries = []
             manifest_md = _read_contained_rika_doc(rika_dir, "MANIFEST.md")
 
         ws_ctx = (
-            _IsolatedRetryWorkspace(repo_root, plan.round_no)
+            _IsolatedRetryWorkspace(
+                repo_root,
+                plan.round_no,
+                brief_md=plan.brief_md,
+                decisions_md=decisions_md,
+                manifest_md=manifest_md,
+                manifest_entries=manifest_entries,
+            )
             if use_isolated_retry
             else None
         )

@@ -1381,5 +1381,14 @@ def test_bakeoff_strips_rika_nested_from_check_commands_but_keeps_on_agent_turn(
     assert summary.results[0].check_exit_code == 0
 
 
+def test_bakeoff_checks_phase_before_room_error_status(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    init_blackboard(repo)
+    db = Database(repo / ".rika" / "state.sqlite")
+    tok = db.acquire_lease("test", os.getpid(), None)
+    db.set_room_state(status="ERROR", lease_token=tok)
+    db.release_lease(tok)
 
-
+    with pytest.raises(BakeoffError, match="phase INIT"):
+        run_bakeoff(repo)
