@@ -6,12 +6,12 @@ import hashlib
 import os
 import re
 import sys
-import tempfile
 from pathlib import Path
 from typing import Any
 
 from rika.config import load_config, write_default_config
 from rika.db import Database
+from rika.fs_safety import atomic_write_text
 
 REQUIRED_GITIGNORE_ENTRIES: tuple[str, ...] = (".rika/", ".worktrees/", "*.sqlite*")
 _ARTIFACT_NAME_RE = re.compile(r"^r(\d+)_(.+)\.md$")
@@ -61,32 +61,6 @@ def redact_secrets(text: str) -> str:
     redacted = _ENV_SECRET_RE.sub(r"\1[REDACTED]", redacted)
     redacted = _TOKEN_PREFIX_RE.sub("[REDACTED]", redacted)
     return redacted
-
-
-def atomic_write_text(path: Path, content: str) -> None:
-    """Write UTF-8 LF text atomically via temp file + fsync + close + os.replace."""
-    path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Path | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            dir=path.parent,
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-            mode="w",
-            encoding="utf-8",
-            newline="\n",
-        ) as handle:
-            tmp_path = Path(handle.name)
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-    except BaseException:
-        if tmp_path is not None:
-            tmp_path.unlink(missing_ok=True)
-        raise
 
 
 def compute_repo_hash(repo_root: Path) -> str:

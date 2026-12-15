@@ -724,3 +724,64 @@ def test_queries_module_imports_no_heavy_frameworks() -> None:
         check=True,
     )
     assert proc.stdout.strip() == ""
+
+
+def test_forbidden_path_error_subclasses_symlink_escape_error() -> None:
+    from rika.fs_safety import SymlinkEscapeError, assert_contained_dir, assert_contained_file
+    from rika.queries import (
+        ForbiddenPathError,
+        _assert_contained_regular_file,
+        _assert_contained_rika_dir,
+        _is_link_or_junction,
+        _is_within,
+        _norm_path,
+        _same_real,
+        assert_contained_regular_file,
+        assert_contained_rika_dir,
+    )
+
+    assert issubclass(ForbiddenPathError, QueryError)
+    assert issubclass(ForbiddenPathError, SymlinkEscapeError)
+    assert callable(assert_contained_rika_dir) and callable(assert_contained_regular_file)
+    assert _assert_contained_rika_dir is assert_contained_rika_dir
+    assert _assert_contained_regular_file is assert_contained_regular_file
+    assert all(
+        callable(fn)
+        for fn in (_is_within, _same_real, _is_link_or_junction, _norm_path, assert_contained_dir, assert_contained_file)
+    )
+
+
+def test_fs_safety_case_preservation_and_domain_uninit_messages(tmp_path: Path) -> None:
+    from rika.fs_safety import SymlinkEscapeError, assert_contained_dir, assert_contained_file
+    from rika.queries import assert_contained_rika_dir
+
+    mixed_repo = tmp_path / "MixedCaseRepo"
+    (mixed_repo / ".git").mkdir(parents=True)
+    with pytest.raises(RoomNotInitializedError, match="Rika domain is not initialized"):
+        resolve_repo_root(str(mixed_repo))
+    with pytest.raises(RoomNotInitializedError, match="Rika domain is not initialized"):
+        assert_contained_rika_dir(mixed_repo)
+
+    rika_dir = mixed_repo / ".rika"
+    rika_dir.mkdir()
+    real_rika = assert_contained_dir(rika_dir, mixed_repo)
+    assert real_rika is not None
+    assert "MixedCaseRepo" in str(real_rika)
+
+    cfg_file = rika_dir / "ConfigCase.toml"
+    cfg_file.write_text("", encoding="utf-8")
+    real_cfg = assert_contained_file(cfg_file, rika_dir)
+    assert real_cfg is not None
+    assert real_cfg.name == "ConfigCase.toml"
+
+    # Symlinked anchor allowed for assert_contained_dir, rejected for assert_contained_file
+    sym_root = tmp_path / "sym_root"
+    try:
+        os.symlink(mixed_repo, sym_root, target_is_directory=True)
+    except OSError:
+        pytest.skip("symlinks unavailable on this Windows configuration")
+    assert assert_contained_dir(sym_root / ".rika", sym_root) is not None
+    sym_rika = tmp_path / "sym_rika"
+    os.symlink(rika_dir, sym_rika, target_is_directory=True)
+    with pytest.raises(SymlinkEscapeError):
+        assert_contained_file(sym_rika / "ConfigCase.toml", sym_rika)

@@ -7,15 +7,27 @@ import platform
 import re
 import shutil
 import sys
-import tempfile
 import tomllib
 from pathlib import Path
 from typing import Any
 
 import tomli_w
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
+
+from rika.fs_safety import assert_contained_dir, assert_contained_file, atomic_write_text
 
 AGENT_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
+MODEL_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}\Z")
+SUPPORTED_EFFORTS_BY_ADAPTER: dict[str, tuple[str, ...]] = {
+    "agy": ("none", "low", "medium", "high", "xhigh", "max"),
+    "codex": ("none", "minimal", "low", "medium", "high", "xhigh", "max"),
+    "claude": ("low", "medium", "high", "xhigh", "max"),
+}
+
+
+def get_supported_efforts(adapter: str) -> tuple[str, ...]:
+    """Return supported reasoning-effort levels for the given adapter name."""
+    return SUPPORTED_EFFORTS_BY_ADAPTER.get(adapter.strip().lower(), ())
 _CODEX_EXT_RE = re.compile(r"^openai\.chatgpt-(\d+(?:\.\d+)*)(?:-|$)")
 _SHIM_VAR_PAT = r"(?:%~?dp0%?|\$\{?(?:basedir|psscriptroot)\}?)"
 _SHIM_JS_RE = re.compile(
@@ -33,6 +45,7 @@ class RoomConfig(BaseModel):
     default_cooldown_sec: int = Field(default=300, ge=0)
     session_cache_ttl_sec: int = Field(default=270, ge=0)
     max_session_turns: int = Field(default=6, ge=1)
+    smoke_timeout_sec: int = Field(default=90, ge=1)
 
 
 class BudgetConfig(BaseModel):
@@ -75,6 +88,36 @@ class AgentProfileConfig(BaseModel):
     adapter: str
     enabled: bool = True
     binary: str = ""
+    model: str = ""
+    effort: str = ""
+
+    @model_validator(mode="after")
+    def _validate_model_and_effort(self) -> AgentProfileConfig:
+        for field_name, raw in (("model", self.model), ("effort", self.effort)):
+            if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
+                raise ValueError(
+                    f"Agent '{field_name}' must not contain control characters"
+                )
+
+        model = self.model.strip()
+        if model:
+            if ".." in model or MODEL_ID_RE.fullmatch(model) is None:
+                raise ValueError(
+                    f"Invalid model identifier '{model}': must match "
+                    f"{MODEL_ID_RE.pattern} and not contain '..'."
+                )
+        self.model = model
+
+        effort = self.effort.strip().lower()
+        if effort:
+            supported = get_supported_efforts(self.adapter)
+            if effort not in supported:
+                raise ValueError(
+                    f"Unsupported effort '{effort}' for adapter '{self.adapter}'. "
+                    f"Supported: {', '.join(supported) if supported else 'none'}."
+                )
+        self.effort = effort
+        return self
 
 
 def _default_agents() -> dict[str, AgentProfileConfig]:
@@ -112,30 +155,20 @@ class RikaConfig(BaseModel):
         return value
 
 
-def _atomic_write_text(path: Path, content: str) -> None:
-    """Write text atomically using a temporary file, fsync, and os.replace."""
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp_name = tempfile.mkstemp(
-        dir=path.parent, prefix=f".{path.name}.", suffix=".tmp"
-    )
-    tmp_path = Path(tmp_name)
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(content)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp_path, path)
-    except BaseException:
-        tmp_path.unlink(missing_ok=True)
-        raise
+def save_config(rika_dir: Path, cfg: RikaConfig) -> Path:
+    """Validate containment and atomically write `cfg` to `rika_dir / 'config.toml'`."""
+    rika_dir = Path(rika_dir)
+    assert_contained_dir(rika_dir, rika_dir.parent, missing_is_ok=True)
+    config_path = rika_dir / "config.toml"
+    assert_contained_file(config_path, rika_dir, missing_is_ok=True)
+    serialized = tomli_w.dumps(cfg.model_dump())
+    atomic_write_text(config_path, serialized)
+    return config_path
 
 
 def write_default_config(rika_dir: Path) -> Path:
     """Write the default `config.toml` into `rika_dir` and return its path."""
-    config_path = rika_dir / "config.toml"
-    serialized = tomli_w.dumps(RikaConfig().model_dump())
-    _atomic_write_text(config_path, serialized)
-    return config_path
+    return save_config(rika_dir, RikaConfig())
 
 
 def load_config(rika_dir: Path) -> RikaConfig:

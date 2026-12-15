@@ -15,6 +15,15 @@ from rika.blackboard import (
 )
 from rika.config import AGENT_NAME_RE, RikaConfig, load_config
 from rika.db import ReadOnlyDatabase
+from rika.fs_safety import (
+    SymlinkEscapeError,
+    assert_contained_dir,
+    assert_contained_file,
+    is_link_or_junction,
+    is_within,
+    norm_path,
+    same_real,
+)
 
 SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
 MAX_READ_BYTES = 10_485_760
@@ -22,7 +31,7 @@ DEFAULT_SLICE_CHARS = 50_000
 MAX_SLICE_CHARS = 100_000
 
 _ARTIFACT_FILE_RE = re.compile(r"^r(\d+)_([A-Za-z0-9_-]+)\.md$")
-_UNINIT_MSG = "Rika room is not initialized (missing .rika/state.sqlite). Run 'rika init' first."
+_UNINIT_MSG = "Rika domain is not initialized (missing .rika/state.sqlite). Run 'rika init' first."
 
 
 class QueryError(RuntimeError):
@@ -45,67 +54,54 @@ class ArtifactNotFoundError(QueryError):
     """Raised when a requested round delta, artifact, or worktree diff does not exist."""
 
 
-class ForbiddenPathError(QueryError):
+class ForbiddenPathError(QueryError, SymlinkEscapeError):
     """Raised when a symlink escape or unsafe identifier is encountered."""
 
 
-def _is_link_or_junction(path: Path) -> bool:
-    if path.is_symlink():
-        return True
-    is_junction = getattr(os.path, "isjunction", None)
-    return bool(is_junction(path)) if is_junction is not None else False
+_is_link_or_junction = is_link_or_junction
+_norm_path = norm_path
+_is_within = is_within
+_same_real = same_real
 
 
-def _norm_path(path: Path) -> Path:
-    return Path(os.path.normcase(os.path.realpath(path)))
-
-
-def _is_within(child_real: Path, anchor_real: Path) -> bool:
-    return _norm_path(child_real).is_relative_to(_norm_path(anchor_real))
-
-
-def _same_real(a: Path, b: Path) -> bool:
-    return os.path.normcase(os.path.realpath(a)) == os.path.normcase(os.path.realpath(b))
-
-
-def _assert_contained_rika_dir(repo_root: Path) -> tuple[Path, Path]:
+def assert_contained_rika_dir(repo_root: Path) -> tuple[Path, Path]:
+    """Validate `.rika` is a non-symlink directory contained within `repo_root`."""
+    repo_root = Path(repo_root)
     real_repo = Path(os.path.realpath(repo_root))
-    rika_dir = Path(repo_root) / ".rika"
-    if _is_link_or_junction(rika_dir):
-        raise ForbiddenPathError(f"Symlinked .rika directory is forbidden: {rika_dir}")
-    if not rika_dir.exists():
-        raise RoomNotInitializedError(_UNINIT_MSG)
-    if not rika_dir.is_dir():
-        raise ForbiddenPathError(f".rika must be a directory: {rika_dir}")
-    real_rika = Path(os.path.realpath(rika_dir))
-    if _same_real(real_rika, real_repo) or not _is_within(real_rika, real_repo):
-        raise ForbiddenPathError(f".rika escapes repository root: {rika_dir}")
+    rika_dir = repo_root / ".rika"
+    real_rika = assert_contained_dir(
+        rika_dir,
+        real_repo,
+        missing_is_ok=False,
+        missing_exc=RoomNotInitializedError,
+        missing_msg=_UNINIT_MSG,
+        error_cls=ForbiddenPathError,
+    )
+    assert real_rika is not None
     return rika_dir, real_rika
 
 
-def _assert_contained_regular_file(
+def assert_contained_regular_file(
     path: Path,
     real_anchor: Path,
     *,
     missing_is_ok: bool = False,
     missing_exc: type[QueryError] = RoomNotInitializedError,
 ) -> Path | None:
-    if _is_link_or_junction(real_anchor):
-        raise ForbiddenPathError(f"Symlinked anchor directory is forbidden: {real_anchor}")
-    anchor_real = _norm_path(real_anchor)
-    if _is_link_or_junction(path):
-        raise ForbiddenPathError(f"Symlinked file is forbidden: {path}")
-    real_path = Path(os.path.realpath(path))
-    if _same_real(real_path, anchor_real) or not _is_within(real_path, anchor_real):
-        raise ForbiddenPathError(f"Path escapes containment anchor '{real_anchor}': {path}")
-    if not real_path.exists():
-        if missing_is_ok:
-            return None
-        msg = _UNINIT_MSG if missing_exc is RoomNotInitializedError else f"File not found: {path}"
-        raise missing_exc(msg)
-    if not real_path.is_file():
-        raise ForbiddenPathError(f"Expected regular file, found non-file: {path}")
-    return real_path
+    """Validate `path` is a non-symlink regular file contained within `real_anchor`."""
+    missing_msg = _UNINIT_MSG if missing_exc is RoomNotInitializedError else None
+    return assert_contained_file(
+        path,
+        real_anchor,
+        missing_is_ok=missing_is_ok,
+        missing_exc=missing_exc,
+        missing_msg=missing_msg,
+        error_cls=ForbiddenPathError,
+    )
+
+
+_assert_contained_rika_dir = assert_contained_rika_dir
+_assert_contained_regular_file = assert_contained_regular_file
 
 
 def _assert_contained_artifacts_dir(
@@ -115,15 +111,14 @@ def _assert_contained_artifacts_dir(
     if _is_link_or_junction(real_rika):
         raise ForbiddenPathError(f"Symlinked .rika directory is forbidden: {real_rika}")
     artifacts_dir = rika_dir / "artifacts"
-    if _is_link_or_junction(artifacts_dir):
-        raise ForbiddenPathError(f"Symlinked artifacts directory is forbidden: {artifacts_dir}")
-    if not artifacts_dir.exists():
+    real_artifacts = assert_contained_dir(
+        artifacts_dir,
+        real_rika,
+        missing_is_ok=True,
+        error_cls=ForbiddenPathError,
+    )
+    if real_artifacts is None:
         return None
-    if not artifacts_dir.is_dir():
-        raise ForbiddenPathError(f".rika/artifacts must be a directory: {artifacts_dir}")
-    real_artifacts = Path(os.path.realpath(artifacts_dir))
-    if _same_real(real_artifacts, real_rika) or not _is_within(real_artifacts, real_rika):
-        raise ForbiddenPathError(f".rika/artifacts escapes .rika/: {artifacts_dir}")
     return artifacts_dir, real_artifacts
 
 
@@ -205,12 +200,12 @@ def resolve_repo_root(
 
         if has_git:
             raise RoomNotInitializedError(
-                f"Rika room is not initialized inside git repository '{candidate}' "
+                f"Rika domain is not initialized inside git repository '{candidate}' "
                 "(missing .rika/state.sqlite). Run 'rika init' first."
             )
 
     raise RoomNotInitializedError(
-        f"Rika room is not initialized at or above '{start}' (missing .rika/state.sqlite). "
+        f"Rika domain is not initialized at or above '{start}' (missing .rika/state.sqlite). "
         "Run 'rika init' first."
     )
 
@@ -746,6 +741,8 @@ __all__ = [
     "RepoScopeError",
     "RoomNotInitializedError",
     "SAFE_ID_RE",
+    "assert_contained_regular_file",
+    "assert_contained_rika_dir",
     "collect_room_state",
     "load_optional_config",
     "read_contained_text",
