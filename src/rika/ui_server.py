@@ -21,6 +21,7 @@ from urllib.parse import unquote
 
 import anyio
 import uvicorn
+from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.requests import Request, cookie_parser
@@ -36,12 +37,13 @@ from starlette.routing import Mount, Route
 from starlette.staticfiles import StaticFiles
 from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
-from rika import queries
+from rika import queries, settings
 from rika.bakeoff import BakeoffError, run_bakeoff, run_clean
 from rika.blackboard import get_staging_root, redact_secrets
 from rika.cleanliness import CleanlinessError
-from rika.config import load_config
+from rika.config import AGENT_NAME_RE, load_config
 from rika.db import Database, LeaseError, PhaseTransitionError
+from rika.fs_safety import SymlinkEscapeError
 from rika.lock import LockError, run_lock
 from rika.orchestrator import OrchestrationError, run_council, run_critique, run_retry
 from rika.proc import reap_process_tree
@@ -81,8 +83,14 @@ _POST_ERRORS = (
     BakeoffError,
     CleanlinessError,
     PhaseTransitionError,
+    QueryError,
+    SymlinkEscapeError,
+    ValidationError,
     ValueError,
     LookupError,
+    tomllib.TOMLDecodeError,
+    sqlite3.Error,
+    OSError,
 )
 
 
@@ -350,6 +358,7 @@ _STATE_QUERY_ERRORS = (
 _TEXT_QUERY_ERRORS = (
     QueryError,
     FileNotFoundError,
+    KeyError,
     ValueError,
     tomllib.TOMLDecodeError,
     sqlite3.Error,
@@ -367,27 +376,56 @@ _SSE_POLL_ERRORS = (
 )
 
 
-def _query_error_status(exc: Exception) -> int:
-    if isinstance(exc, ForbiddenPathError):
-        return 403
-    if isinstance(
-        exc,
-        (InvalidQueryParamError, RepoScopeError, ValueError, tomllib.TOMLDecodeError),
+def _error_status_for_exception(exc: Exception) -> int:
+    """Map domain, validation, lease, containment, and I/O errors to HTTP statuses."""
+    if isinstance(exc, LeaseError) or isinstance(exc.__cause__, LeaseError):
+        return 409
+    if isinstance(exc, (ForbiddenPathError, SymlinkEscapeError)) or isinstance(
+        exc.__cause__, (ForbiddenPathError, SymlinkEscapeError)
     ):
-        return 400
+        return 403
     if isinstance(
         exc,
         (RoomNotInitializedError, ArtifactNotFoundError, FileNotFoundError, KeyError),
     ):
         return 404
+    if isinstance(
+        exc,
+        (
+            ValidationError,
+            InvalidQueryParamError,
+            RepoScopeError,
+            ValueError,
+            tomllib.TOMLDecodeError,
+            LookupError,
+            LockError,
+            OrchestrationError,
+            BakeoffError,
+            CleanlinessError,
+            PhaseTransitionError,
+        ),
+    ):
+        return 400
+    if isinstance(exc, (sqlite3.Error, OSError)):
+        return 500
     return 500
+
+
+def _error_message_for_exception(exc: Exception) -> str:
+    """Return user-facing error text, unwrapping single-arg string KeyError repr quotes."""
+    if isinstance(exc, KeyError) and len(exc.args) == 1 and isinstance(exc.args[0], str):
+        return exc.args[0]
+    return str(exc)
 
 
 async def _run_plain_text_query(action: Callable[[], dict[str, Any]]) -> Response:
     try:
         result = await anyio.to_thread.run_sync(action)
     except _TEXT_QUERY_ERRORS as exc:
-        return PlainTextResponse(str(exc), status_code=_query_error_status(exc))
+        return PlainTextResponse(
+            _error_message_for_exception(exc),
+            status_code=_error_status_for_exception(exc),
+        )
     return PlainTextResponse(
         result["content"], status_code=200, media_type="text/plain; charset=utf-8"
     )
@@ -555,13 +593,46 @@ def _parse_supersedes_field(payload: dict[str, Any]) -> str | None:
     raise ValueError("Field 'supersedes' must be a string, integer, or null.")
 
 
+class _AgentUpdatePayload(BaseModel):
+    """Strict request payload for updating per-agent settings via Web UI."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    enabled: bool | None = None
+    model: str | None = None
+    effort: str | None = None
+
+    @model_validator(mode="after")
+    def _validate_fields_present(self) -> _AgentUpdatePayload:
+        if not self.model_fields_set:
+            raise ValueError(
+                "At least one of 'enabled', 'model', or 'effort' must be provided."
+            )
+        if "enabled" in self.model_fields_set and self.enabled is None:
+            raise ValueError("Field 'enabled' must not be null.")
+        return self
+
+
+class _DiscoverModelsPayload(BaseModel):
+    """Strict request payload for cached or live domain model discovery."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    refresh: bool = False
+    cache_only: bool = False
+
+    @model_validator(mode="after")
+    def _validate_mode(self) -> _DiscoverModelsPayload:
+        if self.refresh and self.cache_only:
+            raise ValueError("Fields 'refresh' and 'cache_only' cannot both be true.")
+        return self
+
+
 def _error_response_for_exception(exc: Exception) -> JSONResponse:
-    status_code = (
-        409
-        if isinstance(exc, LeaseError) or isinstance(exc.__cause__, LeaseError)
-        else 400
+    return JSONResponse(
+        {"error": _error_message_for_exception(exc)},
+        status_code=_error_status_for_exception(exc),
     )
-    return JSONResponse({"error": str(exc)}, status_code=status_code)
 
 
 async def _run_post_action(
@@ -600,6 +671,19 @@ def create_ui_app(
     auth_state = _AuthState(resolved_launch, resolved_bearer)
     stop_event = threading.Event()
     static_dir = _resolve_static_dir()
+    discovery_lock = anyio.Lock()
+    cached_discovery: tuple[tuple[tuple[str, str, str], ...], dict[str, Any]] | None = None
+
+    def _current_discovery_fingerprint() -> tuple[tuple[str, str, str], ...]:
+        rika_dir, real_rika = queries.assert_contained_rika_dir(resolved_repo)
+        queries.assert_contained_regular_file(
+            rika_dir / "state.sqlite",
+            real_rika,
+            missing_is_ok=False,
+            missing_exc=queries.RoomNotInitializedError,
+        )
+        cfg = queries.load_optional_config(rika_dir, real_rika=real_rika)
+        return settings.compute_discovery_fingerprint(cfg)
 
     async def auth_endpoint(request: Request) -> Response:
         token = request.query_params.get("token")
@@ -645,7 +729,7 @@ def create_ui_app(
                 queries.collect_room_state, resolved_repo
             )
         except _STATE_QUERY_ERRORS as exc:
-            return JSONResponse({"error": str(exc)}, status_code=_query_error_status(exc))
+            return _error_response_for_exception(exc)
         return JSONResponse(state, status_code=200, headers={"Cache-Control": "no-store"})
 
     async def artifact_endpoint(request: Request) -> Response:
@@ -689,7 +773,7 @@ def create_ui_app(
                 last_snapshot_json = json.dumps(state)
                 yield f"event: snapshot\ndata: {last_snapshot_json}\n\n"
             except _SSE_POLL_ERRORS as exc:
-                yield f"event: error\ndata: {json.dumps({'error': str(exc)})}\n\n"
+                yield f"event: error\ndata: {json.dumps({'error': _error_message_for_exception(exc)})}\n\n"
                 return
 
             offsets: dict[Path, int] = {}
@@ -810,6 +894,69 @@ def create_ui_app(
 
         return await _run_post_action(request, _exec)
 
+    async def update_agent_endpoint(request: Request) -> Response:
+        agent_name = str(request.path_params.get("agent_name", ""))
+
+        def _exec(payload: dict[str, Any]) -> Any:
+            if not agent_name or AGENT_NAME_RE.fullmatch(agent_name) is None:
+                raise ValueError(
+                    "Path parameter 'agent_name' must match ^[A-Za-z0-9_-]+$."
+                )
+            parsed = _AgentUpdatePayload.model_validate(payload)
+            kwargs: dict[str, Any] = {}
+            if "enabled" in parsed.model_fields_set:
+                kwargs["enabled"] = parsed.enabled
+            if "model" in parsed.model_fields_set:
+                kwargs["model"] = parsed.model
+            if "effort" in parsed.model_fields_set:
+                kwargs["effort"] = parsed.effort
+            return settings.update_agent_settings(
+                resolved_repo,
+                agent_name,
+                **kwargs,
+            )
+
+        return await _run_post_action(request, _exec)
+
+    async def discover_models_endpoint(request: Request) -> Response:
+        nonlocal cached_discovery
+        try:
+            raw_payload = await _parse_json_object(request)
+            parsed = _DiscoverModelsPayload.model_validate(raw_payload)
+            if parsed.cache_only:
+                current_fp = await anyio.to_thread.run_sync(
+                    _current_discovery_fingerprint
+                )
+                entry = cached_discovery
+                if entry is not None and entry[0] == current_fp:
+                    return JSONResponse({**entry[1], "cached": True}, status_code=200)
+                return JSONResponse(
+                    {"cached": False, "discovered_at": None, "agents": None},
+                    status_code=200,
+                )
+
+            async with discovery_lock:
+                fp_before = await anyio.to_thread.run_sync(
+                    _current_discovery_fingerprint
+                )
+                entry = cached_discovery
+                if not parsed.refresh and entry is not None and entry[0] == fp_before:
+                    return JSONResponse({**entry[1], "cached": True}, status_code=200)
+                fp_probed, fresh_payload = await settings.discover_domain_models(
+                    resolved_repo
+                )
+                fp_after = await anyio.to_thread.run_sync(
+                    _current_discovery_fingerprint
+                )
+                if fp_probed == fp_after:
+                    cached_discovery = (fp_probed, fresh_payload)
+                return JSONResponse(
+                    {**fresh_payload, "cached": False},
+                    status_code=200,
+                )
+        except _POST_ERRORS as exc:
+            return _error_response_for_exception(exc)
+
     async def favicon_endpoint(request: Request) -> Response:
         del request
         return Response(status_code=204)
@@ -836,6 +983,8 @@ def create_ui_app(
         Route("/api/retry", retry_endpoint, methods=["POST"]),
         Route("/api/bakeoff", bakeoff_endpoint, methods=["POST"]),
         Route("/api/clean", clean_endpoint, methods=["POST"]),
+        Route("/api/agents/{agent_name}", update_agent_endpoint, methods=["POST"]),
+        Route("/api/models/discover", discover_models_endpoint, methods=["POST"]),
         Mount(
             "/static",
             app=_SafeStaticFiles(
@@ -873,7 +1022,7 @@ def serve_ui(
     db_path = rika_dir / "state.sqlite"
     if not db_path.is_file():
         raise UiServerError(
-            "Rika room is not initialized (missing .rika/state.sqlite). Run 'rika init' first."
+            "Rika domain is not initialized (missing .rika/state.sqlite). Run 'rika init' first."
         )
 
     try:
@@ -899,7 +1048,7 @@ def serve_ui(
         db.reconcile_startup_recovery(reap_process_tree)
         db.get_room()
     except (sqlite3.Error, KeyError) as exc:
-        raise UiServerError(f"Failed to prepare Rika room state: {exc}") from exc
+        raise UiServerError(f"Failed to prepare Rika domain state: {exc}") from exc
 
     probe_cfg = uvicorn.Config(
         lambda scope, receive, send: None,
