@@ -5,7 +5,9 @@ from __future__ import annotations
 from rika.adapters.agy import AgyAdapter
 from rika.adapters.base import (
     AdapterHealth,
+    AgentDiscoveryResult,
     BaseAdapter,
+    ModelOption,
     StreamEvent,
     TurnResult,
     classify_error,
@@ -39,10 +41,12 @@ def get_adapter(
 
 __all__ = [
     "AdapterHealth",
+    "AgentDiscoveryResult",
     "AgyAdapter",
     "BaseAdapter",
     "ClaudeAdapter",
     "CodexAdapter",
+    "ModelOption",
     "StreamEvent",
     "TurnResult",
     "classify_error",

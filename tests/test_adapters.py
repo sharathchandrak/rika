@@ -21,7 +21,11 @@ from rika.adapters import (
     classify_error,
     get_adapter,
 )
+from rika.adapters.agy import _AgyTurnParser
+from rika.adapters.claude import _ClaudeTurnParser
+from rika.adapters.codex import _CodexTurnParser
 from rika.config import AgentProfileConfig
+from rika.proc import RunOutput
 
 
 def _write_fake_cli(tmp_path: Path, name: str, body: str) -> Path:
@@ -190,6 +194,9 @@ if args == ["--version"]:
     sys.exit(0)
 if args == ["login", "status"]:
     print("Logged in using ChatGPT")
+    sys.exit(0)
+if args == ["doctor", "--json"]:
+    print(json.dumps({{"checks": {{"config.load": {{"details": {{"model": "gpt-6.3-astra"}}}}}}}}))
     sys.exit(0)
 
 is_resume = "resume" in args
@@ -832,6 +839,7 @@ def test_run_turn_injects_rika_nested_without_mutating_caller_env(
             "args = sys.argv[1:]\n"
             "if args == ['--version']: print('codex 0.177.4'); raise SystemExit(0)\n"
             "if args[:2] == ['login', 'status']: print('Logged in'); raise SystemExit(0)\n"
+            "if args == ['doctor', '--json']: print(json.dumps({'checks': {'config.load': {'details': {'model': 'gpt-6.3-astra'}}}})); raise SystemExit(0)\n"
             "out_idx = args.index('-o') + 1\n"
             "val = os.environ.get('RIKA_NESTED')\n"
             "assert val == '1', f'expected RIKA_NESTED=1, got {val!r}'\n"
@@ -871,3 +879,164 @@ def test_run_turn_injects_rika_nested_without_mutating_caller_env(
     assert "NESTED=1" in (tmp_path / "s2.ndjson").read_text(encoding="utf-8")
     health = asyncio.run(adapter.check_health(smoke=True))
     assert health.smoke_ok is True
+
+
+def test_adapters_wire_model_and_effort_flags_matching_adapter_notes(tmp_path: Path) -> None:
+    agy = AgyAdapter("agy", AgentProfileConfig(adapter="agy", model="gemini-4-carbon-low", effort="low"))
+    agy_argv = agy.build_turn_argv(["agy"], "READ_ONLY", tmp_path, tmp_path, None, 90)
+    assert agy_argv[-4:] == ["--model", "gemini-4-carbon-low", "--effort", "low"]
+
+    codex = CodexAdapter("codex", AgentProfileConfig(adapter="codex", model="gpt-6.3-astra", effort="minimal"))
+    fresh_argv = codex.build_turn_argv(["codex"], "READ_ONLY", tmp_path, tmp_path, None, 90)
+    resume_argv = codex.build_turn_argv(["codex"], "READ_ONLY", tmp_path, tmp_path, "tid-1", 90)
+    for argv in (fresh_argv, resume_argv):
+        assert argv[-1] == "-"
+        assert argv.index("-m") < len(argv) - 1 and argv[argv.index("-m") + 1] == "gpt-6.3-astra"
+        assert 'model_reasoning_effort="minimal"' in argv and argv.index("--config") < len(argv) - 1
+
+    claude = ClaudeAdapter("claude", AgentProfileConfig(adapter="claude", model="opus", effort="xhigh"))
+    claude_argv = claude.build_turn_argv(["claude"], "READ_ONLY", tmp_path, tmp_path, None, 90)
+    assert claude_argv[-4:] == ["--model", "opus", "--effort", "xhigh"]
+
+
+def test_agy_parser_captures_init_model_and_codex_claude_leave_reported_none(tmp_path: Path) -> None:
+    p = _AgyTurnParser()
+    p.on_stdout_line(json.dumps({"event": "init", "conversation_id": "c1", "init": {"model": "gemini-4-carbon-low"}}))
+    assert p.finalize(RunOutput(exit_code=0, stdout="", stderr="", timed_out=False, duration_ms=10, pid=1, pgid=None)).reported_model == "gemini-4-carbon-low"
+
+    p_null = _AgyTurnParser()
+    p_null.on_stdout_line(json.dumps({"event": "init", "conversation_id": "c2", "init": None}))
+    assert p_null.finalize(RunOutput(exit_code=0, stdout="", stderr="", timed_out=False, duration_ms=10, pid=1, pgid=None)).reported_model is None
+
+    cp = _CodexTurnParser(tmp_path / "codex_raw.md")
+    cp.on_stdout_line(json.dumps({"type": "thread.started", "thread_id": "t1", "model": "ignored"}))
+    assert cp.finalize(RunOutput(exit_code=0, stdout="", stderr="", timed_out=False, duration_ms=10, pid=1, pgid=None)).reported_model is None
+
+    clp = _ClaudeTurnParser()
+    clp.on_stdout_line(json.dumps({"type": "result", "session_id": "s1", "result": "ok", "model": "ignored"}))
+    assert clp.finalize(RunOutput(exit_code=0, stdout="", stderr="", timed_out=False, duration_ms=10, pid=1, pgid=None)).reported_model is None
+
+
+def test_discover_models_and_smoke_timeout_forwarding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_agy = _write_fake_cli(
+        tmp_path, "agy",
+        "import sys\n"
+        "if sys.argv[1:] == ['models']: print('Fetching available models...'); print('gemini-4-carbon-low\\tGemini 4 Carbon'); print('sk-leaktoken1234\\tLeaked'); sys.exit(0)\n"
+    )
+    fake_codex = _write_fake_cli(
+        tmp_path, "codex",
+        "import json, sys\n"
+        "if sys.argv[1:] == ['doctor', '--json']: print(json.dumps({'checks': {'config.load': {'details': {'model': 'gpt-6.3-astra'}}}})); sys.exit(0)\n"
+    )
+    fake_claude = _write_fake_cli(tmp_path, "claude", "import sys; sys.exit(0)\n")
+    _patch_fake_binary(monkeypatch, {"agy": fake_agy, "codex": fake_codex, "claude": fake_claude})
+
+    agy_res = asyncio.run(AgyAdapter("agy", AgentProfileConfig(adapter="agy")).discover_models())
+    assert agy_res.available is True and [m.id for m in agy_res.models] == ["gemini-4-carbon-low"]
+
+    codex_res = asyncio.run(CodexAdapter("codex", AgentProfileConfig(adapter="codex")).discover_models())
+    assert codex_res.available is True and codex_res.default_model == "gpt-6.3-astra"
+
+    claude_res = asyncio.run(ClaudeAdapter("claude", AgentProfileConfig(adapter="claude")).discover_models())
+    assert [m.id for m in claude_res.models] == ["sonnet", "opus", "fable"]
+
+    # check_health skips detect_default_model when profile.model is set & forwards smoke_timeout_sec
+    seen_timeouts: list[int] = []
+    adapter = AgyAdapter("agy", AgentProfileConfig(adapter="agy", model="gemini-4-carbon-low"))
+    async def _fake_turn(*args, **kwargs):
+        seen_timeouts.append(kwargs["timeout_sec"])
+        return TurnResult(status="OK", cli_session_id=None, artifact_path=None, exit_code=0, stderr_snippet="", cooldown_sec=None, duration_ms=5)
+    monkeypatch.setattr(adapter, "run_turn", _fake_turn)
+    monkeypatch.setattr(adapter, "_run_probe", lambda *a, **k: asyncio.sleep(0, result=RunOutput(exit_code=0, stdout="1.5.31", stderr="", timed_out=False, duration_ms=1, pid=1, pgid=None)))
+    health = asyncio.run(adapter.check_health(smoke=True, smoke_timeout_sec=120))
+    assert seen_timeouts == [120] and health.configured_model == "gemini-4-carbon-low" and health.detected_default_model is None
+
+
+def test_discover_models_edge_cases_and_reported_model_propagation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rika.adapters import AgentDiscoveryResult, ModelOption
+    from rika.adapters.base import _validate_discovered_model_id
+
+    assert _validate_discovered_model_id("  gemini-4-carbon-low  ") == "gemini-4-carbon-low"
+    assert _validate_discovered_model_id("anthropic/claude-opus-4-6") == "anthropic/claude-opus-4-6"
+    assert _validate_discovered_model_id("sk-leaktoken1234") is None
+    assert _validate_discovered_model_id("bad..model") is None
+    assert _validate_discovered_model_id("-bad-flag") is None
+    assert _validate_discovered_model_id(123) is None
+
+    # Missing binary degrades gracefully
+    _patch_fake_binary(monkeypatch, {})
+    missing_res = asyncio.run(AgyAdapter("agy", AgentProfileConfig(adapter="agy")).discover_models())
+    assert isinstance(missing_res, AgentDiscoveryResult)
+    assert missing_res.available is False
+    assert missing_res.models == []
+    assert "Executable not found" in missing_res.detail
+
+    # Agy deduplicates, skips blank/tab-less lines, redacts & bounds labels, and degrades on OSError
+    long_label = "Label " + ("x" * 250) + " sk-secret123456"
+    fake_agy = _write_fake_cli(
+        tmp_path,
+        "agy",
+        "import sys\n"
+        f"print('Fetching available models...')\n"
+        f"print('')\n"
+        f"print('gemini-4-carbon-low\\tFirst Label')\n"
+        f"print('gemini-4-carbon-low\\tDuplicate Label')\n"
+        f"print('bad..id\\tInvalid')\n"
+        f"print('anthropic/claude-opus-4-6\\t' + {long_label!r})\n"
+        "sys.exit(0)\n",
+    )
+    _patch_fake_binary(monkeypatch, {"agy": fake_agy})
+    agy_dedup = asyncio.run(AgyAdapter("agy", AgentProfileConfig(adapter="agy")).discover_models())
+    assert agy_dedup.available is True
+    assert [m.id for m in agy_dedup.models] == ["gemini-4-carbon-low", "anthropic/claude-opus-4-6"]
+    assert agy_dedup.models[0] == ModelOption(id="gemini-4-carbon-low", label="First Label")
+    assert len(agy_dedup.models[1].label) <= 200
+    assert "sk-secret123456" not in agy_dedup.models[1].label
+
+    agy_err = AgyAdapter("agy", AgentProfileConfig(adapter="agy"))
+    async def _raise_oserror(*a, **k):
+        raise OSError("boom sk-secret99999")
+    monkeypatch.setattr(agy_err, "_run_probe", _raise_oserror)
+    agy_err_res = asyncio.run(agy_err.discover_models())
+    assert agy_err_res.available is False
+    assert "sk-secret99999" not in agy_err_res.detail
+    assert len(agy_err_res.detail) <= 200
+
+    # Codex OSError degrades gracefully and malformed JSON degrades cleanly
+    codex_err = CodexAdapter("codex", AgentProfileConfig(adapter="codex"))
+    monkeypatch.setattr(codex_err, "_run_probe", _raise_oserror)
+    codex_err_res = asyncio.run(codex_err.discover_models())
+    assert codex_err_res.available is False
+    assert codex_err_res.default_model is None
+    assert "sk-secret99999" not in codex_err_res.detail
+
+    # run_turn redacts and propagates reported_model across OK and ERROR
+    fake_agy_turn = _write_fake_cli(
+        tmp_path,
+        "agy",
+        "import json, sys\n"
+        "args = sys.argv[1:]\n"
+        "if args == ['--version']: print('agy 1.5.31'); sys.exit(0)\n"
+        "if args == ['usage', '--json']: print(json.dumps({'status': 'SUCCESS', 'command': {'name': 'usage', 'data': {'groups': []}}})); sys.exit(0)\n"
+        "print(json.dumps({'event': 'init', 'conversation_id': 'c-rm', 'init': {'model': 'gemini-4-carbon-low'}}), flush=True)\n"
+        "print(json.dumps({'event': 'result', 'result': {'conversation_id': 'c-rm', 'status': 'SUCCESS', 'response': 'OK'}}), flush=True)\n",
+    )
+    _patch_fake_binary(monkeypatch, {"agy": fake_agy_turn})
+    agy_turn_adapter = AgyAdapter("agy", AgentProfileConfig(adapter="agy", effort="low"))
+    h = asyncio.run(agy_turn_adapter.check_health())
+    assert h.configured_model is None
+    assert h.configured_effort == "low"
+    assert h.detected_default_model is None
+    turn_ok = asyncio.run(
+        agy_turn_adapter.run_turn(
+            "hi",
+            cwd=tmp_path,
+            staging_dir=tmp_path / "st_rm",
+            stream_log_path=tmp_path / "rm.ndjson",
+            mode="READ_ONLY",
+        )
+    )
+    assert turn_ok.status == "OK"
+    assert turn_ok.reported_model == "gemini-4-carbon-low"

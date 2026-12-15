@@ -6,7 +6,14 @@ import json
 from pathlib import Path
 from typing import Literal
 
-from rika.adapters.base import CliAdapterBase, ParsedTurnOutcome, TurnOutputParser
+from rika.adapters.base import (
+    AgentDiscoveryResult,
+    CliAdapterBase,
+    ModelOption,
+    ParsedTurnOutcome,
+    TurnOutputParser,
+    _validate_discovered_model_id,
+)
 from rika.blackboard import redact_secrets
 from rika.proc import RunOutput
 
@@ -18,6 +25,7 @@ class _AgyTurnParser:
         self.result_status: str | None = None
         self.result_response: str | None = None
         self.result_error: str | None = None
+        self.reported_model: str | None = None
         self._saw_structured_event: bool = False
 
     def on_stdout_line(
@@ -41,6 +49,11 @@ class _AgyTurnParser:
             conv_id = obj.get("conversation_id")
             if isinstance(conv_id, str) and conv_id:
                 self.session_id = conv_id
+            init_obj = obj.get("init")
+            if isinstance(init_obj, dict):
+                raw_model = init_obj.get("model")
+                if isinstance(raw_model, str) and raw_model.strip():
+                    self.reported_model = raw_model.strip()
             return [("status", f"init conversation_id={self.session_id or ''}".strip())]
 
         if ev == "step_update":
@@ -104,6 +117,7 @@ class _AgyTurnParser:
             is_error=is_error,
             response_text=response_text,
             error_detail=error_detail,
+            reported_model=self.reported_model,
         )
 
 
@@ -165,7 +179,59 @@ class AgyAdapter(CliAdapterBase):
         ]
         if session_id:
             argv.extend(["-r", session_id])
+        if self.profile.model:
+            argv.extend(["--model", self.profile.model])
+        if self.profile.effort:
+            argv.extend(["--effort", self.profile.effort])
         return argv
+
+    async def _discover_models_with_prefix(
+        self, prefix: list[str]
+    ) -> AgentDiscoveryResult:
+        try:
+            out = await self._run_probe([*prefix, "models"])
+        except OSError as exc:
+            return AgentDiscoveryResult(
+                agent_name=self.agent_name,
+                adapter=self.profile.adapter,
+                available=False,
+                detail=redact_secrets(str(exc))[:200],
+            )
+
+        if out.timed_out or out.exit_code != 0:
+            detail_src = (out.stderr or out.stdout).strip() or (
+                "models probe timed out"
+                if out.timed_out
+                else f"models probe failed (exit={out.exit_code})"
+            )
+            return AgentDiscoveryResult(
+                agent_name=self.agent_name,
+                adapter=self.profile.adapter,
+                available=False,
+                detail=redact_secrets(detail_src)[:200],
+            )
+
+        models: list[ModelOption] = []
+        seen: set[str] = set()
+        for line in out.stdout.splitlines():
+            if not line.strip() or "\t" not in line:
+                continue
+            raw_id, _, raw_label = line.partition("\t")
+            model_id = _validate_discovered_model_id(raw_id)
+            if model_id is None or model_id in seen:
+                continue
+            seen.add(model_id)
+            label = redact_secrets(raw_label.strip())[:200] or model_id
+            models.append(ModelOption(id=model_id, label=label))
+
+        detail = redact_secrets(out.stderr.strip())[:200] if out.stderr.strip() else ""
+        return AgentDiscoveryResult(
+            agent_name=self.agent_name,
+            adapter=self.profile.adapter,
+            available=True,
+            models=models,
+            detail=detail,
+        )
 
     def format_stdin(self, prompt: str) -> str:
         payload = {"event": "user", "message": {"role": "user", "content": prompt}}
