@@ -199,7 +199,7 @@ class AgyAdapter(CliAdapterBase):
             )
 
         if out.timed_out or out.exit_code != 0:
-            detail_src = (out.stderr or out.stdout).strip() or (
+            detail_src = out.stderr.strip() or out.stdout.strip() or (
                 "models probe timed out"
                 if out.timed_out
                 else f"models probe failed (exit={out.exit_code})"

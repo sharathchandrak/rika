@@ -1001,6 +1001,12 @@ def test_legacy_migration_rollback_does_not_poison_migrated_flag(tmp_path: Path)
         CREATE TABLE agent_sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, room_id TEXT NOT NULL REFERENCES rooms(id), agent_name TEXT NOT NULL, cli_session_id TEXT, last_seen_seq INTEGER NOT NULL DEFAULT 0, turn_count INTEGER NOT NULL DEFAULT 0, decisions_rev INTEGER NOT NULL DEFAULT 0, cwd TEXT NOT NULL, last_turn_status TEXT, last_turn_at TEXT, is_active INTEGER NOT NULL DEFAULT 1, archived_at TEXT);
         INSERT INTO rooms VALUES ('default', 'default', 'INIT', 'IDLE', 0, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
         INSERT INTO agent_health VALUES ('default', 'agy', 'READY', NULL, NULL, '2026-01-01T00:00:00Z');
+        INSERT INTO agent_sessions (
+            room_id, agent_name, cli_session_id, last_seen_seq, turn_count,
+            decisions_rev, cwd, last_turn_status, last_turn_at, is_active, archived_at
+        ) VALUES (
+            'default', 'agy', 'legacy-sess-1', 2, 2, 0, '/tmp/repo', 'OK', '2026-01-01T00:00:00Z', 1, NULL
+        );
     """)
     conn.commit()
     conn.close()
@@ -1012,10 +1018,20 @@ def test_legacy_migration_rollback_does_not_poison_migrated_flag(tmp_path: Path)
     assert health[0]["reported_model"] is None and health[0]["reported_for_model"] is None
     assert health[0]["reported_for_effort"] is None
     assert ro.get_agent_health("agy")["reported_model"] is None
-    assert ro.get_active_session("agy") is None
+    legacy_sess = ro.get_active_session("agy")
+    assert legacy_sess is not None
+    assert legacy_sess["cli_session_id"] == "legacy-sess-1"
+    assert legacy_sess["turn_count"] == 2
+    assert "model" not in legacy_sess and "effort" not in legacy_sess
     assert db_path.stat().st_mtime_ns == mtime_before
 
     db = Database(db_path)
+    # 0) Pre-migration LeaseError must fail before altering tables and leave _schema_migrated=False.
+    with pytest.raises(LeaseError):
+        with db._write_tx(lease_token="bad-token"):
+            pass
+    assert db._schema_migrated is False
+
     # 1) Uninitialized DB instance failing via caller error inside first _write_tx must NOT set _schema_migrated=True.
     with pytest.raises(RuntimeError, match="abort"):
         with db._write_tx():
@@ -1098,6 +1114,20 @@ def test_set_agent_health_provenance_and_drift(tmp_path: Path) -> None:
         assert db.get_active_session("agy") is not None
         assert db.reconcile_agent_config_drift("agy", configured_model="", configured_effort="low", lease_token=tok) is True
         assert db.get_active_session("agy") is None
+
+        # Unnormalized stored reported_for_* values normalize cleanly inside _has_provenance_mismatch.
+        with db._write_tx(lease_token=tok) as conn:
+            conn.execute(
+                """
+                UPDATE agent_health
+                SET reported_model = 'gemini-4-carbon-low',
+                    reported_for_model = ' gemini-4-carbon-low ',
+                    reported_for_effort = ' LOW '
+                WHERE room_id = 'default' AND agent_name = 'agy'
+                """
+            )
+        assert db.reconcile_agent_config_drift("agy", configured_model="gemini-4-carbon-low", configured_effort="low", lease_token=tok) is False
+        assert db.get_agent_health("agy")["reported_model"] == "gemini-4-carbon-low"
 
 
 def test_lease_session_does_not_mask_body_exception_and_verify_lease_held(tmp_path: Path) -> None:

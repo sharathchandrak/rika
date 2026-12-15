@@ -280,6 +280,48 @@ def test_wave5_config_defaults_and_model_effort_validation(tmp_path: Path) -> No
     assert loaded.agents["agy"].model == "" and loaded.agents["agy"].effort == ""
 
 
+def test_save_config_load_config_roundtrip_non_default_wave5_fields(tmp_path: Path) -> None:
+    from rika.config import save_config
+
+    rika_dir = tmp_path / ".rika"
+    cfg = RikaConfig(
+        room={"smoke_timeout_sec": 150},
+        agents={
+            "agy": AgentProfileConfig(
+                adapter="agy",
+                enabled=True,
+                model="gemini-4-carbon-low",
+                effort="low",
+            ),
+            "codex": AgentProfileConfig(
+                adapter="codex",
+                enabled=True,
+                model="gpt-6.3-astra",
+                effort="minimal",
+            ),
+            "claude": AgentProfileConfig(
+                adapter="claude",
+                enabled=False,
+                model="opus",
+                effort="xhigh",
+            ),
+        },
+    )
+    cfg_path = save_config(rika_dir, cfg)
+    assert cfg_path == rika_dir / "config.toml"
+
+    loaded = load_config(rika_dir)
+    assert loaded == cfg
+    assert loaded.room.smoke_timeout_sec == 150
+    assert loaded.agents["agy"].model == "gemini-4-carbon-low"
+    assert loaded.agents["agy"].effort == "low"
+    assert loaded.agents["codex"].model == "gpt-6.3-astra"
+    assert loaded.agents["codex"].effort == "minimal"
+    assert loaded.agents["claude"].enabled is False
+    assert loaded.agents["claude"].model == "opus"
+    assert loaded.agents["claude"].effort == "xhigh"
+
+
 def test_save_config_rejects_dangling_symlink_and_symlink_dir(tmp_path: Path) -> None:
     from rika.config import save_config
     from rika.fs_safety import SymlinkEscapeError

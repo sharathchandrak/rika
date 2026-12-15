@@ -238,6 +238,8 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 100, "ou
     assert health.found is True
     assert health.version == "codex-cli 0.177.4"
     assert health.authenticated is True
+    assert health.configured_model is None
+    assert health.detected_default_model == "gpt-6.3-astra"
 
     work_dir = tmp_path / "repo"
     work_dir.mkdir()
@@ -891,8 +893,13 @@ def test_adapters_wire_model_and_effort_flags_matching_adapter_notes(tmp_path: P
     resume_argv = codex.build_turn_argv(["codex"], "READ_ONLY", tmp_path, tmp_path, "tid-1", 90)
     for argv in (fresh_argv, resume_argv):
         assert argv[-1] == "-"
-        assert argv.index("-m") < len(argv) - 1 and argv[argv.index("-m") + 1] == "gpt-6.3-astra"
-        assert 'model_reasoning_effort="minimal"' in argv and argv.index("--config") < len(argv) - 1
+        m_idx = argv.index("-m")
+        assert argv[m_idx : m_idx + 2] == ["-m", "gpt-6.3-astra"]
+        effort_idx = argv.index('model_reasoning_effort="minimal"')
+        assert effort_idx >= 1 and argv[effort_idx - 1 : effort_idx + 1] == [
+            "--config",
+            'model_reasoning_effort="minimal"',
+        ]
 
     claude = ClaudeAdapter("claude", AgentProfileConfig(adapter="claude", model="opus", effort="xhigh"))
     claude_argv = claude.build_turn_argv(["claude"], "READ_ONLY", tmp_path, tmp_path, None, 90)
@@ -918,14 +925,20 @@ def test_agy_parser_captures_init_model_and_codex_claude_leave_reported_none(tmp
 
 
 def test_discover_models_and_smoke_timeout_forwarding(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    probe_capture = tmp_path / "probe_meta.json"
     fake_agy = _write_fake_cli(
         tmp_path, "agy",
-        "import sys\n"
-        "if sys.argv[1:] == ['models']: print('Fetching available models...'); print('gemini-4-carbon-low\\tGemini 4 Carbon'); print('sk-leaktoken1234\\tLeaked'); sys.exit(0)\n"
+        "import json, os, sys\n"
+        "from pathlib import Path\n"
+        f"if sys.argv[1:] == ['models']:\n"
+        f"    Path({repr(str(probe_capture))}).write_text(json.dumps({{'cwd': os.getcwd(), 'rika_nested': os.environ.get('RIKA_NESTED')}}), encoding='utf-8')\n"
+        "    print('Fetching available models...'); print('gemini-4-carbon-low\\tGemini 4 Carbon'); print('sk-leaktoken1234\\tLeaked'); sys.exit(0)\n"
     )
     fake_codex = _write_fake_cli(
         tmp_path, "codex",
         "import json, sys\n"
+        "if sys.argv[1:] == ['--version']: print('codex 0.177.4'); sys.exit(0)\n"
+        "if sys.argv[1:] == ['login', 'status']: print('Logged in'); sys.exit(0)\n"
         "if sys.argv[1:] == ['doctor', '--json']: print(json.dumps({'checks': {'config.load': {'details': {'model': 'gpt-6.3-astra'}}}})); sys.exit(0)\n"
     )
     fake_claude = _write_fake_cli(tmp_path, "claude", "import sys; sys.exit(0)\n")
@@ -933,9 +946,18 @@ def test_discover_models_and_smoke_timeout_forwarding(tmp_path: Path, monkeypatc
 
     agy_res = asyncio.run(AgyAdapter("agy", AgentProfileConfig(adapter="agy")).discover_models())
     assert agy_res.available is True and [m.id for m in agy_res.models] == ["gemini-4-carbon-low"]
+    probe_meta = json.loads(probe_capture.read_text(encoding="utf-8"))
+    assert probe_meta["rika_nested"] == "1"
+    assert Path(probe_meta["cwd"]).name.startswith("rika_probe_")
+    assert Path(probe_meta["cwd"]).resolve() != Path.cwd().resolve()
 
     codex_res = asyncio.run(CodexAdapter("codex", AgentProfileConfig(adapter="codex")).discover_models())
     assert codex_res.available is True and codex_res.default_model == "gpt-6.3-astra"
+    codex_health_default = asyncio.run(
+        CodexAdapter("codex", AgentProfileConfig(adapter="codex")).check_health()
+    )
+    assert codex_health_default.configured_model is None
+    assert codex_health_default.detected_default_model == "gpt-6.3-astra"
 
     claude_res = asyncio.run(ClaudeAdapter("claude", AgentProfileConfig(adapter="claude")).discover_models())
     assert [m.id for m in claude_res.models] == ["sonnet", "opus", "fable"]
@@ -973,17 +995,17 @@ def test_discover_models_edge_cases_and_reported_model_propagation(
     assert missing_res.models == []
     assert "Executable not found" in missing_res.detail
 
-    # Agy deduplicates, skips blank/tab-less lines, redacts & bounds labels, and degrades on OSError
+    # Agy deduplicates, skips blank/tab-less lines, redacts & bounds labels, and degrades on OSError/timeout/nonzero exit
     long_label = "Label " + ("x" * 250) + " sk-secret123456"
     fake_agy = _write_fake_cli(
         tmp_path,
         "agy",
         "import sys\n"
-        f"print('Fetching available models...')\n"
-        f"print('')\n"
-        f"print('gemini-4-carbon-low\\tFirst Label')\n"
-        f"print('gemini-4-carbon-low\\tDuplicate Label')\n"
-        f"print('bad..id\\tInvalid')\n"
+        "print('Fetching available models...')\n"
+        "print('')\n"
+        "print('gemini-4-carbon-low\\tFirst Label')\n"
+        "print('gemini-4-carbon-low\\tDuplicate Label')\n"
+        "print('bad..id\\tInvalid')\n"
         f"print('anthropic/claude-opus-4-6\\t' + {long_label!r})\n"
         "sys.exit(0)\n",
     )
@@ -995,31 +1017,107 @@ def test_discover_models_edge_cases_and_reported_model_propagation(
     assert len(agy_dedup.models[1].label) <= 200
     assert "sk-secret123456" not in agy_dedup.models[1].label
 
-    agy_err = AgyAdapter("agy", AgentProfileConfig(adapter="agy"))
+    agy_probe_adapter = AgyAdapter("agy", AgentProfileConfig(adapter="agy"))
+
     async def _raise_oserror(*a, **k):
         raise OSError("boom sk-secret99999")
-    monkeypatch.setattr(agy_err, "_run_probe", _raise_oserror)
-    agy_err_res = asyncio.run(agy_err.discover_models())
+
+    monkeypatch.setattr(agy_probe_adapter, "_run_probe", _raise_oserror)
+    agy_err_res = asyncio.run(agy_probe_adapter.discover_models())
     assert agy_err_res.available is False
     assert "sk-secret99999" not in agy_err_res.detail
     assert len(agy_err_res.detail) <= 200
 
-    # Codex OSError degrades gracefully and malformed JSON degrades cleanly
-    codex_err = CodexAdapter("codex", AgentProfileConfig(adapter="codex"))
-    monkeypatch.setattr(codex_err, "_run_probe", _raise_oserror)
-    codex_err_res = asyncio.run(codex_err.discover_models())
+    for probe_out, expected_snippet in (
+        (
+            RunOutput(exit_code=None, stdout="", stderr="   \n", timed_out=True, duration_ms=15000, pid=1, pgid=None),
+            "models probe timed out",
+        ),
+        (
+            RunOutput(exit_code=2, stdout="stdout error sk-secret99999", stderr="  \n\t ", timed_out=False, duration_ms=5, pid=1, pgid=None),
+            "stdout error [REDACTED]",
+        ),
+        (
+            RunOutput(exit_code=3, stdout="", stderr="", timed_out=False, duration_ms=5, pid=1, pgid=None),
+            "models probe failed (exit=3)",
+        ),
+    ):
+        monkeypatch.setattr(
+            agy_probe_adapter,
+            "_run_probe",
+            lambda *a, out=probe_out, **k: asyncio.sleep(0, result=out),
+        )
+        res = asyncio.run(agy_probe_adapter.discover_models())
+        assert res.available is False
+        assert res.models == []
+        assert expected_snippet in res.detail
+        assert "sk-secret99999" not in res.detail
+
+    # Codex OSError, timeout, nonzero exit, malformed JSON, and non-dict JSON degrade cleanly
+    fake_codex_dummy = _write_fake_cli(tmp_path, "codex_dummy", "import sys; sys.exit(0)\n")
+    _patch_fake_binary(monkeypatch, {"codex": fake_codex_dummy})
+    codex_probe_adapter = CodexAdapter("codex", AgentProfileConfig(adapter="codex"))
+    monkeypatch.setattr(codex_probe_adapter, "_run_probe", _raise_oserror)
+    codex_err_res = asyncio.run(codex_probe_adapter.discover_models())
     assert codex_err_res.available is False
     assert codex_err_res.default_model is None
     assert "sk-secret99999" not in codex_err_res.detail
 
-    # run_turn redacts and propagates reported_model across OK and ERROR
+    for probe_out, expected_snippet in (
+        (
+            RunOutput(exit_code=None, stdout="", stderr="  \n", timed_out=True, duration_ms=15000, pid=1, pgid=None),
+            "doctor probe timed out",
+        ),
+        (
+            RunOutput(exit_code=2, stdout="doctor stdout err sk-secret99999", stderr=" \t\n", timed_out=False, duration_ms=5, pid=1, pgid=None),
+            "doctor stdout err [REDACTED]",
+        ),
+        (
+            RunOutput(exit_code=4, stdout="", stderr="", timed_out=False, duration_ms=5, pid=1, pgid=None),
+            "doctor probe failed (exit=4)",
+        ),
+        (
+            RunOutput(exit_code=0, stdout="{not-json", stderr="", timed_out=False, duration_ms=5, pid=1, pgid=None),
+            "invalid doctor JSON",
+        ),
+        (
+            RunOutput(exit_code=0, stdout='["gpt-6.3-astra"]', stderr="", timed_out=False, duration_ms=5, pid=1, pgid=None),
+            "invalid doctor JSON payload",
+        ),
+    ):
+        monkeypatch.setattr(
+            codex_probe_adapter,
+            "_run_probe",
+            lambda *a, out=probe_out, **k: asyncio.sleep(0, result=out),
+        )
+        res = asyncio.run(codex_probe_adapter.discover_models())
+        assert res.available is False
+        assert res.default_model is None
+        assert res.models == []
+        assert expected_snippet in res.detail
+        assert "sk-secret99999" not in res.detail
+
+    # run_turn redacts and propagates reported_model across OK, ERROR, and TIMEOUT
     fake_agy_turn = _write_fake_cli(
         tmp_path,
         "agy",
-        "import json, sys\n"
+        "import json, sys, time\n"
         "args = sys.argv[1:]\n"
         "if args == ['--version']: print('agy 1.5.31'); sys.exit(0)\n"
         "if args == ['usage', '--json']: print(json.dumps({'status': 'SUCCESS', 'command': {'name': 'usage', 'data': {'groups': []}}})); sys.exit(0)\n"
+        "prompt = json.loads(sys.stdin.buffer.read().decode('utf-8'))['message']['content']\n"
+        "if prompt == 'SECRET_MODEL':\n"
+        "    print(json.dumps({'event': 'init', 'conversation_id': 'c-sec', 'init': {'model': 'Authorization: Bearer sk-secret-model-999'}}), flush=True)\n"
+        "    print(json.dumps({'event': 'result', 'result': {'conversation_id': 'c-sec', 'status': 'SUCCESS', 'response': 'OK'}}), flush=True)\n"
+        "    sys.exit(0)\n"
+        "if prompt == 'ERR_MODEL':\n"
+        "    print(json.dumps({'event': 'init', 'conversation_id': 'c-err', 'init': {'model': 'gemini-4-carbon-low'}}), flush=True)\n"
+        "    print(json.dumps({'event': 'result', 'result': {'conversation_id': 'c-err', 'status': 'ERROR', 'response': 'boom'}}), flush=True)\n"
+        "    sys.exit(1)\n"
+        "if prompt == 'TIMEOUT_MODEL':\n"
+        "    print(json.dumps({'event': 'init', 'conversation_id': 'c-to', 'init': {'model': 'gemini-4-carbon-low'}}), flush=True)\n"
+        "    time.sleep(10)\n"
+        "    sys.exit(0)\n"
         "print(json.dumps({'event': 'init', 'conversation_id': 'c-rm', 'init': {'model': 'gemini-4-carbon-low'}}), flush=True)\n"
         "print(json.dumps({'event': 'result', 'result': {'conversation_id': 'c-rm', 'status': 'SUCCESS', 'response': 'OK'}}), flush=True)\n",
     )
@@ -1029,6 +1127,7 @@ def test_discover_models_edge_cases_and_reported_model_propagation(
     assert h.configured_model is None
     assert h.configured_effort == "low"
     assert h.detected_default_model is None
+
     turn_ok = asyncio.run(
         agy_turn_adapter.run_turn(
             "hi",
@@ -1040,3 +1139,41 @@ def test_discover_models_edge_cases_and_reported_model_propagation(
     )
     assert turn_ok.status == "OK"
     assert turn_ok.reported_model == "gemini-4-carbon-low"
+
+    turn_secret = asyncio.run(
+        agy_turn_adapter.run_turn(
+            "SECRET_MODEL",
+            cwd=tmp_path,
+            staging_dir=tmp_path / "st_sec",
+            stream_log_path=tmp_path / "sec.ndjson",
+            mode="READ_ONLY",
+        )
+    )
+    assert turn_secret.status == "OK"
+    assert turn_secret.reported_model == "Authorization: Bearer [REDACTED]"
+    assert "sk-secret-model-999" not in turn_secret.reported_model
+
+    turn_err = asyncio.run(
+        agy_turn_adapter.run_turn(
+            "ERR_MODEL",
+            cwd=tmp_path,
+            staging_dir=tmp_path / "st_err",
+            stream_log_path=tmp_path / "err.ndjson",
+            mode="READ_ONLY",
+        )
+    )
+    assert turn_err.status == "ERROR"
+    assert turn_err.reported_model == "gemini-4-carbon-low"
+
+    turn_timeout = asyncio.run(
+        agy_turn_adapter.run_turn(
+            "TIMEOUT_MODEL",
+            cwd=tmp_path,
+            staging_dir=tmp_path / "st_to",
+            stream_log_path=tmp_path / "to.ndjson",
+            mode="READ_ONLY",
+            timeout_sec=1,
+        )
+    )
+    assert turn_timeout.status == "TIMEOUT"
+    assert turn_timeout.reported_model == "gemini-4-carbon-low"

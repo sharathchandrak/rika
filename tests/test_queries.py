@@ -775,6 +775,17 @@ def test_fs_safety_case_preservation_and_domain_uninit_messages(tmp_path: Path) 
     assert real_cfg is not None
     assert real_cfg.name == "ConfigCase.toml"
 
+    # assert_contained_dir rejects a regular file and assert_contained_file rejects a directory
+    plain_file = mixed_repo / "plain.txt"
+    plain_file.write_text("hi", encoding="utf-8")
+    with pytest.raises(SymlinkEscapeError):
+        assert_contained_dir(plain_file, mixed_repo)
+
+    nested_dir = rika_dir / "nested_dir"
+    nested_dir.mkdir()
+    with pytest.raises(SymlinkEscapeError):
+        assert_contained_file(nested_dir, rika_dir)
+
     # Symlinked anchor allowed for assert_contained_dir, rejected for assert_contained_file
     sym_root = tmp_path / "sym_root"
     try:

@@ -1834,4 +1834,179 @@ def test_persist_non_ok_outcomes_tracks_provenance_with_optional_turns_by_agent(
         )
         assert db.get_agent_health("agy")["reported_model"] is None
 
+        # Explicit turns_by_agent override takes precedence over mutated cfg (both match and mismatch).
+        db.set_agent_health(
+            "agy",
+            "READY",
+            lease_token=tok,
+            reported_model="gemini-4-carbon-low",
+            configured_model="gemini-4-carbon-low",
+            configured_effort="low",
+        )
+        cfg.agents["agy"] = AgentProfileConfig(
+            adapter="agy",
+            enabled=True,
+            model="mutated-cfg-model",
+            effort="high",
+        )
+        matching_turn = orch._PreparedTurn(
+            agent_name="agy",
+            adapter=None,  # type: ignore[arg-type]
+            prompt="p",
+            session_id=None,
+            delivered_seq=0,
+            prev_turn_count=0,
+            executable="agy",
+            stream_log_path=tmp_path / "agy.ndjson",
+            configured_model="gemini-4-carbon-low",
+            configured_effort="low",
+        )
+        orch._persist_non_ok_outcomes(
+            db=db,
+            cfg=cfg,
+            round_no=1,
+            failed_results={
+                "agy": TurnResult(
+                    status="RATE_LIMITED",
+                    cli_session_id=None,
+                    artifact_path=None,
+                    exit_code=1,
+                    stderr_snippet="429",
+                    cooldown_sec=30,
+                    duration_ms=5,
+                    reported_model=None,
+                )
+            },
+            skipped_cooldowns={},
+            lease_token=tok,
+            turns_by_agent={"agy": matching_turn},
+        )
+        h_preserved = db.get_agent_health("agy")
+        assert h_preserved["reported_model"] == "gemini-4-carbon-low"
+        assert h_preserved["reported_for_model"] == "gemini-4-carbon-low"
+        assert h_preserved["reported_for_effort"] == "low"
+
+        # Now cfg matches stored provenance, while turns_by_agent has drifted model/effort -> clears stale reported_model.
+        cfg.agents["agy"] = AgentProfileConfig(
+            adapter="agy",
+            enabled=True,
+            model="gemini-4-carbon-low",
+            effort="low",
+        )
+        drifted_turn = orch._PreparedTurn(
+            agent_name="agy",
+            adapter=None,  # type: ignore[arg-type]
+            prompt="p",
+            session_id=None,
+            delivered_seq=0,
+            prev_turn_count=0,
+            executable="agy",
+            stream_log_path=tmp_path / "agy.ndjson",
+            configured_model="turn-override-model",
+            configured_effort="high",
+        )
+        orch._persist_non_ok_outcomes(
+            db=db,
+            cfg=cfg,
+            round_no=1,
+            failed_results={
+                "agy": TurnResult(
+                    status="ERROR",
+                    cli_session_id=None,
+                    artifact_path=None,
+                    exit_code=1,
+                    stderr_snippet="err",
+                    cooldown_sec=None,
+                    duration_ms=5,
+                    reported_model=None,
+                )
+            },
+            skipped_cooldowns={},
+            lease_token=tok,
+            turns_by_agent={"agy": drifted_turn},
+        )
+        assert db.get_agent_health("agy")["reported_model"] is None
+
+
+def test_critique_fresh_true_reconciles_config_drift_and_archives_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rika.config import load_config, save_config
+
+    _setup_cache_env(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    init_blackboard(repo)
+
+    cfg = load_config(repo / ".rika")
+    cfg.room = cfg.room.model_copy(update={"min_quorum": 1})
+    cfg.agents["agy"] = AgentProfileConfig(
+        adapter="agy",
+        enabled=True,
+        model="gemini-4-carbon-low",
+        effort="low",
+    )
+    cfg.agents["claude"] = AgentProfileConfig(adapter="claude", enabled=False)
+    save_config(repo / ".rika", cfg)
+
+    agy_mode = tmp_path / "agy_mode.txt"
+    agy_mode.write_text("WITH_MODEL", encoding="utf-8")
+
+    agy_r1 = _brief_reply("Agy R1 stance", "Choice A1")
+    codex_r1 = _brief_reply("Codex R1 stance", "Choice B1")
+    codex_r2 = _brief_reply("Codex R2 stance", "Choice B2")
+
+    fake_agy = _make_agy_script(
+        tmp_path,
+        f"""
+mode = Path({repr(str(agy_mode))}).read_text(encoding="utf-8").strip()
+if mode == "FAIL":
+    sys.exit(1)
+print(json.dumps({{"event": "init", "conversation_id": session_id, "init": {{"model": "gemini-4-carbon-low"}}}}), flush=True)
+print(json.dumps({{"event": "result", "result": {{"conversation_id": session_id, "status": "SUCCESS", "response": {agy_r1!r}}}}}), flush=True)
+""",
+    )
+    fake_codex = _make_codex_script(
+        tmp_path,
+        f"""
+resp = {codex_r2!r} if is_resume else {codex_r1!r}
+out_path.write_text(resp, encoding="utf-8")
+print(json.dumps({{"type": "thread.started", "thread_id": session_id}}), flush=True)
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": resp}}}}), flush=True)
+print(json.dumps({{"type": "turn.completed"}}), flush=True)
+""",
+    )
+    _patch_fake_binaries(monkeypatch, {"agy": fake_agy, "codex": fake_codex})
+
+    r1 = run_council(repo, task="Test fresh critique drift reconciliation")
+    assert r1.status == "COMPLETED"
+    db = Database(repo / ".rika" / "state.sqlite")
+    agy_s1 = db.get_active_session("agy")
+    assert agy_s1 is not None and agy_s1["model"] == "gemini-4-carbon-low"
+    assert db.get_agent_health("agy")["reported_model"] == "gemini-4-carbon-low"
+
+    # Mutate agy config and force FAIL during fresh critique with allow_partial=True:
+    # reconcile_agent_config_drift must archive agy_s1 and clear stale reported_model even when force_fresh=True.
+    cfg = load_config(repo / ".rika")
+    cfg.agents["agy"] = AgentProfileConfig(
+        adapter="agy",
+        enabled=True,
+        model="",
+        effort="high",
+    )
+    save_config(repo / ".rika", cfg)
+    agy_mode.write_text("FAIL", encoding="utf-8")
+
+    r2 = run_critique(repo, fresh=True, allow_partial=True)
+    assert r2.status == "PARTIAL_OK"
+    assert db.get_active_session("agy") is None
+    assert db.get_agent_health("agy")["reported_model"] is None
+    with db.connect() as conn:
+        row = conn.execute(
+            "SELECT is_active, archived_at FROM agent_sessions WHERE id = ?",
+            (agy_s1["id"],),
+        ).fetchone()
+        assert row is not None and row["is_active"] == 0 and row["archived_at"] is not None
+
 

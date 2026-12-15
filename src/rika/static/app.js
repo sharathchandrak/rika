@@ -11,12 +11,12 @@
   let eventSource = null;
   let inspectorSeq = 0;
   let agentRowSeq = 0;
-  let discoveredModels = {};
-  let openEditors = {};
-  let editorDrafts = {};
-  let savingAgents = {};
-  let renderedDatalistKeys = {};
-  let renderedEffortKeys = {};
+  let discoveredModels = Object.create(null);
+  let openEditors = Object.create(null);
+  let editorDrafts = Object.create(null);
+  let savingAgents = Object.create(null);
+  let renderedDatalistKeys = Object.create(null);
+  let renderedEffortKeys = Object.create(null);
 
   function byId(id) {
     return document.getElementById(id);
@@ -342,7 +342,7 @@
     const models =
       discovery && Array.isArray(discovery.models) ? discovery.models : [];
     const items = [];
-    const seen = {};
+    const seen = Object.create(null);
     for (let i = 0; i < models.length; i += 1) {
       const m = models[i];
       if (m && typeof m.id === "string" && m.id && !seen[m.id]) {
@@ -383,7 +383,7 @@
     const rawOptions =
       agent && Array.isArray(agent.effort_options) ? agent.effort_options : [];
     const effortOptions = [];
-    const seen = {};
+    const seen = Object.create(null);
     for (let i = 0; i < rawOptions.length; i += 1) {
       const val = String(rawOptions[i] || "");
       if (val && !seen[val]) {
@@ -414,6 +414,21 @@
       effortSelect.appendChild(opt);
     }
     return true;
+  }
+
+  function findLiveAgentRow(name) {
+    const list = byId("agent-list");
+    if (!list || !list.children) {
+      return null;
+    }
+    const items = list.children;
+    for (let i = 0; i < items.length; i += 1) {
+      const row = items[i];
+      if (row && row.dataset && row.dataset.agent === name && row._rikaRefs) {
+        return row;
+      }
+    }
+    return null;
   }
 
   function syncEditorButtons(refs, name) {
@@ -474,21 +489,25 @@
         return false;
       }
 
+      delete savingAgents[name];
       delete openEditors[name];
       delete editorDrafts[name];
-      if (li._rikaAgent) {
-        li._rikaAgent.enabled = Boolean(
+      const currentRow = findLiveAgentRow(name) || li;
+      if (currentRow._rikaAgent) {
+        currentRow._rikaAgent.enabled = Boolean(
           data && data.enabled !== undefined ? data.enabled : enabled
         );
-        li._rikaAgent.configured_model =
+        currentRow._rikaAgent.configured_model =
           data && data.configured_model !== undefined
             ? data.configured_model
             : rawModel || null;
-        li._rikaAgent.configured_effort =
+        currentRow._rikaAgent.configured_effort =
           data && data.configured_effort !== undefined
             ? data.configured_effort
             : rawEffort || null;
-        updateAgentRow(li, li._rikaAgent, true);
+        updateAgentRow(currentRow, currentRow._rikaAgent, true);
+      } else {
+        syncEditorButtons(currentRow._rikaRefs || refs, name);
       }
       setFeedback("Saved configuration for " + name + ".", "ok");
       await fetchState();
@@ -498,7 +517,16 @@
       return false;
     } finally {
       delete savingAgents[name];
-      syncEditorButtons(refs, name);
+      const liveRow = findLiveAgentRow(name);
+      if (liveRow) {
+        if (liveRow._rikaAgent) {
+          updateAgentRow(liveRow, liveRow._rikaAgent, false);
+        } else {
+          syncEditorButtons(liveRow._rikaRefs, name);
+        }
+      } else {
+        syncEditorButtons(refs, name);
+      }
     }
   }
 
@@ -764,8 +792,10 @@
       return;
     }
     if (!Array.isArray(agents) || agents.length === 0) {
-      renderedDatalistKeys = {};
-      renderedEffortKeys = {};
+      openEditors = Object.create(null);
+      editorDrafts = Object.create(null);
+      renderedDatalistKeys = Object.create(null);
+      renderedEffortKeys = Object.create(null);
       clearChildren(list);
       const empty = document.createElement("li");
       empty.className = "empty-note";
@@ -795,7 +825,7 @@
       return;
     }
 
-    const activeNames = {};
+    const activeNames = Object.create(null);
     for (let i = 0; i < agents.length; i += 1) {
       activeNames[String((agents[i] && agents[i].name) || "unknown")] = true;
     }
@@ -811,8 +841,8 @@
         delete editorDrafts[draftKeys[i]];
       }
     }
-    renderedDatalistKeys = {};
-    renderedEffortKeys = {};
+    renderedDatalistKeys = Object.create(null);
+    renderedEffortKeys = Object.create(null);
 
     clearChildren(list);
     for (let i = 0; i < agents.length; i += 1) {

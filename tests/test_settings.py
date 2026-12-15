@@ -214,7 +214,13 @@ def test_discover_domain_models_redacts_bounds_detail_and_checks_containment(
         assert "sk-secret-token-12345" not in entry["detail"]
         assert len(entry["detail"]) <= 200
 
-    # Symlinked config.toml must be rejected before discovery runs
+
+def test_discover_domain_models_rejects_symlinked_config(tmp_path: Path) -> None:
+    import rika.settings as settings_mod
+
+    repo = tmp_path / "repo"
+    init_blackboard(repo)
+
     outside_cfg = tmp_path / "outside.toml"
     outside_cfg.write_text("", encoding="utf-8")
     cfg_path = repo / ".rika" / "config.toml"
@@ -222,6 +228,6 @@ def test_discover_domain_models_redacts_bounds_detail_and_checks_containment(
     try:
         os.symlink(outside_cfg, cfg_path)
     except (OSError, NotImplementedError):
-        return
+        pytest.skip("symlinks unavailable on this Windows configuration")
     with pytest.raises(ForbiddenPathError):
         asyncio.run(settings_mod.discover_domain_models(repo))

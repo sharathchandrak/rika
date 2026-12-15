@@ -28,6 +28,8 @@ SUPPORTED_EFFORTS_BY_ADAPTER: dict[str, tuple[str, ...]] = {
 def get_supported_efforts(adapter: str) -> tuple[str, ...]:
     """Return supported reasoning-effort levels for the given adapter name."""
     return SUPPORTED_EFFORTS_BY_ADAPTER.get(adapter.strip().lower(), ())
+
+
 _CODEX_EXT_RE = re.compile(r"^openai\.chatgpt-(\d+(?:\.\d+)*)(?:-|$)")
 _SHIM_VAR_PAT = r"(?:%~?dp0%?|\$\{?(?:basedir|psscriptroot)\}?)"
 _SHIM_JS_RE = re.compile(

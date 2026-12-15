@@ -326,8 +326,8 @@ def _has_provenance_mismatch(
     rep_model = row["reported_for_model"]
     rep_effort = row["reported_for_effort"]
     return (
-        (rep_model is not None and rep_model != norm_model)
-        or (rep_effort is not None and rep_effort != norm_effort)
+        (rep_model is not None and str(rep_model).strip() != norm_model)
+        or (rep_effort is not None and str(rep_effort).strip().lower() != norm_effort)
     )
 
 

@@ -1734,6 +1734,23 @@ def test_discover_models_cache_survives_agent_save_and_cache_only_is_lock_free(
     assert hit_data["agents"]["agy"]["default_model"] == "gemini-default"
     assert probe_calls == 1
 
+    # Warm-cache hits via {} and {"refresh": False} also avoid re-probing.
+    for warm_body in ({}, {"refresh": False}):
+        warm_resp = _asgi_request(
+            app,
+            "POST",
+            "/api/models/discover",
+            base_url=base_url,
+            headers=bearer_hdr,
+            json_body=warm_body,
+        )
+        assert warm_resp.status_code == 200
+        warm_data = warm_resp.json()
+        assert warm_data["cached"] is True
+        assert warm_data["discovered_at"] == "2026-12-15T01:00:00Z"
+        assert warm_data["agents"]["agy"]["default_model"] == "gemini-default"
+    assert probe_calls == 1
+
     # Concurrent cache_only: true does not block behind active probe, and binary mutation triggers TOCTOU guard.
     async def _run_concurrent_and_toctou() -> None:
         probe_entered = anyio.Event()

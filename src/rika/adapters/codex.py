@@ -193,7 +193,7 @@ class CodexAdapter(CliAdapterBase):
             return (False, None, redact_secrets(str(exc))[:200])
 
         if out.timed_out or out.exit_code != 0:
-            detail_src = (out.stderr or out.stdout).strip() or (
+            detail_src = out.stderr.strip() or out.stdout.strip() or (
                 "doctor probe timed out"
                 if out.timed_out
                 else f"doctor probe failed (exit={out.exit_code})"

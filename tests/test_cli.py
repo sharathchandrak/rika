@@ -770,6 +770,7 @@ def test_doctor_forwards_smoke_timeout_and_formats_models(
             smoke_ok=True,
             configured_model="gemini-4-carbon-low",
             configured_effort="low",
+            detected_default_model="gemini-fallback-default",
         ),
         "codex": AdapterHealth(
             agent_name="codex",
@@ -800,6 +801,7 @@ def test_doctor_forwards_smoke_timeout_and_formats_models(
         "  agy: FOUND path=/usr/bin/agy version=agy 1.5 auth=OK "
         "model=gemini-4-carbon-low effort=low (smoke=OK)"
     ) in res_default.output
+    assert "gemini-fallback-default" not in res_default.output
     assert (
         "  codex: FOUND path=/usr/bin/codex version=codex 1.0 auth=OK "
         "model=gpt-6.3-astra(default) effort=high"
