@@ -870,3 +870,17 @@ def test_queries_project_none_reported_model_and_zero_turns_on_config_drift(tmp_
     with db.lease_session("active_check", os.getpid(), None):
         assert collect_room_state(repo)["lease_active"] is True
 
+
+def test_prepare_domain_config_shares_containment_and_loads_config(tmp_path: Path) -> None:
+    from rika.queries import prepare_domain_config
+
+    repo = tmp_path / "repo"
+    init_blackboard(repo)
+    resolved, rika_dir, real_rika, db_path, cfg = prepare_domain_config(repo)
+    assert resolved == repo
+    assert rika_dir == repo / ".rika"
+    assert real_rika.is_dir()
+    assert db_path.name == "state.sqlite"
+    assert "agy" in cfg.agents
+
+

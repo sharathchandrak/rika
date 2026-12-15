@@ -375,11 +375,19 @@ def _prepare_db_access(repo_root: Path) -> tuple[Path, Path, Path, Path]:
     return repo_root, rika_dir, real_rika, db_path
 
 
+def prepare_domain_config(
+    repo_root: Path,
+) -> tuple[Path, Path, Path, Path, RikaConfig]:
+    """Validate `.rika/` and `state.sqlite` containment and load optional `config.toml`."""
+    resolved_repo_root, rika_dir, real_rika, db_path = _prepare_db_access(repo_root)
+    cfg = load_optional_config(rika_dir, real_rika=real_rika)
+    return resolved_repo_root, rika_dir, real_rika, db_path, cfg
+
+
 def _prepare_room_access(
     repo_root: Path,
 ) -> tuple[Path, Path, Path, Path, RikaConfig, tuple[Path, Path] | None]:
-    repo_root, rika_dir, real_rika, db_path = _prepare_db_access(repo_root)
-    cfg = load_optional_config(rika_dir, real_rika=real_rika)
+    repo_root, rika_dir, real_rika, db_path, cfg = prepare_domain_config(repo_root)
     artifacts_info = _assert_contained_artifacts_dir(rika_dir, real_rika)
     return repo_root, rika_dir, real_rika, db_path, cfg, artifacts_info
 
@@ -789,6 +797,7 @@ __all__ = [
     "assert_contained_rika_dir",
     "collect_room_state",
     "load_optional_config",
+    "prepare_domain_config",
     "read_contained_text",
     "read_hot_context",
     "read_registered_artifact",
