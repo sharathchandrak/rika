@@ -627,6 +627,7 @@ def test_collect_room_state_matches_v010_schema_and_omits_individual_symlinked_a
     assert set(state) == {
         "room",
         "quorum",
+        "lease_active",
         "brief_md",
         "decisions_md",
         "manifest_md",
@@ -785,3 +786,76 @@ def test_fs_safety_case_preservation_and_domain_uninit_messages(tmp_path: Path) 
     os.symlink(rika_dir, sym_rika, target_is_directory=True)
     with pytest.raises(SymlinkEscapeError):
         assert_contained_file(sym_rika / "ConfigCase.toml", sym_rika)
+
+
+def test_queries_project_none_reported_model_and_zero_turns_on_config_drift(tmp_path: Path) -> None:
+    repo = tmp_path / "repo"
+    init_blackboard(repo)
+    db = Database(repo / ".rika" / "state.sqlite")
+    with db.lease_session("test", os.getpid(), None) as tok:
+        db.set_agent_health(
+            "agy", "READY", lease_token=tok,
+            reported_model="gemini-4-carbon-low", configured_model="gemini-4-carbon-low", configured_effort="low",
+        )
+        db.upsert_session(
+            "agy", "s1", 1, 3, 0, str(repo), "OK", "2026-12-15T00:00:00Z",
+            lease_token=tok, model="gemini-4-carbon-low", effort="low",
+        )
+        db.set_agent_health(
+            "legacy_only", "READY", lease_token=tok,
+            reported_model="Authorization: Bearer sk-leak-1234",
+        )
+        db.create_round(1, 1, "COUNCIL", 2, tok)
+        db.finish_round(1, "COMPLETED", 2, tok, new_phase="COUNCIL", current_round=1)
+        db.create_round(2, 1, "CRITIQUE", 2, tok)
+        db.finish_round(2, "COMPLETED", 2, tok, new_phase="CRITIQUE", current_round=2)
+
+    # Simulate manual config.toml change without touching SQLite (updating existing [agents.agy] table, never duplicating it)
+    import tomllib
+    import tomli_w
+
+    cfg_raw = tomllib.loads((repo / ".rika" / "config.toml").read_text(encoding="utf-8"))
+    cfg_raw["agents"]["agy"]["model"] = "other"
+    cfg_raw["agents"]["agy"]["effort"] = "high"
+    (repo / ".rika" / "config.toml").write_text(tomli_w.dumps(cfg_raw), encoding="utf-8")
+
+    mtime_before = (repo / ".rika" / "state.sqlite").stat().st_mtime_ns
+    summary = read_room_summary(repo)
+    hot = read_hot_context(repo)
+    state = collect_room_state(repo)
+
+    expected_agent_keys = {
+        "name",
+        "adapter",
+        "enabled",
+        "status",
+        "turns",
+        "cooldown_until",
+        "last_error",
+        "configured_model",
+        "configured_effort",
+        "reported_model",
+        "configurable",
+        "effort_options",
+    }
+    for payload in (summary, hot, state):
+        for agent in payload["agents"]:
+            assert set(agent) == expected_agent_keys
+
+    agy = next(a for a in summary["agents"] if a["name"] == "agy")
+    assert agy["configured_model"] == "other" and agy["configured_effort"] == "high"
+    assert agy["reported_model"] is None and agy["turns"] == 0
+    assert agy["configurable"] is True and "minimal" not in agy["effort_options"]
+
+    legacy = next(a for a in summary["agents"] if a["name"] == "legacy_only")
+    assert legacy["configurable"] is False and legacy["effort_options"] == []
+    assert legacy["configured_model"] is None and legacy["configured_effort"] is None
+    assert "sk-leak-1234" not in (legacy["reported_model"] or "")
+
+    assert state["lease_active"] is False
+    assert [r["round_no"] for r in state["rounds"]] == [1, 2]
+    assert (repo / ".rika" / "state.sqlite").stat().st_mtime_ns == mtime_before
+
+    with db.lease_session("active_check", os.getpid(), None):
+        assert collect_room_state(repo)["lease_active"] is True
+

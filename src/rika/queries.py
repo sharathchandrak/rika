@@ -13,7 +13,7 @@ from rika.blackboard import (
     project_decisions_md,
     redact_secrets,
 )
-from rika.config import AGENT_NAME_RE, RikaConfig, load_config
+from rika.config import AGENT_NAME_RE, AgentProfileConfig, RikaConfig, get_supported_efforts, load_config
 from rika.db import ReadOnlyDatabase
 from rika.fs_safety import (
     SymlinkEscapeError,
@@ -400,6 +400,58 @@ def _read_hot_docs(rika_dir: Path, real_rika: Path) -> tuple[str, str]:
     return brief_md, manifest_md
 
 
+def _project_agent_summary(
+    name: str,
+    profile: AgentProfileConfig | None,
+    row: dict[str, Any] | None,
+    session: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """Project an agent's runtime health, turns, and config provenance in memory."""
+    turns = int(session["turn_count"]) if session is not None else 0
+    if session is not None and profile is not None:
+        sess_model = str(session.get("model") or "").strip()
+        sess_effort = str(session.get("effort") or "").strip().lower()
+        if (sess_model, sess_effort) != (profile.model, profile.effort):
+            turns = 0
+
+    raw_reported = row.get("reported_model") if row is not None else None
+    reported_model: str | None = None
+    if isinstance(raw_reported, str):
+        cleaned_reported = redact_secrets(raw_reported.strip()).strip()
+        if cleaned_reported:
+            reported_model = cleaned_reported
+    if reported_model is not None and profile is not None and row is not None:
+        reported_for_model = row.get("reported_for_model")
+        reported_for_effort = row.get("reported_for_effort")
+        if (
+            reported_for_model is not None
+            and str(reported_for_model).strip() != profile.model
+        ) or (
+            reported_for_effort is not None
+            and str(reported_for_effort).strip().lower() != profile.effort
+        ):
+            reported_model = None
+
+    raw_last_error = row.get("last_error") if row is not None else None
+    last_error = redact_secrets(str(raw_last_error)) if raw_last_error is not None else None
+    return {
+        "name": name,
+        "adapter": profile.adapter if profile is not None else name,
+        "enabled": bool(profile.enabled) if profile is not None else False,
+        "status": str(row["status"]) if row is not None else "READY",
+        "turns": turns,
+        "cooldown_until": row.get("cooldown_until") if row is not None else None,
+        "last_error": last_error,
+        "configured_model": profile.model if profile is not None and profile.model else None,
+        "configured_effort": profile.effort if profile is not None and profile.effort else None,
+        "reported_model": reported_model,
+        "configurable": profile is not None,
+        "effort_options": list(
+            get_supported_efforts(profile.adapter if profile is not None else "")
+        ),
+    }
+
+
 def _build_summary_components(
     repo_root: Path,
     cfg: RikaConfig,
@@ -421,25 +473,15 @@ def _build_summary_components(
         if row["agent_name"] not in cfg.agents
     ]
 
-    agents: list[dict[str, Any]] = []
-    for name in ordered_agents:
-        row = health_by_name.get(name)
-        profile = cfg.agents.get(name)
-        session = ro_db.get_active_session(name)
-        turns = int(session["turn_count"]) if session is not None else 0
-        raw_last_error = row.get("last_error") if row is not None else None
-        last_error = redact_secrets(str(raw_last_error)) if raw_last_error is not None else None
-        agents.append(
-            {
-                "name": name,
-                "adapter": profile.adapter if profile is not None else name,
-                "enabled": bool(profile.enabled) if profile is not None else False,
-                "status": str(row["status"]) if row is not None else "READY",
-                "turns": turns,
-                "cooldown_until": row.get("cooldown_until") if row is not None else None,
-                "last_error": last_error,
-            }
+    agents = [
+        _project_agent_summary(
+            name,
+            cfg.agents.get(name),
+            health_by_name.get(name),
+            ro_db.get_active_session(name),
         )
+        for name in ordered_agents
+    ]
 
     worktrees: list[dict[str, Any]] = []
     real_artifacts = artifacts_info[1] if artifacts_info is not None else None
@@ -543,9 +585,10 @@ def collect_room_state(repo_root: Path) -> dict[str, Any]:
     with ReadOnlyDatabase(db_path).snapshot() as ro_db:
         summary = _build_summary_components(repo_root, cfg, ro_db, artifacts_info=artifacts_info)
         decisions = ro_db.list_decisions()
-        rounds = ro_db.list_rounds()
+        rounds = sorted(ro_db.list_rounds(), key=lambda r: int(r["round_no"]))
         events = ro_db.list_events()
         round_agents = ro_db.list_round_agents()
+        lease_active = ro_db.is_lease_active()
 
     decisions_md = project_decisions_md(decisions, cfg.budgets.decisions_max_chars)
 
@@ -587,6 +630,7 @@ def collect_room_state(repo_root: Path) -> dict[str, Any]:
     return {
         "room": summary["room"],
         "quorum": summary["quorum"],
+        "lease_active": lease_active,
         "brief_md": brief_md,
         "decisions_md": decisions_md,
         "manifest_md": manifest_md,
