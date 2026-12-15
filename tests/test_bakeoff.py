@@ -1520,3 +1520,109 @@ def test_bakeoff_record_turn_outcome_tracks_reported_model_provenance(
     finally:
         db.release_lease(tok)
 
+
+def test_bakeoff_emits_sequential_lifecycle_telemetry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo, _ = _prepare_locked_git_repo(tmp_path, monkeypatch)
+
+    bootstrap_ok = _write_script(tmp_path, "bs_ok", "print('bootstrap ok')\n")
+    lint_ok = _write_script(tmp_path, "lint_ok", "print('lint ok')\n")
+    test_ok = _write_script(tmp_path, "test_ok", "print('test ok')\n")
+
+    fake_agy = _write_script(
+        tmp_path,
+        "fake_agy_tel",
+        """
+import json
+from pathlib import Path
+
+Path("app.py").write_text("def greet():\\n    return 'telemetry ok'\\n", encoding="utf-8")
+print(json.dumps({"event": "init", "conversation_id": "tel-1"}), flush=True)
+print(json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "write_file"}}), flush=True)
+print(json.dumps({"event": "result", "result": {"conversation_id": "tel-1", "status": "SUCCESS", "response": "ok"}}), flush=True)
+""",
+    )
+    _patch_fake_binaries(monkeypatch, {"agy": fake_agy})
+    _update_config(
+        repo,
+        {
+            '[agents.codex]\nadapter = "codex"\nenabled = true': '[agents.codex]\nadapter = "codex"\nenabled = false',
+            '[agents.claude]\nadapter = "claude"\nenabled = true': '[agents.claude]\nadapter = "claude"\nenabled = false',
+            "bootstrap_cmd = []": f"bootstrap_cmd = [{json.dumps(sys.executable)}, {json.dumps(str(bootstrap_ok))}]",
+            "lint_cmd = []": f"lint_cmd = [{json.dumps(sys.executable)}, {json.dumps(str(lint_ok))}]",
+            "test_cmd = []": f"test_cmd = [{json.dumps(sys.executable)}, {json.dumps(str(test_ok))}]",
+        },
+    )
+
+    stream_events: list[StreamEvent] = []
+    summary = run_bakeoff(repo, on_event=stream_events.append)
+    assert summary.results[0].status == "PASSED"
+
+    stream_log = get_staging_root(repo) / "streams" / f"bakeoff_{summary.run_id}_agy.ndjson"
+    assert stream_log.is_file()
+    ndjson_records = [
+        json.loads(line)
+        for line in stream_log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(ndjson_records) == len(stream_events)
+    assert [(ev.activity, ev.sub_activity) for ev in stream_events] == [
+        ("validating", "bootstrap"),
+        ("coding", None),
+        ("thinking", "init"),
+        ("coding", "edit"),
+        ("done", None),
+        ("validating", "diff"),
+        ("validating", "lint"),
+        ("testing", "test"),
+        ("done", None),
+    ]
+    assert [(r.get("activity"), r.get("sub_activity")) for r in ndjson_records] == [
+        (ev.activity, ev.sub_activity) for ev in stream_events
+    ]
+
+    # Bootstrap failure emits validating -> error and stops before turn/diff/lint/test.
+    bootstrap_fail = _write_script(tmp_path, "bs_fail", "import sys; print('bs boom', file=sys.stderr); sys.exit(2)\n")
+    _update_config(
+        repo,
+        {
+            f"bootstrap_cmd = [{json.dumps(sys.executable)}, {json.dumps(str(bootstrap_ok))}]": (
+                f"bootstrap_cmd = [{json.dumps(sys.executable)}, {json.dumps(str(bootstrap_fail))}]"
+            ),
+        },
+    )
+    bs_fail_events: list[StreamEvent] = []
+    bs_fail_summary = run_bakeoff(repo, on_event=bs_fail_events.append)
+    assert bs_fail_summary.results[0].status == "ERROR"
+    assert [(ev.activity, ev.sub_activity) for ev in bs_fail_events] == [
+        ("validating", "bootstrap"),
+        ("error", "bootstrap"),
+    ]
+
+    # Lint failure emits validating (diff) -> validating (lint) -> error (skipping test).
+    lint_fail = _write_script(tmp_path, "lint_fail", "import sys; print('lint boom', file=sys.stderr); sys.exit(3)\n")
+    _update_config(
+        repo,
+        {
+            f"bootstrap_cmd = [{json.dumps(sys.executable)}, {json.dumps(str(bootstrap_fail))}]": "bootstrap_cmd = []",
+            f"lint_cmd = [{json.dumps(sys.executable)}, {json.dumps(str(lint_ok))}]": (
+                f"lint_cmd = [{json.dumps(sys.executable)}, {json.dumps(str(lint_fail))}]"
+            ),
+        },
+    )
+    lint_fail_events: list[StreamEvent] = []
+    lint_fail_summary = run_bakeoff(repo, on_event=lint_fail_events.append)
+    assert lint_fail_summary.results[0].status == "FAILED"
+    assert [(ev.activity, ev.sub_activity) for ev in lint_fail_events] == [
+        ("coding", None),
+        ("thinking", "init"),
+        ("coding", "edit"),
+        ("done", None),
+        ("validating", "diff"),
+        ("validating", "lint"),
+        ("error", None),
+    ]
+
+

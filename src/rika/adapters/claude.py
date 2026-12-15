@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Literal
 
 from rika.adapters.base import (
+    ActivityState,
     AgentDiscoveryResult,
     CliAdapterBase,
     ModelOption,
@@ -25,19 +26,31 @@ class _ClaudeTurnParser:
         self.result_text: str | None = None
         self.assistant_chunks: list[str] = []
 
-    def on_stdout_line(
-        self, line: str
-    ) -> list[tuple[Literal["stdout", "stderr", "status", "tool"], str]]:
+    def on_stdout_events(
+        self,
+        line: str,
+        *,
+        mode: Literal["READ_ONLY", "WORKTREE_WRITE"],
+    ) -> list[
+        tuple[
+            Literal["stdout", "stderr", "status", "tool"],
+            str,
+            ActivityState | None,
+            str | None,
+            str | None,
+        ]
+    ]:
+        del mode
         stripped = line.strip()
         if not stripped:
             return []
         try:
             obj = json.loads(stripped)
         except json.JSONDecodeError:
-            return [("stdout", line)]
+            return [("stdout", line, None, None, None)]
 
         if not isinstance(obj, dict):
-            return [("stdout", line)]
+            return [("stdout", line, None, None, None)]
 
         sid = obj.get("session_id")
         if isinstance(sid, str) and sid:
@@ -46,18 +59,25 @@ class _ClaudeTurnParser:
         ev_type = obj.get("type")
         if ev_type == "result":
             self.is_error = bool(obj.get("is_error", False))
+            res_act: ActivityState = "error" if self.is_error else "done"
             res_val = obj.get("result")
             if res_val is not None:
                 res_str = res_val if isinstance(res_val, str) else json.dumps(res_val)
                 self.result_text = res_str
-                return [("stderr" if self.is_error else "stdout", res_str)]
-            return [("status", f"result is_error={self.is_error}")]
+                kind: Literal["stderr", "stdout"] = (
+                    "stderr" if self.is_error else "stdout"
+                )
+                detail = res_str if self.is_error else "Turn completed"
+                return [(kind, res_str, res_act, detail, None)]
+            status_text = f"result is_error={self.is_error}"
+            detail = status_text if self.is_error else "Turn completed"
+            return [("status", status_text, res_act, detail, None)]
 
         if ev_type == "assistant":
             msg = obj.get("message")
             if isinstance(msg, str) and msg:
                 self.assistant_chunks.append(msg)
-                return [("stdout", msg)]
+                return [("stdout", msg, "thinking", "Drafting output", None)]
             if isinstance(msg, dict):
                 content = msg.get("content")
                 if isinstance(content, list):
@@ -69,10 +89,18 @@ class _ClaudeTurnParser:
                     joined = "".join(texts)
                     if joined:
                         self.assistant_chunks.append(joined)
-                        return [("stdout", joined)]
-            return [("status", stripped)]
+                        return [("stdout", joined, "thinking", "Drafting output", None)]
+            return [("status", stripped, "thinking", "assistant", None)]
 
-        return [("status", stripped)]
+        return [("status", stripped, None, None, None)]
+
+    def on_stdout_line(
+        self, line: str
+    ) -> list[tuple[Literal["stdout", "stderr", "status", "tool"], str]]:
+        return [
+            (kind, text)
+            for kind, text, _, _, _ in self.on_stdout_events(line, mode="READ_ONLY")
+        ]
 
     def finalize(self, output: RunOutput) -> ParsedTurnOutcome:
         if self.result_text is None:

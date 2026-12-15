@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Literal
 
 from rika.adapters.base import (
+    ActivityState,
     AgentDiscoveryResult,
     CliAdapterBase,
     ModelOption,
@@ -28,45 +29,87 @@ class _CodexTurnParser:
         self.errors: list[str] = []
         self.has_error = False
 
-    def on_stdout_line(
-        self, line: str
-    ) -> list[tuple[Literal["stdout", "stderr", "status", "tool"], str]]:
+    def on_stdout_events(
+        self,
+        line: str,
+        *,
+        mode: Literal["READ_ONLY", "WORKTREE_WRITE"],
+    ) -> list[
+        tuple[
+            Literal["stdout", "stderr", "status", "tool"],
+            str,
+            ActivityState | None,
+            str | None,
+            str | None,
+        ]
+    ]:
         stripped = line.strip()
         if not stripped:
             return []
         try:
             obj = json.loads(stripped)
         except json.JSONDecodeError:
-            return [("stdout", line)]
+            return [("stdout", line, None, None, None)]
 
         if not isinstance(obj, dict):
-            return [("stdout", line)]
+            return [("stdout", line, None, None, None)]
 
         ev_type = obj.get("type")
         if ev_type == "thread.started":
             tid = obj.get("thread_id")
             if isinstance(tid, str) and tid:
                 self.thread_id = tid
-            return [("status", f"thread.started thread_id={self.thread_id or ''}".strip())]
+            return [
+                (
+                    "status",
+                    f"thread.started thread_id={self.thread_id or ''}".strip(),
+                    "thinking",
+                    "Turn started",
+                    None,
+                )
+            ]
 
-        if ev_type == "item.completed":
+        if ev_type == "turn.started":
+            return [("status", "turn.started", "thinking", "Turn started", None)]
+
+        if ev_type in ("item.started", "item.completed"):
             item = obj.get("item")
             if isinstance(item, dict):
                 itype = str(item.get("type") or "item")
-                if itype == "agent_message" and isinstance(item.get("text"), str):
-                    text = item["text"]
-                    self.agent_messages.append(text)
-                    return [("stdout", text)]
+                if itype == "agent_message":
+                    msg_act: ActivityState = (
+                        "coding" if mode == "WORKTREE_WRITE" else "thinking"
+                    )
+                    if ev_type == "item.completed" and isinstance(item.get("text"), str):
+                        text = item["text"]
+                        self.agent_messages.append(text)
+                        return [("stdout", text, msg_act, "Drafting output", None)]
+                    return [
+                        ("status", f"{ev_type} {itype}", msg_act, "Drafting output", None)
+                    ]
+                if itype == "command_execution":
+                    cmd_act: ActivityState = (
+                        "reading" if mode == "READ_ONLY" else "testing"
+                    )
+                    return [
+                        (
+                            "tool",
+                            f"{ev_type} {itype}",
+                            cmd_act,
+                            "command_execution",
+                            "exec",
+                        )
+                    ]
                 kind: Literal["tool", "status"] = (
                     "tool"
                     if any(tok in itype for tok in ("command", "tool", "file", "mcp"))
                     else "status"
                 )
-                return [(kind, f"item.completed {itype}")]
-            return [("status", stripped)]
+                return [(kind, f"{ev_type} {itype}", "reading", itype, itype[:32])]
+            return [("status", stripped, None, None, None)]
 
         if ev_type == "turn.completed":
-            return [("status", "turn.completed")]
+            return [("status", "turn.completed", "done", "Turn completed", None)]
 
         if ev_type in ("error", "turn.failed"):
             self.has_error = True
@@ -78,9 +121,17 @@ class _CodexTurnParser:
             )
             msg_str = str(err_msg)
             self.errors.append(msg_str)
-            return [("stderr", msg_str)]
+            return [("stderr", msg_str, "error", msg_str, None)]
 
-        return [("status", stripped)]
+        return [("status", stripped, None, None, None)]
+
+    def on_stdout_line(
+        self, line: str
+    ) -> list[tuple[Literal["stdout", "stderr", "status", "tool"], str]]:
+        return [
+            (kind, text)
+            for kind, text, _, _, _ in self.on_stdout_events(line, mode="READ_ONLY")
+        ]
 
     def finalize(self, output: RunOutput) -> ParsedTurnOutcome:
         raw_text = ""

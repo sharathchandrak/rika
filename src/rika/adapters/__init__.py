@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from rika.adapters.agy import AgyAdapter
 from rika.adapters.base import (
+    ActivityState,
     AdapterHealth,
     AgentDiscoveryResult,
     BaseAdapter,
     ModelOption,
     StreamEvent,
     TurnResult,
+    append_stream_event,
     classify_error,
 )
 from rika.adapters.claude import ClaudeAdapter
@@ -40,6 +42,7 @@ def get_adapter(
 
 
 __all__ = [
+    "ActivityState",
     "AdapterHealth",
     "AgentDiscoveryResult",
     "AgyAdapter",
@@ -49,6 +52,7 @@ __all__ = [
     "ModelOption",
     "StreamEvent",
     "TurnResult",
+    "append_stream_event",
     "classify_error",
     "get_adapter",
 ]

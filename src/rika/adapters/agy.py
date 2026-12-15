@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Literal
 
 from rika.adapters.base import (
+    ActivityState,
     AgentDiscoveryResult,
     CliAdapterBase,
     ModelOption,
@@ -21,6 +22,28 @@ from rika.config import extract_agy_model_effort_suffix
 from rika.proc import RunOutput
 
 _AGY_EFFORT_ORDER: tuple[str, ...] = ("none", "low", "medium", "high", "xhigh", "max")
+_AGY_READ_TOOLS: frozenset[str] = frozenset(
+    {
+        "read_file",
+        "view_file",
+        "list_dir",
+        "grep_search",
+        "find_by_name",
+        "read_url_content",
+    }
+)
+_AGY_WRITE_TOOLS: frozenset[str] = frozenset(
+    {
+        "write_file",
+        "write_to_file",
+        "edit_file",
+        "replace_file_content",
+        "multi_replace_file_content",
+    }
+)
+_AGY_EXEC_TOOLS: frozenset[str] = frozenset(
+    {"run_command", "command_status", "send_command_input"}
+)
 _BENIGN_DISCOVERY_STDERR_RE = re.compile(
     r"^fetching available models(?:\.{1,3}|…)?$", re.IGNORECASE
 )
@@ -110,19 +133,30 @@ class _AgyTurnParser:
         self.reported_model: str | None = None
         self._saw_structured_event: bool = False
 
-    def on_stdout_line(
-        self, line: str
-    ) -> list[tuple[Literal["stdout", "stderr", "status", "tool"], str]]:
+    def on_stdout_events(
+        self,
+        line: str,
+        *,
+        mode: Literal["READ_ONLY", "WORKTREE_WRITE"],
+    ) -> list[
+        tuple[
+            Literal["stdout", "stderr", "status", "tool"],
+            str,
+            ActivityState | None,
+            str | None,
+            str | None,
+        ]
+    ]:
         stripped = line.strip()
         if not stripped:
             return []
         try:
             obj = json.loads(stripped)
         except json.JSONDecodeError:
-            return [("stdout", line)]
+            return [("stdout", line, None, None, None)]
 
         if not isinstance(obj, dict):
-            return [("stdout", line)]
+            return [("stdout", line, None, None, None)]
 
         self._saw_structured_event = True
 
@@ -136,22 +170,70 @@ class _AgyTurnParser:
                 raw_model = init_obj.get("model")
                 if isinstance(raw_model, str) and raw_model.strip():
                     self.reported_model = raw_model.strip()
-            return [("status", f"init conversation_id={self.session_id or ''}".strip())]
+            return [
+                (
+                    "status",
+                    f"init conversation_id={self.session_id or ''}".strip(),
+                    "thinking",
+                    "Session initialized",
+                    "init",
+                )
+            ]
 
         if ev == "step_update":
             su = obj.get("step_update")
             if isinstance(su, dict):
+                step_type = str(su.get("step_type") or "step")
                 delta = su.get("text_delta")
                 if isinstance(delta, str) and delta:
                     self.deltas.append(delta)
-                    return [("stdout", delta)]
-                step_type = str(su.get("step_type") or "step")
+                    resp_act: ActivityState = (
+                        "coding" if mode == "WORKTREE_WRITE" else "thinking"
+                    )
+                    return [("stdout", delta, resp_act, "Drafting output", None)]
+
                 state = str(su.get("state") or "")
-                kind: Literal["tool", "status"] = (
-                    "tool" if "tool" in step_type.lower() else "status"
+                if step_type == "tool" or "tool" in step_type.lower():
+                    raw_tool = su.get("tool_name")
+                    if not isinstance(raw_tool, str) or not raw_tool.strip():
+                        tool_info = su.get("tool_info")
+                        raw_tool = (
+                            tool_info.get("name")
+                            if isinstance(tool_info, dict)
+                            else None
+                        )
+                    tool_name = raw_tool.strip() if isinstance(raw_tool, str) else ""
+                    if tool_name in _AGY_READ_TOOLS:
+                        tool_act: ActivityState = "reading"
+                        tool_detail = tool_name
+                        sub_act: str | None = tool_name
+                    elif tool_name in _AGY_WRITE_TOOLS:
+                        tool_act = "coding"
+                        tool_detail = tool_name
+                        sub_act = "edit"
+                    elif tool_name in _AGY_EXEC_TOOLS:
+                        tool_act = "testing"
+                        tool_detail = tool_name
+                        sub_act = "cmd"
+                    else:
+                        tool_act = "thinking"
+                        tool_detail = tool_name or step_type
+                        sub_act = tool_name[:32] if tool_name else None
+                    text = (
+                        f"{step_type} {tool_name} {state}".strip()
+                        if tool_name
+                        else f"{step_type} {state}".strip()
+                    )
+                    return [("tool", text, tool_act, tool_detail, sub_act)]
+
+                step_text = f"{step_type} {state}".strip()
+                step_act: ActivityState = (
+                    "coding"
+                    if step_type == "agent_response" and mode == "WORKTREE_WRITE"
+                    else "thinking"
                 )
-                return [(kind, f"{step_type} {state}".strip())]
-            return [("status", stripped)]
+                return [("status", step_text, step_act, step_text, None)]
+            return [("status", stripped, None, None, None)]
 
         if ev == "result":
             res = obj.get("result")
@@ -168,10 +250,33 @@ class _AgyTurnParser:
                 err = res.get("error")
                 if isinstance(err, str) and err:
                     self.result_error = err
-                return [("status", f"result status={status or 'UNKNOWN'}")]
-            return [("status", stripped)]
+                is_ok = (
+                    isinstance(status, str)
+                    and status.upper() == "SUCCESS"
+                    and not self.result_error
+                )
+                res_act: ActivityState = "done" if is_ok else "error"
+                res_detail = self.result_error or f"result status={status or 'UNKNOWN'}"
+                return [
+                    (
+                        "status",
+                        f"result status={status or 'UNKNOWN'}",
+                        res_act,
+                        res_detail,
+                        None,
+                    )
+                ]
+            return [("status", stripped, None, None, None)]
 
-        return [("status", stripped)]
+        return [("status", stripped, None, None, None)]
+
+    def on_stdout_line(
+        self, line: str
+    ) -> list[tuple[Literal["stdout", "stderr", "status", "tool"], str]]:
+        return [
+            (kind, text)
+            for kind, text, _, _, _ in self.on_stdout_events(line, mode="READ_ONLY")
+        ]
 
     def finalize(self, output: RunOutput) -> ParsedTurnOutcome:
         is_error = (

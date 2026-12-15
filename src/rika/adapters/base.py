@@ -9,9 +9,9 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal, Protocol, runtime_checkable
+from typing import Any, Literal, Protocol, TextIO, runtime_checkable
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 import rika.config as _rika_config
 from rika.blackboard import atomic_write_text, redact_secrets
@@ -90,6 +90,21 @@ class AgentDiscoveryResult(BaseModel):
     detail: str = ""
 
 
+ActivityState = Literal[
+    "idle",
+    "thinking",
+    "reading",
+    "coding",
+    "testing",
+    "validating",
+    "waiting",
+    "retrying",
+    "cooldown",
+    "done",
+    "error",
+]
+
+
 class StreamEvent(BaseModel):
     """Single redacted NDJSON stream event emitted during a turn."""
 
@@ -97,6 +112,22 @@ class StreamEvent(BaseModel):
     kind: Literal["stdout", "stderr", "status", "tool"]
     text: str
     timestamp: str
+    activity: ActivityState | None = None
+    detail: str | None = None
+    sub_activity: str | None = None
+
+    @field_validator("detail", "sub_activity", mode="after")
+    @classmethod
+    def _redact_and_bound_telemetry(
+        cls, value: str | None, info: ValidationInfo
+    ) -> str | None:
+        if value is None:
+            return None
+        cleaned = redact_secrets(value.strip())
+        if not cleaned:
+            return None
+        limit = 120 if info.field_name == "detail" else 32
+        return cleaned[:limit]
 
 
 class TurnResult(BaseModel):
@@ -161,6 +192,29 @@ class TurnOutputParser(Protocol):
 def utc_now_iso() -> str:
     """Return current UTC timestamp formatted as ISO-8601 `YYYY-MM-DDTHH:MM:SSZ`."""
     return datetime.now(timezone.utc).strftime(_UTC_FORMAT)
+
+
+def _write_stream_event(
+    log_file: TextIO,
+    event: StreamEvent,
+    on_event: Callable[[StreamEvent], None] | None = None,
+) -> None:
+    log_file.write(event.model_dump_json() + "\n")
+    log_file.flush()
+    if on_event is not None:
+        on_event(event)
+
+
+def append_stream_event(
+    stream_log_path: Path,
+    event: StreamEvent,
+    on_event: Callable[[StreamEvent], None] | None = None,
+) -> None:
+    """Append a single `StreamEvent` NDJSON line and invoke `on_event`."""
+    log_path = Path(stream_log_path)
+    log_path.parent.mkdir(parents=True, exist_ok=True)
+    with log_path.open("a", encoding="utf-8", newline="\n") as log_file:
+        _write_stream_event(log_file, event, on_event=on_event)
 
 
 def resolve_adapter_binary(profile: AgentProfileConfig) -> list[str] | None:
@@ -471,23 +525,38 @@ class CliAdapterBase:
 
         with log_path.open("a", encoding="utf-8", newline="\n") as log_file:
 
-            def _emit(kind: Literal["stdout", "stderr", "status", "tool"], text: str) -> None:
-                if not text.strip():
+            def _emit(
+                kind: Literal["stdout", "stderr", "status", "tool"],
+                text: str,
+                activity: ActivityState | None = None,
+                detail: str | None = None,
+                sub_activity: str | None = None,
+            ) -> None:
+                if not text.strip() and activity is None:
                     return
                 event = StreamEvent(
                     agent_name=self.agent_name,
                     kind=kind,
                     text=redact_secrets(text),
                     timestamp=utc_now_iso(),
+                    activity=activity,
+                    detail=detail,
+                    sub_activity=sub_activity,
                 )
-                log_file.write(event.model_dump_json() + "\n")
-                log_file.flush()
-                if on_event is not None:
-                    on_event(event)
+                _write_stream_event(log_file, event, on_event=on_event)
+
+            stdout_events_fn = getattr(parser, "on_stdout_events", None)
 
             def _handle_stdout(line: str) -> None:
-                for kind, text in parser.on_stdout_line(line):
-                    _emit(kind, text)
+                if callable(stdout_events_fn):
+                    events = stdout_events_fn(line, mode=mode)
+                else:
+                    events = [
+                        (kind, text, None, None, None)
+                        for kind, text in parser.on_stdout_line(line)
+                    ]
+                for kind, text, activity, detail, sub_activity in events:
+                    _emit(kind, text, activity, detail, sub_activity)
 
             def _handle_stderr(line: str) -> None:
                 _emit("stderr", line)

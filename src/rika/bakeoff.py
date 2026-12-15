@@ -19,7 +19,14 @@ from pathlib import Path
 from typing import Any, Literal, NoReturn
 
 from rika import queries
-from rika.adapters import BaseAdapter, StreamEvent, TurnResult, get_adapter
+from rika.adapters import (
+    ActivityState,
+    BaseAdapter,
+    StreamEvent,
+    TurnResult,
+    append_stream_event,
+    get_adapter,
+)
 from rika.adapters.base import resolve_adapter_binary
 from rika.blackboard import (
     atomic_write_text,
@@ -707,6 +714,33 @@ async def _run_single_check_step(
     return (True, 0, redact_secrets(msg), out.duration_ms)
 
 
+def _emit_lifecycle_event(
+    stream_log_path: Path,
+    agent_name: str,
+    *,
+    kind: Literal["stdout", "stderr", "status", "tool"] = "status",
+    text: str,
+    activity: ActivityState,
+    detail: str,
+    sub_activity: str | None = None,
+    on_event: Callable[[StreamEvent], None] | None = None,
+) -> None:
+    """Emit a sequential lifecycle telemetry event outside active `run_turn()`."""
+    append_stream_event(
+        stream_log_path,
+        StreamEvent(
+            agent_name=agent_name,
+            kind=kind,
+            text=redact_secrets(text),
+            timestamp=_format_utc(_utc_now()),
+            activity=activity,
+            detail=detail,
+            sub_activity=sub_activity,
+        ),
+        on_event=on_event,
+    )
+
+
 async def _run_verification_checks(
     candidate: _PreparedCandidate,
     *,
@@ -715,6 +749,9 @@ async def _run_verification_checks(
     db: Database,
     lease_token: str,
     check_lock: asyncio.Lock | None,
+    stream_log_path: Path | None = None,
+    agent_name: str | None = None,
+    on_event: Callable[[StreamEvent], None] | None = None,
 ) -> tuple[Literal["PASSED", "FAILED"], int | None, str, int]:
     """Run fail-fast `lint_cmd` -> `test_cmd` (serialized when `check_lock` is set)."""
     lint_cmd = cfg.bakeoff.lint_cmd
@@ -722,12 +759,26 @@ async def _run_verification_checks(
     if not lint_cmd and not test_cmd:
         return ("PASSED", 0, "No lint_cmd or test_cmd configured; checks passed.", 0)
 
+    resolved_log_path = (
+        candidate.stream_log_path if stream_log_path is None else stream_log_path
+    )
+    resolved_agent_name = candidate.agent_name if agent_name is None else agent_name
+
     async def _execute_checks() -> tuple[Literal["PASSED", "FAILED"], int | None, str, int]:
         parts: list[str] = []
         total_ms = 0
         timeout_sec = cfg.bakeoff.command_timeout_sec
 
         if lint_cmd:
+            _emit_lifecycle_event(
+                resolved_log_path,
+                resolved_agent_name,
+                text="lint_cmd started",
+                activity="validating",
+                detail="Running lint_cmd",
+                sub_activity="lint",
+                on_event=on_event,
+            )
             ok, exit_code, summary, duration_ms = await _run_single_check_step(
                 "lint_cmd",
                 lint_cmd,
@@ -743,6 +794,15 @@ async def _run_verification_checks(
                 return ("FAILED", exit_code, _bound_summary("; ".join(parts)), total_ms)
 
         if test_cmd:
+            _emit_lifecycle_event(
+                resolved_log_path,
+                resolved_agent_name,
+                text="test_cmd started",
+                activity="testing",
+                detail="Running test_cmd",
+                sub_activity="test",
+                on_event=on_event,
+            )
             ok, exit_code, summary, duration_ms = await _run_single_check_step(
                 "test_cmd",
                 test_cmd,
@@ -825,6 +885,15 @@ async def _run_candidate(
     }
 
     if cfg.bakeoff.bootstrap_cmd:
+        _emit_lifecycle_event(
+            candidate.stream_log_path,
+            candidate.agent_name,
+            text="bootstrap_cmd started",
+            activity="validating",
+            detail="Running bootstrap_cmd",
+            sub_activity="bootstrap",
+            on_event=on_event,
+        )
         ok, bs_code, bs_summary, bs_ms = await _run_single_check_step(
             "bootstrap_cmd",
             cfg.bakeoff.bootstrap_cmd,
@@ -835,6 +904,16 @@ async def _run_candidate(
             lease_token=lease_token,
         )
         if not ok:
+            _emit_lifecycle_event(
+                candidate.stream_log_path,
+                candidate.agent_name,
+                kind="stderr",
+                text=bs_summary,
+                activity="error",
+                detail=bs_summary,
+                sub_activity="bootstrap",
+                on_event=on_event,
+            )
             return _record_error_check_result(
                 candidate,
                 db=db,
@@ -844,6 +923,15 @@ async def _run_candidate(
                 duration_ms=bs_ms,
             )
 
+    _emit_lifecycle_event(
+        candidate.stream_log_path,
+        candidate.agent_name,
+        text="Authoring turn started",
+        activity="coding",
+        detail="Authoring in worktree",
+        sub_activity=None,
+        on_event=on_event,
+    )
     try:
         turn_res = await _run_tracked_turn(
             candidate,
@@ -884,6 +972,16 @@ async def _run_candidate(
             summary,
             lease_token=lease_token,
         )
+        _emit_lifecycle_event(
+            candidate.stream_log_path,
+            candidate.agent_name,
+            kind="stderr",
+            text=summary,
+            activity="error",
+            detail=summary,
+            sub_activity=None,
+            on_event=on_event,
+        )
         return BakeoffCandidateResult(
             agent_name=candidate.agent_name,
             worktree_id=candidate.worktree_id,
@@ -895,6 +993,15 @@ async def _run_candidate(
             check_summary=summary,
         )
 
+    _emit_lifecycle_event(
+        candidate.stream_log_path,
+        candidate.agent_name,
+        text="Capturing worktree diff",
+        activity="validating",
+        detail="Capturing worktree diff",
+        sub_activity="diff",
+        on_event=on_event,
+    )
     try:
         diff_rel, diff_abs = queries.resolve_worktree_diff_path(
             rika_dir.parent,
@@ -911,6 +1018,16 @@ async def _run_candidate(
         lease_token=lease_token,
     )
     if not diff_ok:
+        _emit_lifecycle_event(
+            candidate.stream_log_path,
+            candidate.agent_name,
+            kind="stderr",
+            text=diff_err,
+            activity="error",
+            detail=diff_err,
+            sub_activity="diff",
+            on_event=on_event,
+        )
         return _record_error_check_result(
             candidate,
             db=db,
@@ -927,6 +1044,9 @@ async def _run_candidate(
         db=db,
         lease_token=lease_token,
         check_lock=check_lock,
+        stream_log_path=candidate.stream_log_path,
+        agent_name=candidate.agent_name,
+        on_event=on_event,
     )
     db.log_event(
         None,
@@ -944,6 +1064,16 @@ async def _run_candidate(
         check_exit_code,
         check_summary,
         lease_token=lease_token,
+    )
+    _emit_lifecycle_event(
+        candidate.stream_log_path,
+        candidate.agent_name,
+        kind="status" if status == "PASSED" else "stderr",
+        text=check_summary,
+        activity="done" if status == "PASSED" else "error",
+        detail=check_summary,
+        sub_activity=None,
+        on_event=on_event,
     )
     return BakeoffCandidateResult(
         agent_name=candidate.agent_name,

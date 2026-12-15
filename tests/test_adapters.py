@@ -1335,3 +1335,256 @@ def test_agy_family_collapsing_noise_filter_and_codex_claude_supported_efforts(
     assert warn_res.models[0].supported_efforts == ["low"]
     assert warn_res.models[1].id == "orch-alias"
     assert warn_res.models[1].supported_efforts == []
+
+
+def test_stream_event_redacts_before_truncation_and_parsers_emit_verified_activities(
+    tmp_path: Path,
+) -> None:
+    from rika.adapters import ActivityState, StreamEvent, append_stream_event
+    from rika.adapters.agy import _AgyTurnParser
+    from rika.adapters.claude import _ClaudeTurnParser
+    from rika.adapters.codex import _CodexTurnParser
+
+    allowed: tuple[ActivityState, ...] = (
+        "idle",
+        "thinking",
+        "reading",
+        "coding",
+        "testing",
+        "validating",
+        "waiting",
+        "retrying",
+        "cooldown",
+        "done",
+        "error",
+    )
+    assert len(allowed) == 11
+
+    ev = StreamEvent(
+        agent_name="agy",
+        kind="tool",
+        text="read_file",
+        timestamp="2026-12-16T00:00:00Z",
+        activity="reading",
+        detail=("x" * 115) + " sk-supersecret9999",
+        sub_activity="cmd-" + ("y" * 40),
+    )
+    assert "sk-supersecret9999" not in (ev.detail or "")
+    assert len(ev.detail or "") == 120
+    assert len(ev.sub_activity or "") == 32
+
+    ev_blank = StreamEvent(
+        agent_name="agy",
+        kind="status",
+        text="ok",
+        timestamp="2026-12-16T00:00:00Z",
+        detail="   ",
+        sub_activity=" \t ",
+    )
+    assert ev_blank.detail is None
+    assert ev_blank.sub_activity is None
+
+    ev_secret_sub = StreamEvent(
+        agent_name="agy",
+        kind="tool",
+        text="cmd",
+        timestamp="2026-12-16T00:00:00Z",
+        sub_activity=("z" * 28) + " sk-subsecret1234",
+    )
+    assert "sk-subsecret1234" not in (ev_secret_sub.sub_activity or "")
+    assert len(ev_secret_sub.sub_activity or "") == 32
+
+    log_path = tmp_path / "streams" / "b1_agy.ndjson"
+    emitted: list[StreamEvent] = []
+    append_stream_event(log_path, ev, on_event=emitted.append)
+    assert len(emitted) == 1 and "b1_agy.ndjson" in str(log_path)
+    assert json.loads(log_path.read_text(encoding="utf-8").strip())["activity"] == "reading"
+
+    ap = _AgyTurnParser()
+    assert ap.on_stdout_events(
+        json.dumps({"event": "init", "conversation_id": "c1", "init": {"model": "gemini-4-neon"}}),
+        mode="READ_ONLY",
+    )[0][2:] == ("thinking", "Session initialized", "init")
+    assert ap.session_id == "c1"
+    assert ap.reported_model == "gemini-4-neon"
+    assert ap.on_stdout_events(
+        json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "read_file"}}),
+        mode="READ_ONLY",
+    )[0][2:] == ("reading", "read_file", "read_file")
+    assert ap.on_stdout_events(
+        json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "tool_info": {"name": "replace_file_content"}}}),
+        mode="WORKTREE_WRITE",
+    )[0][2:] == ("coding", "replace_file_content", "edit")
+    assert ap.on_stdout_events(
+        json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "write_file"}}),
+        mode="WORKTREE_WRITE",
+    )[0][2:] == ("coding", "write_file", "edit")
+    assert ap.on_stdout_events(
+        json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "run_command"}}),
+        mode="WORKTREE_WRITE",
+    )[0][2:] == ("testing", "run_command", "cmd")
+    assert ap.on_stdout_events(
+        json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "custom_search_tool"}}),
+        mode="READ_ONLY",
+    )[0][2:] == ("thinking", "custom_search_tool", "custom_search_tool")
+    assert ap.on_stdout_events(
+        json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "hi"}}),
+        mode="WORKTREE_WRITE",
+    )[0][2:] == ("coding", "Drafting output", None)
+    assert ap.on_stdout_events(
+        json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "!"}}),
+        mode="READ_ONLY",
+    )[0][2:] == ("thinking", "Drafting output", None)
+    assert ap.deltas == ["hi", "!"]
+    assert ap.on_stdout_line(
+        json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "?"}})
+    ) == [("stdout", "?")]
+    assert ap.deltas == ["hi", "!", "?"]
+    assert ap.on_stdout_events(
+        json.dumps({"event": "result", "result": {"status": "SUCCESS"}}),
+        mode="READ_ONLY",
+    )[0][2] == "done"
+    ap_err = _AgyTurnParser()
+    assert ap_err.on_stdout_events(
+        json.dumps({"event": "result", "result": {"status": "ERROR", "error": "boom"}}),
+        mode="READ_ONLY",
+    )[0][2] == "error"
+
+    cp = _CodexTurnParser(tmp_path / "c_raw.md")
+    assert cp.on_stdout_events(
+        json.dumps({"type": "thread.started", "thread_id": "t-99"}),
+        mode="READ_ONLY",
+    )[0][2:] == ("thinking", "Turn started", None)
+    assert cp.thread_id == "t-99"
+    assert cp.on_stdout_events(json.dumps({"type": "turn.started"}), mode="READ_ONLY")[0][2] == "thinking"
+    assert cp.on_stdout_events(
+        json.dumps({"type": "item.started", "item": {"type": "agent_message", "text": "draft"}}),
+        mode="WORKTREE_WRITE",
+    )[0][2:] == ("coding", "Drafting output", None)
+    assert cp.agent_messages == []
+    assert cp.on_stdout_events(
+        json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "final"}}),
+        mode="READ_ONLY",
+    )[0][2:] == ("thinking", "Drafting output", None)
+    assert cp.agent_messages == ["final"]
+    assert cp.on_stdout_events(
+        json.dumps({"type": "item.completed", "item": {"type": "command_execution"}}),
+        mode="READ_ONLY",
+    )[0][2:] == ("reading", "command_execution", "exec")
+    assert cp.on_stdout_events(
+        json.dumps({"type": "item.started", "item": {"type": "command_execution"}}),
+        mode="WORKTREE_WRITE",
+    )[0][2:] == ("testing", "command_execution", "exec")
+    assert cp.on_stdout_events(
+        json.dumps({"type": "item.completed", "item": {"type": "reasoning"}}),
+        mode="READ_ONLY",
+    )[0][2:] == ("reading", "reasoning", "reasoning")
+    assert cp.on_stdout_events(json.dumps({"type": "turn.completed"}), mode="WORKTREE_WRITE")[0][2] == "done"
+    assert cp.on_stdout_events(
+        json.dumps({"type": "turn.failed", "message": "failed hard"}),
+        mode="WORKTREE_WRITE",
+    )[0][2] == "error"
+    assert cp.has_error is True and cp.errors == ["failed hard"]
+
+    clp = _ClaudeTurnParser()
+    assert clp.on_stdout_events(
+        json.dumps({"type": "assistant", "message": "hello", "session_id": "cs-1"}),
+        mode="READ_ONLY",
+    )[0][2] == "thinking"
+    assert clp.session_id == "cs-1" and clp.assistant_chunks == ["hello"]
+    assert clp.on_stdout_events(
+        json.dumps({"type": "result", "is_error": True, "result": "fail"}),
+        mode="READ_ONLY",
+    )[0][2] == "error"
+    clp_ok = _ClaudeTurnParser()
+    assert clp_ok.on_stdout_events(
+        json.dumps({"type": "result", "is_error": False, "result": "ok"}),
+        mode="READ_ONLY",
+    )[0][2] == "done"
+
+
+def test_run_turn_legacy_two_tuple_parser_fallback_and_activity_preservation(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rika.adapters.base import ParsedTurnOutcome
+
+    fake_agy = _write_fake_cli(
+        tmp_path,
+        "agy_legacy",
+        "import sys\n"
+        "print('   ', flush=True)\n"
+        "print('LINE_ONE', flush=True)\n"
+        "print('TOOL_CALL', flush=True)\n",
+    )
+    _patch_fake_binary(monkeypatch, {"agy": fake_agy})
+
+    class _LegacyTwoTupleParser:
+        def __init__(self) -> None:
+            self.lines: list[str] = []
+
+        def on_stdout_line(self, line: str):
+            self.lines.append(line)
+            if "TOOL_CALL" in line:
+                return [("tool", "legacy_tool")]
+            return [("stdout", line)]
+
+        def finalize(self, output: RunOutput) -> ParsedTurnOutcome:
+            return ParsedTurnOutcome(
+                cli_session_id="legacy-s1",
+                is_error=False,
+                response_text="\n".join(self.lines),
+            )
+
+    adapter = AgyAdapter("agy", AgentProfileConfig(adapter="agy"))
+    monkeypatch.setattr(adapter, "new_turn_parser", lambda _st: _LegacyTwoTupleParser())
+    events: list[StreamEvent] = []
+    stream_log = tmp_path / "streams" / "legacy.ndjson"
+    res = asyncio.run(
+        adapter.run_turn(
+            "hi",
+            cwd=tmp_path,
+            staging_dir=tmp_path / "st",
+            stream_log_path=stream_log,
+            mode="READ_ONLY",
+            on_event=events.append,
+        )
+    )
+    assert res.status == "OK"
+    assert res.cli_session_id == "legacy-s1"
+    assert [(ev.kind, ev.text, ev.activity, ev.detail, ev.sub_activity) for ev in events] == [
+        ("stdout", "LINE_ONE", None, None, None),
+        ("tool", "legacy_tool", None, None, None),
+    ]
+
+    class _EmptyTextTelemetryParser:
+        def on_stdout_line(self, line: str):
+            return [("status", line)]
+
+        def on_stdout_events(self, line: str, *, mode: str):
+            del mode
+            if "TOOL_CALL" in line:
+                return [("status", "", "thinking", "Silent heartbeat", None)]
+            return []
+
+        def finalize(self, output: RunOutput) -> ParsedTurnOutcome:
+            del output
+            return ParsedTurnOutcome(cli_session_id=None, is_error=False, response_text="done")
+
+    monkeypatch.setattr(adapter, "new_turn_parser", lambda _st: _EmptyTextTelemetryParser())
+    tel_events: list[StreamEvent] = []
+    res2 = asyncio.run(
+        adapter.run_turn(
+            "hi",
+            cwd=tmp_path,
+            staging_dir=tmp_path / "st2",
+            stream_log_path=tmp_path / "streams" / "tel.ndjson",
+            mode="READ_ONLY",
+            on_event=tel_events.append,
+        )
+    )
+    assert res2.status == "OK"
+    assert len(tel_events) == 1
+    assert tel_events[0].activity == "thinking"
+    assert tel_events[0].detail == "Silent heartbeat"
+
