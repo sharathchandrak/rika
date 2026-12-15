@@ -1,6 +1,6 @@
-# Rika — Multi-Agent Orchestration Room (v1.x Specification — Rev 1.2)
+# Rika — Multi-Agent Orchestration Domain (v1.x Specification — Rev 1.3)
 
-> **Metaphor:** Named after Rika (Jujutsu Kaisen) — an external, persistent storage layer that holds project memory, locked decisions, and execution state while invoking unmodified frontier CLI agents on demand without exhausting their context windows or subscription quotas.
+> **Metaphor:** Named after Rika (Jujutsu Kaisen) — an external, persistent **Rika Domain** (*Domain Expansion* storage layer) that holds project memory, locked decisions, and execution state while invoking unmodified frontier CLI agents on demand without exhausting their context windows or subscription quotas. *(Internal SQLite `rooms` tables, `[room]` TOML config, and `"room"` JSON keys are preserved for backward compatibility.)*
 
 ---
 
@@ -12,13 +12,14 @@ Developers using multiple frontier coding CLIs (Antigravity `agy`, OpenAI `codex
 1. **Deterministic Multi-Agent Control Plane:** Coordinate `N` configured CLI agent profiles (defaulting to `agy`, `codex`, `claude`) through structured protocols using pure deterministic code.
 2. **Token & Quota Discipline:** Minimize cloud token re-reads via compact deterministic deltas, cold on-disk artifacts, and optional adaptive native session resume.
 3. **Strict Execution Isolation:** Separate strictly read-only discussion rounds (orchestrator-owned writes, out-of-tree round staging) from isolated per-agent `git worktree` build bake-offs.
-4. **CLI-First Core + Thin Local Web Room:** Deliver all core logic in a headless CLI package (`rika`), paired with an authenticated `127.0.0.1` 3-column SSE discussion room (`rika ui`).
+4. **CLI-First Core + Thin Local Web Domain UI:** Deliver all core logic in a headless CLI package (`rika`), paired with an authenticated `127.0.0.1` 3-column SSE Rika Domain dashboard (`rika ui`).
 5. **Read-Only IDE Interop Bridges (`v1.2`):** Expose `.rika/` domain state, deltas, registered artifacts, and bake-off diffs to IDE coding agents via a zero-dependency tool-only `stdio` MCP server (`rika mcp`) and a bundled cross-vendor `SKILL.md` (`rika skill`), guarded against recursive child invocation (`RIKA_NESTED=1`). *(Detailed MCP contracts and schemas live in [2026-12-14-v1x-interop-bridges-design.md](../superpowers/specs/2026-12-14-v1x-interop-bridges-design.md).)*
+6. **Rika Domain Ergonomics & Agent Model/Effort Controls (`v1.3`):** Rebrand user-facing surfaces to **Rika Domain**, surface configured and vendor-reported models across `rika ui`, `rika status`, `rika doctor`, and `rika mcp`, support validated per-agent `model` and `effort` overrides in `.rika/config.toml` and `rika ui` with cached 0-token discovery, enforce session invalidation on model/effort edits, and raise default `doctor --smoke` timeout to `90s`. *(Detailed contracts live in [2026-12-15-wave5-ui-agent-ergonomics-design.md](../superpowers/specs/2026-12-15-wave5-ui-agent-ergonomics-design.md).)*
 
-### Non-Goals & Out of Scope (v1.2)
+### Non-Goals & Out of Scope (v1.3)
 - **No 4th-LLM moderator, no local LLMs (Ollama), and no LLM self-repair turns:** Zero extra LLM calls are spent orchestrating or reformatting `RIKA:BRIEF` blocks.
 - **No OAuth/token extraction or raw API proxying:** Invoke only unmodified official vendor CLI binaries via subprocess argument arrays.
-- **No multi-room `.rika/` workspaces:** Enforces one room (`id = 'default'`) per repository `.rika/` directory.
+- **No multi-domain `.rika/` workspaces:** Enforces one domain (`rooms.id = 'default'`) per repository `.rika/` directory.
 - **No Electron/Tauri wrappers or Node/Vite build pipelines:** `rika ui` uses vanilla HTML/CSS/JS served by Python.
 - **No mutating MCP tools, MCP `resources/*` endpoints, or HTTP/SSE MCP transports:** `rika mcp` is strictly read-only and tool-only over `stdio`; mutations stay CLI/UI-only.
 - **Deferred Work:** Tracked in [docs/ROADMAP.md](../ROADMAP.md).
@@ -33,7 +34,7 @@ Developers using multiple frontier coding CLIs (Antigravity `agy`, OpenAI `codex
 **Engineering Guardrails:**
 1. **No Naive Group Chat:** Agents never converse in unstructured loops; all cross-agent visibility happens via compiled round deltas at explicit barriers.
 2. **Zero-Hallucination CLI Integration:** Every adapter flag and output parser is verified against live `--help` output and recorded in [ADAPTER_NOTES.md](ADAPTER_NOTES.md) before production adapter code is wired.
-3. **Graceful Degradation:** Rate limits, timeouts, or errors from one CLI never deadlock the room; remaining healthy agents proceed when quorum is met.
+3. **Graceful Degradation:** Rate limits, timeouts, or errors from one CLI never deadlock the domain; remaining healthy agents proceed when quorum is met.
 4. **Prompt & Process Safety:** Prompts travel via `stdin` (never `argv`), subprocesses run in isolated process trees (Win32 Job Objects / POSIX process groups), and peer inputs are framed as untrusted data.
 
 ---
@@ -49,24 +50,28 @@ All state, subprocess management, delta compilation, read-only queries, and git 
 - Subprocess process-tree runner & CLI adapters (`agy`, `codex`, `claude`)
 - Out-of-tree `git worktree` bake-off manager
 
-### Layer 2: Thin Local Discussion Room (`rika ui`)
+### Layer 2: Thin Local Domain Web UI (`rika ui`)
 An optional local HTTP + SSE viewer and phase controller exposing Layer 1 state over `127.0.0.1`:
 - **Network, Host & Auth Security:**
   - Startup **rejects any non-loopback `ui.host`** override; binds strictly to `127.0.0.1` on an ephemeral or configured port.
   - Generates a cryptographically random single-use `launch_token` (exchanged at `/auth`) and a per-process programmatic `bearer_token` (exposed on the in-process `UiServerHandle` for programmatic/test callers, constant-time validated, valid for the server process lifetime). `GET /auth?token=<launch_token>` (exempt from session-cookie auth, still enforcing `Host`) validates the launch token in constant time, marks it consumed, sets an `HttpOnly; SameSite=Strict` session cookie, and redirects to `/` with `Cache-Control: no-store` and `Referrer-Policy: no-referrer`.
-  - **Every HTTP route** (`/auth`, `/favicon.ico` `204`, `GET` static files, `GET /api/*`, `GET /api/stream`, and `POST` mutations) enforces `Host == 127.0.0.1:<bound_port>` (anti-DNS-rebinding). All routes except `/auth` require a valid session cookie or `Authorization: Bearer` token. Cookie-authenticated `POST` mutations require `Origin == http://127.0.0.1:<bound_port>` and `Sec-Fetch-Site: same-origin` (rejecting missing `Origin`); `GET /api/stream` SSE requires `Sec-Fetch-Site: same-origin` (and matching `Origin` if present). Regular `GET /api/*` and static routes rely on cookie `SameSite=Strict` + `Host` checks, and non-browser `Authorization: Bearer` clients are exempt from browser `Origin`/`Sec-Fetch-Site` checks.
+  - **Every HTTP route** (`/auth`, `/favicon.ico` `204`, `GET` static files, `GET /api/*`, `GET /api/stream`, and `POST` mutations) enforces `Host == 127.0.0.1:<bound_port>` (anti-DNS-rebinding). All routes except `/auth` require a valid session cookie or `Authorization: Bearer` token. Cookie-authenticated `POST` mutations (including `/api/agents/{agent_name}` and `/api/models/discover`) require `Origin == http://127.0.0.1:<bound_port>` and `Sec-Fetch-Site: same-origin` (rejecting missing `Origin`); `GET /api/stream` SSE requires `Sec-Fetch-Site: same-origin` (and matching `Origin` if present). Regular `GET /api/*` and static routes rely on cookie `SameSite=Strict` + `Host` checks, and non-browser `Authorization: Bearer` clients are exempt from browser `Origin`/`Sec-Fetch-Site` checks.
+- **Agent Configuration & On-Demand Model Discovery:**
+  - `POST /api/agents/{agent_name}` acquires the SQLite domain lease (`leases` table), validates strict `model` / per-adapter `effort` / `enabled` inputs against flag injection and schema rules, atomically persists `.rika/config.toml` after verifying symlink containment and lease validity (short-circuiting disk writes on unchanged no-op saves), and reconciles active `agent_sessions` and `agent_health.reported_model` provenance in SQLite (`400` on validation/empty-body/lookup errors, `403` on symlink escape, `404` on unknown agent or uninitialized domain, `409` on active/wrapped `LeaseError`, `500` on I/O or SQLite errors).
+  - `POST /api/models/discover` validates `.rika/` and `state.sqlite` containment and runs cached 0-token vendor model probes (`agy models`, `codex doctor --json`, plus verified `claude` aliases) guarded by an async server-instance lock and keyed on `(agent_name, adapter, binary)` discovery fingerprints (`cache_only=true` reads immutable cached results lock-free without spawning; `refresh=true` bypasses cache); `GET /api/state` and `GET /api/stream` remain strictly subprocess-free.
+  - `collect_room_state()` includes a read-only `lease_active` boolean alongside uniform `agents[*]` telemetry; the frontend reconciles `#agent-list` rows strictly in place (diffing `<datalist>`/`<select>` option signatures) so 1 Hz SSE snapshot updates refresh badges/telemetry without tearing down open `.agent-editor` inputs or dropping focus, and applies phase/lease/quorum-aware disabled/hint states to `Phase Actions` buttons.
 - **XSS-to-RCE & Path-Traversal Defenses:**
   - Strict response headers on all routes: `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'` and `X-Content-Type-Options: nosniff`. All artifact, diff, and stream APIs return explicit `application/json` or `text/plain; charset=utf-8`.
-  - The frontend renders all untrusted agent artifacts, decisions, and `git diff` output exclusively via `textContent` / DOM text nodes (raw `innerHTML` is forbidden on dynamic content).
-  - Static asset serving stays contained inside the package's static directory in `ui_server.py`, while room state, registered artifact, and non-`CLEANED` bake-off diff endpoints delegate to the shared Layer 1 read-only query layer (enforcing SQLite registration, `.rika/` symlink containment, and `realpath` bounds).
-- **Live Streaming & Control:** Layer 1 `run_turn()` accepts an optional `on_event(StreamEvent)` callback and appends redacted NDJSON progress events to an out-of-tree stream log (`<staging_root>/streams/<mode>_r<N>_a<attempt>_<agent>.ndjson`, or `bakeoff_<run_id>_<agent>.ndjson` during bake-offs). `rika ui` tails active stream logs to push SSE updates and acquires the same SQLite room lease when locking decisions or triggering commands.
+  - The frontend renders all untrusted agent artifacts, decisions, model labels, and `git diff` output exclusively via `textContent` / DOM text nodes (raw `innerHTML` is forbidden on dynamic content).
+  - Static asset serving stays contained inside the package's static directory in `ui_server.py`, while domain state, registered artifact, and non-`CLEANED` bake-off diff endpoints delegate to the shared Layer 1 read-only query layer (enforcing SQLite registration, `.rika/` symlink containment, and Windows-normalized `realpath` bounds).
+- **Live Streaming & Control:** Layer 1 `run_turn()` accepts an optional `on_event(StreamEvent)` callback and appends redacted NDJSON progress events to an out-of-tree stream log (`<staging_root>/streams/<mode>_r<N>_a<attempt>_<agent>.ndjson`, or `bakeoff_<run_id>_<agent>.ndjson` during bake-offs). `rika ui` tails active stream logs to push SSE updates and acquires the same SQLite domain lease when locking decisions, editing agent config, or triggering commands.
 
 ### Layer 3: Read-Only IDE Interop Bridges (`rika mcp` & `SKILL.md`)
 *(Full protocol framing, schemas, and error contracts are specified in [2026-12-14-v1x-interop-bridges-design.md](../superpowers/specs/2026-12-14-v1x-interop-bridges-design.md).)*
 - **Tool-Only Read-Only Stdio MCP Server (`rika mcp [--repo PATH] [--print-config]`):**
   - Communicates over binary UTF-8 newline-delimited JSON-RPC 2.0 on `stdin`/`stdout` (diagnostics on `stderr`, zero extra runtime dependencies beyond stdlib + `pydantic`), negotiating MCP protocol versions `2025-06-18`, `2025-03-26`, and `2024-11-05` (`structuredContent` emitted only on non-error responses when negotiated `>= 2025-06-18`).
   - **Global-First + Optional Pin:** Without `--repo`, resolves repositories from optional `repo_path` (or `cwd`) via `.git`-bounded ancestor walk-up (never escaping an uninitialized git repo, never creating files, never reading outside `.rika/`). With `--repo <path>`, rejects `repo_path` arguments outside the pinned root.
-  - **Tool-Only Surface (`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`):** Exposes 5 read-only tools (`rika_status`, `rika_hot_context`, `rika_get_delta`, `rika_get_artifact`, `rika_get_worktree_diff` with paginated `offset`/`max_chars` slicing and untrusted-data framing) backed strictly by Layer 1 read-only SQLite + symlink-safe `.rika/` queries. MCP `resources/*` are intentionally omitted in v1.2.
+  - **Tool-Only Surface (`readOnlyHint: true`, `destructiveHint: false`, `idempotentHint: true`, `openWorldHint: false`):** Exposes 5 read-only tools (`rika_status`, `rika_hot_context`, `rika_get_delta`, `rika_get_artifact`, `rika_get_worktree_diff` with paginated `offset`/`max_chars` slicing and untrusted-data framing) backed strictly by Layer 1 read-only SQLite + symlink-safe `.rika/` queries. MCP `resources/*` are intentionally omitted in v1.x.
 - **Nested-Safe Recursion Guard (`RIKA_NESTED=1`):** Child adapter subprocesses (`agy`, `codex`, `claude`) receive `RIKA_NESTED=1` (stripped from bake-off verification commands). Rika CLI commands touching `.rika/`, spawning processes, or installing skills refuse execution (`exit 2`), while `rika mcp` performs a nested-safe empty handshake (`tools/list -> []`, returning `isError: true` on tool calls) so globally configured child turns do not crash at MCP startup.
 - **Bundled IDE `SKILL.md` (`rika skill`):** Packaged inside the wheel (`src/rika/skills/rika/SKILL.md`, verified with behavioral pressure scenarios) and surfaced via `rika skill` (`stdout` UTF-8 or `--install project|global --target agents|gemini|claude` / `--output`). Teaches IDE agents non-recursion, `.rika/` single-writer rules, untrusted-data handling, token-first MCP reads, and human checkpoints before `rika lock` and `rika bakeoff`.
 
@@ -98,8 +103,9 @@ Budgets are enforced deterministically in **Unicode characters** (`len(str)`, wi
   1. Prior turn finished with `status == 'OK'` (never resume after `TIMEOUT`, `ERROR`, `RATE_LIMITED`, or straggler kill),
   2. Elapsed time since `last_turn_at` is within `session_cache_ttl_sec` (default `270`s),
   3. `cwd` has not changed (never reuse discussion sessions in a bake-off worktree),
-  4. No `rika lock` / decision change (`decisions_rev` matches `rooms.decisions_rev`), and
-  5. `turn_count < max_session_turns` (default `6`).
+  4. No `rika lock` / decision change (`decisions_rev` matches `rooms.decisions_rev`),
+  5. `turn_count < max_session_turns` (default `6`), and
+  6. Configured `model` and `effort` match `agent_sessions.{model,effort}`.
   Otherwise Rika archives the session row (`is_active = 0`, `archived_at = now`) and starts a clean session seeded with current hot state. `rika critique --fresh` forces clean sessions to eliminate Round 1 self-anchoring.
 - **Watermark Semantics:** `agent_sessions.last_seen_seq` stores the highest `round_deltas.seq` already delivered to that active session, updated on every `OK` turn (both fresh and resumed). Resumed sessions inject only the latest `attempt_no` row per `round_no` among `round_deltas` rows with `seq > last_seen_seq`, preventing duplicate injection when a prior round was retried.
 
@@ -155,13 +161,14 @@ Read-only query connections open with `?mode=ro`, `PRAGMA busy_timeout=5000; PRA
 All timestamps are ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`). Write transactions use `BEGIN IMMEDIATE`.
 
 - `rooms (id TEXT PRIMARY KEY, name TEXT NOT NULL, phase TEXT NOT NULL, status TEXT NOT NULL, current_round INTEGER NOT NULL DEFAULT 0, decisions_rev INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)`
+  - Seeded by `rika init` with `id = 'default', name = 'default', phase = 'INIT', status = 'IDLE', current_round = 0, decisions_rev = 0`.
   - `phase`: `INIT | COUNCIL | CRITIQUE | LOCKED | BAKEOFF`
   - `status`: `IDLE | RUNNING | ERROR` (`ERROR` gates `bakeoff` and recovers cleanly via `council`, `critique`, `retry`, or `lock` once repository cleanliness issues are resolved)
-- `leases (room_id TEXT PRIMARY KEY REFERENCES rooms(id), lease_token TEXT NOT NULL, owner_pid INTEGER NOT NULL, owner_create_time REAL, command TEXT NOT NULL, acquired_at TEXT NOT NULL, heartbeat_at TEXT NOT NULL, expires_at TEXT NOT NULL)` — Atomic room mutex; long commands renew `heartbeat_at` / `expires_at` every 15s (60s TTL). Every mutating `BEGIN IMMEDIATE` SQLite write and atomic `.rika/` publish re-verifies `lease_token` matches the active row (fencing stale post-sleep processes). Stale leases with dead `owner_pid` (verified with `owner_create_time`, treating `STATUS_ZOMBIE` as dead and falling back to PID liveness if `create_time` is `None`) or expired `expires_at` are reclaimed on startup.
+- `leases (room_id TEXT PRIMARY KEY REFERENCES rooms(id), lease_token TEXT NOT NULL, owner_pid INTEGER NOT NULL, owner_create_time REAL, command TEXT NOT NULL, acquired_at TEXT NOT NULL, heartbeat_at TEXT NOT NULL, expires_at TEXT NOT NULL)` — Atomic domain mutex; long commands renew `heartbeat_at` / `expires_at` every 15s (60s TTL). Every mutating `BEGIN IMMEDIATE` SQLite write and atomic `.rika/` publish re-verifies `lease_token` matches the active row (fencing stale post-sleep processes). Stale leases with dead `owner_pid` (verified with `owner_create_time`, treating `STATUS_ZOMBIE` as dead and falling back to PID liveness if `create_time` is `None`) or expired `expires_at` are reclaimed on startup.
 - `active_processes (pid INTEGER PRIMARY KEY, pgid INTEGER, process_create_time REAL, executable TEXT NOT NULL, started_at TEXT NOT NULL, room_id TEXT NOT NULL REFERENCES rooms(id), round_no INTEGER, agent_name TEXT NOT NULL, command TEXT NOT NULL)` — Recorded before/at spawn for every adapter and `bakeoff` subprocess (`bootstrap_cmd`, `lint_cmd`, `test_cmd`). Startup reaps any row not owned by a live lease after verifying `pid != os.getpid()` and `process_create_time` (preventing PID-reuse kills; if `process_create_time` is `None`, falls back to PID liveness only).
-- `agent_health (room_id TEXT NOT NULL REFERENCES rooms(id), agent_name TEXT NOT NULL, status TEXT NOT NULL, cooldown_until TEXT, last_error TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (room_id, agent_name))`
-  - `status`: `READY | RATE_LIMITED | ERROR` (`TIMEOUT` maps to `status = ERROR`, `last_error = 'TIMEOUT'`). Decoupled from `agent_sessions` so cooldowns persist across TTL resets, `rika lock`, and `bakeoff`. Read-only paths project expired `cooldown_until` as `READY` in memory; physical row resets occur during lease-held write paths or `rika status --clear-cooldown <agent|all>`.
-- `agent_sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, room_id TEXT NOT NULL REFERENCES rooms(id), agent_name TEXT NOT NULL, cli_session_id TEXT, last_seen_seq INTEGER NOT NULL DEFAULT 0, turn_count INTEGER NOT NULL DEFAULT 0, decisions_rev INTEGER NOT NULL DEFAULT 0, cwd TEXT NOT NULL, last_turn_status TEXT, last_turn_at TEXT, is_active INTEGER NOT NULL DEFAULT 1, archived_at TEXT)` — Unique partial index on `(room_id, agent_name) WHERE is_active = 1`.
+- `agent_health (room_id TEXT NOT NULL REFERENCES rooms(id), agent_name TEXT NOT NULL, status TEXT NOT NULL, cooldown_until TEXT, last_error TEXT, reported_model TEXT, reported_for_model TEXT, reported_for_effort TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (room_id, agent_name))`
+  - `status`: `READY | RATE_LIMITED | ERROR` (`TIMEOUT` maps to `status = ERROR`, `last_error = 'TIMEOUT'`). `reported_model` persists the latest secret-redacted vendor-reported model alongside config provenance (`reported_for_model`, `reported_for_effort`): updated/cleared on `OK` turns, updated when an error/timeout/rate-limit turn emits a model or cleared when its provenance mismatches current config (otherwise preserved), and projected to `None` in read-only queries whenever `.rika/config.toml` changes. Decoupled from `agent_sessions` so cooldowns persist across TTL resets, `rika lock`, and `bakeoff`. Read-only paths project expired `cooldown_until` as `READY` in memory (and default missing columns to `None` on pre-v1.3 DBs); writable paths apply rollback-safe `ALTER TABLE` migrations (only setting migrated state post-`COMMIT`) and perform physical cooldown resets during lease-held writes or `rika status --clear-cooldown <agent|all>`.
+- `agent_sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, room_id TEXT NOT NULL REFERENCES rooms(id), agent_name TEXT NOT NULL, cli_session_id TEXT, last_seen_seq INTEGER NOT NULL DEFAULT 0, turn_count INTEGER NOT NULL DEFAULT 0, decisions_rev INTEGER NOT NULL DEFAULT 0, cwd TEXT NOT NULL, model TEXT, effort TEXT, last_turn_status TEXT, last_turn_at TEXT, is_active INTEGER NOT NULL DEFAULT 1, archived_at TEXT)` — Unique partial index on `(room_id, agent_name) WHERE is_active = 1`. Legacy `v0.1.0`/`v0.2.0` databases auto-migrate missing `model`/`effort` columns idempotently inside write transactions.
 - `rounds (id INTEGER PRIMARY KEY AUTOINCREMENT, room_id TEXT NOT NULL REFERENCES rooms(id), round_no INTEGER NOT NULL, attempt_no INTEGER NOT NULL DEFAULT 1, mode TEXT NOT NULL, status TEXT NOT NULL, quorum_required INTEGER NOT NULL, succeeded_count INTEGER NOT NULL DEFAULT 0, started_at TEXT NOT NULL, finished_at TEXT, UNIQUE (room_id, round_no))`
   - `mode`: `COUNCIL | CRITIQUE`
   - `status`: `RUNNING | PARTIAL_OK | COMPLETED | QUORUM_NOT_MET | FAILED` (rerunning `council` or `critique` after a `FAILED` round updates the existing `(room_id, round_no)` row with incremented `attempt_no`; `QUORUM_NOT_MET` requires `rika retry` rather than rerunning `council`/`critique`)
@@ -176,12 +183,13 @@ All timestamps are ISO-8601 UTC (`YYYY-MM-DDTHH:MM:SSZ`). Write transactions use
 
 ### Phase Transition Table & Startup Crash Recovery
 - **Allowed `rooms.phase` transitions:**
-  - `INIT -> COUNCIL` (`rika council` upon meeting quorum; stays `INIT` on `0`-success or `QUORUM_NOT_MET`)
-  - `COUNCIL -> CRITIQUE` (`rika critique`) or `COUNCIL -> LOCKED` (`rika lock`)
-  - `CRITIQUE -> CRITIQUE` (multi-round critique) or `CRITIQUE -> LOCKED` (`rika lock`)
-  - `LOCKED -> LOCKED` (`rika lock`), `LOCKED -> CRITIQUE` (re-open review), or `LOCKED -> BAKEOFF` (`rika bakeoff`)
+  - `INIT -> COUNCIL` (`rika council` or `rika retry` after Round 1 `QUORUM_NOT_MET` upon meeting quorum; stays `INIT` on `0`-success or `QUORUM_NOT_MET`)
+  - `COUNCIL -> CRITIQUE` (`rika critique`, or `rika retry` after Round 2 `QUORUM_NOT_MET`) or `COUNCIL -> LOCKED` (`rika lock`)
+  - `CRITIQUE -> CRITIQUE` (multi-round critique, or `rika retry` on `QUORUM_NOT_MET`) or `CRITIQUE -> LOCKED` (`rika lock`)
+  - `LOCKED -> LOCKED` (`rika lock`), `LOCKED -> CRITIQUE` (`rika critique`, or `rika retry` on `QUORUM_NOT_MET`), or `LOCKED -> BAKEOFF` (`rika bakeoff`)
   - `BAKEOFF -> LOCKED` (`rika lock [--supersedes]`) or `BAKEOFF -> BAKEOFF` (`rika bakeoff` / `rika clean`)
-- **Startup Crash Recovery:** On startup of mutating room commands, `rika ui`, and `rika status --clear-cooldown` (not read-only `rika status` or `rika mcp`), Rika checks `leases` for a live lease (`expires_at > now` and `owner_pid` alive with matching `owner_create_time`) and reaps any rows in `active_processes` not owned by a live lease (verifying `process_create_time` + `pid != os.getpid()`). If `leases` had no live owner and interrupted state exists (`RUNNING` round/room or `ACTIVE` worktrees), Rika marks any `RUNNING` rounds `PARTIAL_OK` (if `attempt_no > 1` and `round_deltas` contains `(room_id, round_no, 1)`) or `FAILED` (otherwise), marks interrupted `ACTIVE` worktrees `ERROR`, resets `rooms.status = 'IDLE'` (preserving `'ERROR'` until a recovery command passes cleanliness verification), and logs a `TURN_ERROR` event (`author = 'rika'`) before executing the new command.
+  - *(Note: `rika retry` on a `PARTIAL_OK` round preserves the current `phase`; `rika retry` is disallowed in `BAKEOFF` or when `phase == 'LOCKED'` and the latest round is `PARTIAL_OK`.)*
+- **Startup Crash Recovery:** On startup of mutating domain commands (`council`, `critique`, `retry`, `lock`, `bakeoff`, `clean`, UI agent config updates), `rika ui`, and `rika status --clear-cooldown` (not read-only `rika status` or `rika mcp`), Rika checks `leases` for a live lease (`expires_at > now` and `owner_pid` alive with matching `owner_create_time`) and reaps any rows in `active_processes` not owned by a live lease (verifying `process_create_time` + `pid != os.getpid()`). If `leases` had no live owner and interrupted state exists (`RUNNING` round/domain or `ACTIVE` worktrees), Rika marks any `RUNNING` rounds `PARTIAL_OK` (if `attempt_no > 1` and `round_deltas` contains `(room_id, round_no, 1)`) or `FAILED` (otherwise), marks interrupted `ACTIVE` worktrees `ERROR`, resets `rooms.status = 'IDLE'` (preserving `'ERROR'` until a recovery command passes cleanliness verification), and logs a `TURN_ERROR` event (`author = 'rika'`) before executing the new command.
 
 ---
 
@@ -195,6 +203,7 @@ straggler_grace_sec = 45
 default_cooldown_sec = 300
 session_cache_ttl_sec = 270
 max_session_turns = 6
+smoke_timeout_sec = 90
 
 [budgets]
 brief_max_chars = 2000
@@ -218,19 +227,25 @@ port = 0                          # 0 = ephemeral OS port
 adapter = "agy"
 enabled = true
 binary = ""                       # Optional explicit override; else PATH + platform discovery
+model = ""                        # Optional CLI model override (empty = CLI default)
+effort = ""                       # Optional thinking/reasoning effort override
 
 [agents.codex]
 adapter = "codex"
 enabled = true
 binary = ""                       # Optional explicit override; else PATH + platform discovery
+model = ""                        # Optional CLI model override (empty = CLI default)
+effort = ""                       # Optional thinking/reasoning effort override
 
 [agents.claude]
 adapter = "claude"
 enabled = true
 binary = ""                       # Optional explicit override; else PATH + platform discovery
+model = ""                        # Optional CLI model override (empty = CLI default)
+effort = ""                       # Optional thinking/reasoning effort override
 ```
 
-Binary discovery resolves explicit `binary` overrides first, then `shutil.which`, then adapter-specific platform fallback paths documented in [ADAPTER_NOTES.md](ADAPTER_NOTES.md). Configured agent names must match `^[A-Za-z0-9_-]+$` and must not equal `"rika"`. Editing `config.toml` mid-room takes effect on the next command (clamping effective quorum to `len(enabled_agents)` with a warning if enabled agents fall below `min_quorum`, or rejecting `0` enabled agents).
+Binary discovery resolves explicit `binary` overrides first, then `shutil.which`, then adapter-specific platform fallback paths documented in [ADAPTER_NOTES.md](ADAPTER_NOTES.md). Configured agent names must match `^[A-Za-z0-9_-]+$` and must not equal `"rika"`. Configured `model` overrides (when non-empty) must match `\A[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}\Z` without `".."` substrings (permitting provider-prefixed `/` IDs while blocking leading `/`, `\`, leading `-`, and whitespace), and `effort` overrides (when non-empty) are normalized to lowercase and validated against verified per-adapter enums (`agy`: `none|low|medium|high|xhigh|max`; `codex`: `none|minimal|low|medium|high|xhigh|max`; `claude`: `low|medium|high|xhigh|max`). Editing `config.toml` mid-domain takes effect on the next command (allowing individual agent toggles in config while clamping effective quorum to `len(enabled_agents)` with a warning if enabled agents fall below `min_quorum`, or rejecting `0` enabled agents at command execution).
 
 ---
 
@@ -254,14 +269,14 @@ Binary discovery resolves explicit `binary` overrides first, then `shutil.which`
 
 ### CLI Command Surface (v1.x)
 - `rika init` — Create `.rika/`, initialize `state.sqlite`, `config.toml`, `BRIEF.md`, `DECISIONS.md`, and update `.gitignore`.
-- `rika doctor [--smoke]` — Works before or after `rika init`; verifies `git` and configured CLI binaries, paths, versions, and local auth status (0-token by default; `--smoke` runs a minimal live read-only prompt check without mutating room state).
+- `rika doctor [--smoke] [--smoke-timeout SEC]` — Works before or after `rika init`; verifies `git` and configured CLI binaries, paths, versions, configured/detected models/efforts, and local auth status (0-token by default; `--smoke` runs a minimal live read-only prompt check bounded by `--smoke-timeout` or `room.smoke_timeout_sec`, default `90s`, without mutating domain state).
 - `rika council [task] [--allow-partial]` — Valid only in `INIT` before Round 1 completes (`current_round == 0`); seeds `BRIEF.md` if `[task]` is given, runs Round 1 blind read-only proposals, and compiles `r1_delta.md`.
 - `rika critique [--fresh] [--allow-partial]` — Runs Round `N` peer critique over `r<N-1>_delta.md` (adaptive session resume, `--fresh`, or Cold Critic) and compiles `r<N>_delta.md`.
 - `rika retry [--force]` — Retries incomplete agents in the latest round (advancing `current_round` / `phase` if a `QUORUM_NOT_MET` round reaches quorum).
 - `rika lock [--title ... --body ... | --edit] [--supersedes ID]` — Commits ruling to SQLite `decisions`, re-renders `DECISIONS.md`, advances phase, and archives active `agent_sessions`.
 - `rika bakeoff [spec] [--allow-dirty]` — Runs out-of-tree parallel implementations over `BRIEF.md` + locked `DECISIONS.md` (+ optional literal `[spec]` addendum), verifies diffs/checks, and reports results.
 - `rika clean [--all]` — Prunes bake-off worktrees, `rika/*` branches, and expired (`>24h`) staging logs (`--all` prunes all staging logs).
-- `rika status [--clear-cooldown <agent|all>]` — Displays room phase, round state, per-agent health/cooldowns/turns, and active worktrees (read-only by default; `--clear-cooldown` reconciles & resets cooldowns).
+- `rika status [--clear-cooldown <agent|all>]` — Displays domain phase, round state, per-agent health/model/effort/cooldowns/turns, and active worktrees (read-only by default; `--clear-cooldown` reconciles & resets cooldowns).
 - `rika ui [--port <port>]` — Launches authenticated `127.0.0.1` web UI and prints the one-time login URL.
 - `rika mcp [--repo <path>] [--print-config]` — Runs the strictly read-only tool-only `stdio` MCP server (or prints IDE MCP JSON configuration).
 - `rika skill [--install project|global] [--target agents|gemini|claude] [--output <path>] [--force]` — Prints or installs the bundled `SKILL.md` for IDE coding agents.
@@ -271,14 +286,17 @@ Binary discovery resolves explicit `binary` overrides first, then `shutil.which`
 ## 8. CLI Adapter Contract & Process Lifecycle
 
 ```python
-AdapterHealth(agent_name: str, found: bool, binary_path: str | None, version: str | None, authenticated: bool | None, detail: str, smoke_ok: bool | None = None)
+AdapterHealth(agent_name: str, found: bool, binary_path: str | None, version: str | None, authenticated: bool | None, detail: str, smoke_ok: bool | None = None, configured_model: str | None = None, configured_effort: str | None = None, detected_default_model: str | None = None)
+ModelOption(id: str, label: str)
+AgentDiscoveryResult(agent_name: str, adapter: str, available: bool, default_model: str | None = None, models: list[ModelOption] = Field(default_factory=list), detail: str = "")
 StreamEvent(agent_name: str, kind: Literal["stdout", "stderr", "status", "tool"], text: str, timestamp: str)  # ISO-8601 UTC
-TurnResult(status: Literal["OK", "RATE_LIMITED", "TIMEOUT", "ERROR"], cli_session_id: str | None, artifact_path: str | None, exit_code: int | None, stderr_snippet: str, cooldown_sec: int | None, duration_ms: int)
+TurnResult(status: Literal["OK", "RATE_LIMITED", "TIMEOUT", "ERROR"], cli_session_id: str | None, artifact_path: str | None, exit_code: int | None, stderr_snippet: str, cooldown_sec: int | None, duration_ms: int, reported_model: str | None = None)
 # artifact_path: caller staging file path in READ_ONLY (later published to .rika/artifacts/r<N>_<agent>.md), or None in WORKTREE_WRITE
 ```
 
 Every adapter implements:
-- `async check_health(smoke: bool = False) -> AdapterHealth`
+- `async check_health(smoke: bool = False, smoke_timeout_sec: int = 90) -> AdapterHealth`
+- `async discover_models() -> AgentDiscoveryResult`
 - `async run_turn(prompt: str, cwd: Path, staging_dir: Path, stream_log_path: Path, mode: Literal["READ_ONLY", "WORKTREE_WRITE"], session_id: str | None = None, timeout_sec: int = 300, env: dict[str, str] | None = None, on_event: Callable[[StreamEvent], None] | None = None, on_spawn: Callable[[int, int | None, float | None], None] | None = None) -> TurnResult` (writing redacted `READ_ONLY` responses into caller-supplied `staging_dir`)
 
 **Hard Process Requirements:**
@@ -286,7 +304,7 @@ Every adapter implements:
 2. **`stdin` Prompt Delivery:** Pass all prompts via `stdin` to avoid OS command-line length limits.
 3. **Process-Tree Kill & Startup Reaping:** On Windows, assign each subprocess to a Win32 Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` with `bInheritHandle=False`, plus `taskkill /T /F` fallback); on POSIX, start with `start_new_session=True` and terminate via `os.killpg(stored_pgid, ...)` using the persisted `active_processes.pgid` (`SIGTERM`, 3s grace, `SIGKILL`). Record every spawned PID/PGID and `process_create_time` in `active_processes` and reap unowned orphans on startup.
 4. **Rate-Limit Detection:** Inspect both structured `stdout` error payloads and `stderr` (plus exit codes) against adapter-specific patterns, extracting vendor reset/retry durations when present.
-5. **Nested Recursion Guard (`RIKA_NESTED=1`):** Every adapter turn (`READ_ONLY`, `WORKTREE_WRITE`, and `doctor --smoke`) injects `RIKA_NESTED=1` into the child subprocess environment (stripped from bake-off `bootstrap_cmd`/`lint_cmd`/`test_cmd`). CLI commands touching `.rika/`, spawning processes, or installing skills refuse execution (`exit 2`), while `rika mcp` serves a nested-safe empty handshake (`tools/list -> []`, returning `isError: true` on tool calls).
+5. **Nested Recursion Guard (`RIKA_NESTED=1`):** Every adapter subprocess (`READ_ONLY`, `WORKTREE_WRITE`, `doctor --smoke`, `discover_models`, and `--version`/auth checks via `_run_probe`) injects `RIKA_NESTED=1` into the child subprocess environment (merged with `os.environ`; stripped from bake-off `bootstrap_cmd`/`lint_cmd`/`test_cmd`). CLI commands touching `.rika/`, spawning processes, or installing skills refuse execution (`exit 2`), while `rika mcp` serves a nested-safe empty handshake (`tools/list -> []`, returning `isError: true` on tool calls).
 
 ---
 
