@@ -2010,3 +2010,19 @@ print(json.dumps({{"type": "turn.completed"}}), flush=True)
         assert row is not None and row["is_active"] == 0 and row["archived_at"] is not None
 
 
+def test_run_council_rejects_placeholder_brief_md_and_placeholder_task(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _setup_cache_env(tmp_path, monkeypatch)
+    _patch_fake_binaries(monkeypatch, {})
+    repo = tmp_path / "repo"
+    init_blackboard(repo)
+
+    with pytest.raises(OrchestrationError, match="placeholder"):
+        run_council(repo)
+
+    for bad_task in ("   \n", "\ufeff# Brief\n\n", "## brief:"):
+        with pytest.raises(OrchestrationError, match="placeholder"):
+            run_council(repo, task=bad_task)
+
+

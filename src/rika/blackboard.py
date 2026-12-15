@@ -14,7 +14,15 @@ from rika.db import Database
 from rika.fs_safety import atomic_write_text
 
 REQUIRED_GITIGNORE_ENTRIES: tuple[str, ...] = (".rika/", ".worktrees/", "*.sqlite*")
+STARTER_BRIEF = "# Brief\n\n"
+_PLACEHOLDER_BRIEF_RE = re.compile(r"#+\s*brief\s*:?", re.IGNORECASE)
 _ARTIFACT_NAME_RE = re.compile(r"^r(\d+)_(.+)\.md$")
+
+
+def is_placeholder_brief(text: str) -> bool:
+    """Return True if `text` is blank or only the starter `# Brief` placeholder."""
+    cleaned = text.strip().strip("\ufeff").strip()
+    return not cleaned or _PLACEHOLDER_BRIEF_RE.fullmatch(cleaned) is not None
 
 _PEM_PRIVATE_KEY_BEGIN_RE = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----")
 _PEM_PRIVATE_KEY_END_RE = re.compile(r"-----END [A-Z0-9 ]*PRIVATE KEY-----")
@@ -75,6 +83,11 @@ def _default_cache_root() -> Path:
         return Path(base) if base else Path.home() / "AppData" / "Local"
     base = os.environ.get("XDG_CACHE_HOME")
     return Path(base) if base else Path.home() / ".cache"
+
+
+def get_model_cache_path() -> Path:
+    """Return the user-level model discovery cache file path."""
+    return _default_cache_root() / "rika" / "model_cache.json"
 
 
 def get_staging_root(repo_root: Path) -> Path:
@@ -309,7 +322,7 @@ def init_blackboard(repo_root: Path) -> Path:
 
     brief_path = rika_dir / "BRIEF.md"
     if not brief_path.exists():
-        atomic_write_text(brief_path, "# Brief\n\n")
+        atomic_write_text(brief_path, STARTER_BRIEF)
 
     decisions_path = rika_dir / "DECISIONS.md"
     if not decisions_path.exists():

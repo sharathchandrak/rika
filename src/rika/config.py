@@ -23,11 +23,24 @@ SUPPORTED_EFFORTS_BY_ADAPTER: dict[str, tuple[str, ...]] = {
     "codex": ("none", "minimal", "low", "medium", "high", "xhigh", "max"),
     "claude": ("low", "medium", "high", "xhigh", "max"),
 }
+_AGY_SUFFIX_RE = re.compile(r"^(.+)-(none|low|medium|high|xhigh|max)$", re.IGNORECASE)
 
 
 def get_supported_efforts(adapter: str) -> tuple[str, ...]:
     """Return supported reasoning-effort levels for the given adapter name."""
     return SUPPORTED_EFFORTS_BY_ADAPTER.get(adapter.strip().lower(), ())
+
+
+def extract_agy_model_effort_suffix(model: str) -> tuple[str, str] | None:
+    """Extract `(base_id, tier)` when `model` ends with an `agy` effort suffix."""
+    stripped = model.strip()
+    match = _AGY_SUFFIX_RE.match(stripped)
+    if match is None:
+        return None
+    base_id = match.group(1)
+    if not base_id.strip("-"):
+        return None
+    return (base_id, match.group(2).lower())
 
 
 _CODEX_EXT_RE = re.compile(r"^openai\.chatgpt-(\d+(?:\.\d+)*)(?:-|$)")

@@ -76,6 +76,7 @@ class ModelOption(BaseModel):
 
     id: str
     label: str
+    supported_efforts: list[str] | None = None
 
 
 class AgentDiscoveryResult(BaseModel):

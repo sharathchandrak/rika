@@ -364,3 +364,22 @@ def test_project_decisions_md_matches_render_without_writing_archive(
     rendered = render_decisions_md(decisions, max_chars=900, archive_path=archive_path)
     assert projected == rendered
 
+
+def test_starter_brief_placeholder_detection_and_model_cache_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rika.blackboard import STARTER_BRIEF, get_model_cache_path, is_placeholder_brief
+
+    assert STARTER_BRIEF == "# Brief\n\n"
+    for stub in ("", "   \n", "\ufeff# Brief\n\n", "  \ufeff# Brief\n", "## brief:", "# BRIEF   \r\n", "#Brief"):
+        assert is_placeholder_brief(stub) is True
+    for real_brief in ("# Brief\nAdd caching.", "# Task Brief\nBuild UI", "Design auth"):
+        assert is_placeholder_brief(real_brief) is False
+
+    cache_dir = tmp_path / "cache_root"
+    if sys.platform == "win32":
+        monkeypatch.setenv("LOCALAPPDATA", str(cache_dir))
+    else:
+        monkeypatch.setenv("XDG_CACHE_HOME", str(cache_dir))
+    assert get_model_cache_path() == cache_dir / "rika" / "model_cache.json"
+

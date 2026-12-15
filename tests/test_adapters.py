@@ -1250,3 +1250,88 @@ def test_run_probe_and_smoke_ignore_tempdir_cleanup_errors(
         ("rika_probe_", True),
         ("rika_smoke_agy_", True),
     ]
+
+
+def test_agy_family_collapsing_noise_filter_and_codex_claude_supported_efforts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_agy = _write_fake_cli(
+        tmp_path,
+        "agy",
+        "import sys\n"
+        "sys.stderr.write('Fetching available models...\\r\\nFetching available models…\\n')\n"
+        "for row in [\n"
+        "    'gemini-4-hydrogen\\tGemini 4 Hydrogen',\n"
+        "    'gemini-4-hydrogen-low\\tGemini 4 Hydrogen (Low)',\n"
+        "    'gemini-4-hydrogen-high\\tGemini 4 Hydrogen (High)',\n"
+        "    'gemini-4-neon-low\\tGemini 4 Neon (Low)',\n"
+        "    'gemini-4-neon-xhigh\\tGemini 4 Neon (XHigh)',\n"
+        "    'gemini-4-neon-medium\\tGemini 4 Neon (Medium)',\n"
+        "    'gemini-4-neon\\tGemini 4 Neon',\n"
+        "    'gemini-pro-orchestrator\\tOrchestrator (Default)',\n"
+        "    'gemini-pro-orchestrator-neon\\tOrchestrator (Neon)',\n"
+        "    'custom-model-v1\\tCustom Model V1',\n"
+        "    'gemini-4-carbon-low\\tUnlabeled Carbon Low',\n"
+        "]:\n"
+        "    print(row)\n"
+        "sys.exit(0)\n",
+    )
+    fake_codex = _write_fake_cli(
+        tmp_path,
+        "codex",
+        "import json, sys\n"
+        "if sys.argv[1:] == ['doctor', '--json']:\n"
+        "    print(json.dumps({'checks': {'config.load': {'details': {'model': 'gpt-6.3-astra'}}}}))\n"
+        "sys.exit(0)\n",
+    )
+    fake_claude = _write_fake_cli(tmp_path, "claude", "import sys; sys.exit(0)\n")
+    _patch_fake_binary(monkeypatch, {"agy": fake_agy, "codex": fake_codex, "claude": fake_claude})
+
+    agy_res = asyncio.run(AgyAdapter("agy", AgentProfileConfig(adapter="agy")).discover_models())
+    assert agy_res.available is True
+    assert agy_res.detail == ""
+    by_id = {m.id: m for m in agy_res.models}
+    assert list(by_id) == [
+        "gemini-4-hydrogen",
+        "gemini-4-neon",
+        "gemini-pro-orchestrator",
+        "gemini-pro-orchestrator-neon",
+        "custom-model-v1",
+        "gemini-4-carbon-low",
+    ]
+    assert by_id["gemini-4-hydrogen"].label == "Gemini 4 Hydrogen"
+    assert by_id["gemini-4-hydrogen"].supported_efforts == ["low", "high"]
+    assert by_id["gemini-4-neon"].label == "Gemini 4 Neon"
+    assert by_id["gemini-4-neon"].supported_efforts == ["low", "medium", "xhigh"]
+    assert by_id["gemini-pro-orchestrator"].supported_efforts == []
+    assert by_id["gemini-pro-orchestrator-neon"].supported_efforts == []
+    assert by_id["custom-model-v1"].supported_efforts is None
+    assert by_id["gemini-4-carbon-low"].supported_efforts is None
+
+    codex_res = asyncio.run(CodexAdapter("codex", AgentProfileConfig(adapter="codex")).discover_models())
+    assert codex_res.models[0].supported_efforts == [
+        "none", "minimal", "low", "medium", "high", "xhigh", "max"
+    ]
+    claude_res = asyncio.run(ClaudeAdapter("claude", AgentProfileConfig(adapter="claude")).discover_models())
+    assert all(m.supported_efforts == ["low", "medium", "high", "xhigh", "max"] for m in claude_res.models)
+
+    # Non-benign stderr on exit-0 is preserved (with benign lines stripped) and redacted/bounded.
+    fake_agy_warn = _write_fake_cli(
+        tmp_path,
+        "agy_warn",
+        "import sys\n"
+        "sys.stderr.write('Fetching available models...\\rReal warning sk-leaktoken1234\\rFetching available models\\n')\n"
+        "print('gemini-4-hydrogen-low\\t(Low)')\n"
+        "print('gemini-4-hydrogen-low\\tDup (Low)')\n"
+        "print('orch-alias\\tMy Orchestrator Mode')\n"
+        "sys.exit(0)\n",
+    )
+    _patch_fake_binary(monkeypatch, {"agy": fake_agy_warn})
+    warn_res = asyncio.run(AgyAdapter("agy", AgentProfileConfig(adapter="agy")).discover_models())
+    assert warn_res.available is True
+    assert warn_res.detail == "Real warning [REDACTED]"
+    assert warn_res.models[0].id == "gemini-4-hydrogen"
+    assert warn_res.models[0].label == "gemini-4-hydrogen"
+    assert warn_res.models[0].supported_efforts == ["low"]
+    assert warn_res.models[1].id == "orch-alias"
+    assert warn_res.models[1].supported_efforts == []

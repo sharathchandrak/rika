@@ -14,6 +14,7 @@ from rika.adapters.base import (
     TurnOutputParser,
 )
 from rika.blackboard import redact_secrets
+from rika.config import get_supported_efforts
 from rika.proc import RunOutput
 
 
@@ -181,14 +182,27 @@ class ClaudeAdapter(CliAdapterBase):
         self, prefix: list[str]
     ) -> AgentDiscoveryResult:
         del prefix
+        supported_efforts = list(get_supported_efforts("claude"))
         return AgentDiscoveryResult(
             agent_name=self.agent_name,
             adapter=self.profile.adapter,
             available=True,
             models=[
-                ModelOption(id="sonnet", label="sonnet (Claude alias)"),
-                ModelOption(id="opus", label="opus (Claude alias)"),
-                ModelOption(id="fable", label="fable (Claude alias)"),
+                ModelOption(
+                    id="sonnet",
+                    label="sonnet (Claude alias)",
+                    supported_efforts=list(supported_efforts),
+                ),
+                ModelOption(
+                    id="opus",
+                    label="opus (Claude alias)",
+                    supported_efforts=list(supported_efforts),
+                ),
+                ModelOption(
+                    id="fable",
+                    label="fable (Claude alias)",
+                    supported_efforts=list(supported_efforts),
+                ),
             ],
         )
 

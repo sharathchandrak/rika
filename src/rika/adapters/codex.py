@@ -15,6 +15,7 @@ from rika.adapters.base import (
     _validate_discovered_model_id,
 )
 from rika.blackboard import redact_secrets
+from rika.config import get_supported_efforts
 from rika.proc import RunOutput
 
 
@@ -223,8 +224,15 @@ class CodexAdapter(CliAdapterBase):
         self, prefix: list[str]
     ) -> AgentDiscoveryResult:
         available, default_model, detail = await self._probe_codex_default_model(prefix)
+        supported_efforts = list(get_supported_efforts("codex"))
         models = (
-            [ModelOption(id=default_model, label=f"{default_model} (CLI default)")]
+            [
+                ModelOption(
+                    id=default_model,
+                    label=f"{default_model} (CLI default)",
+                    supported_efforts=supported_efforts,
+                )
+            ]
             if default_model
             else []
         )

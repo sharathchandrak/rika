@@ -345,3 +345,17 @@ def test_save_config_rejects_dangling_symlink_and_symlink_dir(tmp_path: Path) ->
     os.symlink(dangling_dir, sym_dir, target_is_directory=True)
     with pytest.raises(SymlinkEscapeError):
         save_config(sym_dir, RikaConfig())
+
+
+def test_extract_agy_model_effort_suffix_parses_known_tiers() -> None:
+    from rika.config import extract_agy_model_effort_suffix
+
+    assert extract_agy_model_effort_suffix("gemini-4-neon-XHIGH") == ("gemini-4-neon", "xhigh")
+    assert extract_agy_model_effort_suffix("gemini-4-carbon-low") == ("gemini-4-carbon", "low")
+    assert extract_agy_model_effort_suffix("gemini-pro-orchestrator-neon") is None
+    assert extract_agy_model_effort_suffix("-low") is None
+    assert extract_agy_model_effort_suffix("--low") is None
+    assert extract_agy_model_effort_suffix("") is None
+    assert extract_agy_model_effort_suffix("  gemini-4-neon-medium  ") == ("gemini-4-neon", "medium")
+    assert extract_agy_model_effort_suffix("gemini-4-neon-none") == ("gemini-4-neon", "none")
+    assert extract_agy_model_effort_suffix("gemini-4-neon-max") == ("gemini-4-neon", "max")

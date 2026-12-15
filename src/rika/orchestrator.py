@@ -23,6 +23,7 @@ from rika.blackboard import (
     atomic_write_text,
     collect_round_manifest_entries,
     get_staging_root,
+    is_placeholder_brief,
     redact_secrets,
     render_manifest_md,
 )
@@ -175,9 +176,13 @@ def _prepare_council_plan(
         attempt_no = 1
 
     brief_path = rika_dir / "BRIEF.md"
+    placeholder_error = (
+        "Task brief must not be empty or placeholder '# Brief'. "
+        "Use '--task' or edit .rika/BRIEF.md."
+    )
     if task is not None:
-        if not task.strip():
-            raise OrchestrationError("Task brief must not be empty.")
+        if is_placeholder_brief(task):
+            raise OrchestrationError(placeholder_error)
         if len(task) > cfg.budgets.brief_max_chars:
             raise OrchestrationError(
                 f"Task brief exceeds budgets.brief_max_chars "
@@ -198,10 +203,8 @@ def _prepare_council_plan(
             ) from exc
         except QueryError as exc:
             raise OrchestrationError(str(exc)) from exc
-        if not brief_md.strip():
-            raise OrchestrationError(
-                "Task brief in .rika/BRIEF.md is empty; pass a task to 'rika council'."
-            )
+        if is_placeholder_brief(brief_md):
+            raise OrchestrationError(placeholder_error)
         if len(brief_md) > cfg.budgets.brief_max_chars:
             raise OrchestrationError(
                 f"BRIEF.md exceeds budgets.brief_max_chars "

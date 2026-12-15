@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import re
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
@@ -15,7 +17,87 @@ from rika.adapters.base import (
     _validate_discovered_model_id,
 )
 from rika.blackboard import redact_secrets
+from rika.config import extract_agy_model_effort_suffix
 from rika.proc import RunOutput
+
+_AGY_EFFORT_ORDER: tuple[str, ...] = ("none", "low", "medium", "high", "xhigh", "max")
+_BENIGN_DISCOVERY_STDERR_RE = re.compile(
+    r"^fetching available models(?:\.{1,3}|…)?$", re.IGNORECASE
+)
+
+
+@dataclass(slots=True)
+class _AgyFamilyEntry:
+    label: str
+    tiers: set[str]
+
+
+def _filter_agy_discovery_stderr(stderr: str) -> str:
+    """Strip benign progress lines across CR/LF boundaries, then redact and bound."""
+    kept: list[str] = []
+    for raw_line in re.split(r"[\r\n]+", stderr):
+        stripped = raw_line.strip()
+        if not stripped or _BENIGN_DISCOVERY_STDERR_RE.match(stripped):
+            continue
+        kept.append(stripped)
+    if not kept:
+        return ""
+    return redact_secrets("\n".join(kept))[:200]
+
+
+def _parse_agy_model_rows(stdout: str) -> list[ModelOption]:
+    """Parse `agy models` stdout, collapsing suffixed effort variants into families."""
+    families_by_id: dict[str, _AgyFamilyEntry] = {}
+    for line in stdout.splitlines():
+        if not line.strip() or "\t" not in line:
+            continue
+        raw_id, _, raw_label = line.partition("\t")
+        model_id = _validate_discovered_model_id(raw_id)
+        if model_id is None:
+            continue
+
+        stripped_label = raw_label.strip()
+        target_id = model_id
+        collapsed_tier: str | None = None
+        candidate_label = stripped_label
+
+        suffix = extract_agy_model_effort_suffix(model_id)
+        if suffix is not None:
+            raw_base_id, tier = suffix
+            tier_tag = f"({tier})"
+            if stripped_label.lower().endswith(tier_tag):
+                base_id = _validate_discovered_model_id(raw_base_id)
+                if base_id is not None:
+                    target_id = base_id
+                    collapsed_tier = tier
+                    candidate_label = stripped_label[: -len(tier_tag)].strip()
+
+        entry = families_by_id.get(target_id)
+        if entry is None:
+            label = redact_secrets(candidate_label)[:200] or target_id
+            tiers = {collapsed_tier} if collapsed_tier is not None else set()
+            families_by_id[target_id] = _AgyFamilyEntry(label=label, tiers=tiers)
+        elif collapsed_tier is not None:
+            entry.tiers.add(collapsed_tier)
+
+    models: list[ModelOption] = []
+    for model_id, entry in families_by_id.items():
+        if entry.tiers:
+            supported_efforts: list[str] | None = [
+                tier for tier in _AGY_EFFORT_ORDER if tier in entry.tiers
+            ]
+        elif "orchestrator" in model_id.lower() or "orchestrator" in entry.label.lower():
+            supported_efforts = []
+        else:
+            supported_efforts = None
+        models.append(
+            ModelOption(
+                id=model_id,
+                label=entry.label,
+                supported_efforts=supported_efforts,
+            )
+        )
+    return models
 
 
 class _AgyTurnParser:
@@ -211,20 +293,8 @@ class AgyAdapter(CliAdapterBase):
                 detail=redact_secrets(detail_src)[:200],
             )
 
-        models: list[ModelOption] = []
-        seen: set[str] = set()
-        for line in out.stdout.splitlines():
-            if not line.strip() or "\t" not in line:
-                continue
-            raw_id, _, raw_label = line.partition("\t")
-            model_id = _validate_discovered_model_id(raw_id)
-            if model_id is None or model_id in seen:
-                continue
-            seen.add(model_id)
-            label = redact_secrets(raw_label.strip())[:200] or model_id
-            models.append(ModelOption(id=model_id, label=label))
-
-        detail = redact_secrets(out.stderr.strip())[:200] if out.stderr.strip() else ""
+        models = _parse_agy_model_rows(out.stdout)
+        detail = _filter_agy_discovery_stderr(out.stderr)
         return AgentDiscoveryResult(
             agent_name=self.agent_name,
             adapter=self.profile.adapter,
