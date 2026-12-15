@@ -8,8 +8,10 @@ import shutil
 import signal
 import socket
 import sqlite3
+import sys
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +26,17 @@ from rika.db import Database, LeaseError, ReadOnlyDatabase
 from rika.lock import run_lock
 from rika.orchestrator import RoundRunSummary
 from rika.proc import get_process_create_time
+
+
+@pytest.fixture(autouse=True)
+def _isolate_ui_cache_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> Path:
+    cache_root = tmp_path / "_rika_cache"
+    cache_root.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("LOCALAPPDATA", str(cache_root))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_root))
+    return cache_root
 
 
 def _setup_cache_env(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
@@ -1947,6 +1960,651 @@ def test_unified_error_mapping_precedence() -> None:
     assert _error_message_for_exception(KeyError("Unknown agent 'x'")) == "Unknown agent 'x'"
     assert _error_message_for_exception(KeyError("a", "b")) == "('a', 'b')"
     assert _error_message_for_exception(ValueError("plain")) == "plain"
+
+
+def test_council_endpoint_rejects_empty_body_on_starter_brief(tmp_path: Path) -> None:
+    from rika.ui_server import create_ui_app
+
+    repo = tmp_path / "repo"
+    init_blackboard(repo)
+    assert (repo / ".rika" / "BRIEF.md").read_text(encoding="utf-8") == "# Brief\n\n"
+
+    app, _, bearer_token = create_ui_app(repo, bound_port=43223)
+    resp = _asgi_request(
+        app,
+        "POST",
+        "/api/council",
+        base_url="http://127.0.0.1:43223",
+        headers={"Authorization": f"Bearer {bearer_token}"},
+        content=b"",
+    )
+    assert resp.status_code == 400
+    assert "placeholder" in resp.json()["error"].lower()
+    _assert_security_headers(resp.headers)
+
+
+def test_discover_models_disk_cache_survives_restart_and_ttl_caps_swr(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rika.adapters.base as adapter_base
+    import rika.settings as settings
+    from rika.adapters import AgentDiscoveryResult, ModelOption
+    from rika.blackboard import get_model_cache_path
+    from rika.ui_server import create_ui_app
+
+    repo = tmp_path / "repo"
+    init_blackboard(repo)
+    fake_agy = tmp_path / "agy_bin.py"
+    fake_agy.write_text("# v1\n", encoding="utf-8")
+    monkeypatch.setattr(
+        adapter_base,
+        "resolve_binary",
+        lambda p: [sys.executable, str(fake_agy)] if p.adapter == "agy" else None,
+    )
+
+    probe_calls = 0
+    probed_default = "gemini-4-neon"
+
+    class _CountingAgy:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        async def discover_models(self) -> AgentDiscoveryResult:
+            nonlocal probe_calls
+            probe_calls += 1
+            return AgentDiscoveryResult(
+                agent_name=self.name,
+                adapter="agy",
+                available=True,
+                default_model=probed_default,
+                models=[
+                    ModelOption(
+                        id="gemini-4-neon",
+                        label="Gemini 4 Neon",
+                        supported_efforts=["low", "high"],
+                    )
+                ],
+                detail="ok",
+            )
+
+    orig_get_adapter = settings.get_adapter
+    monkeypatch.setattr(
+        settings,
+        "get_adapter",
+        lambda name, prof, default_cooldown_sec=300: (
+            _CountingAgy(name)
+            if prof.adapter == "agy"
+            else orig_get_adapter(name, prof, default_cooldown_sec=default_cooldown_sec)
+        ),
+    )
+
+    base_url = "http://127.0.0.1:43224"
+
+    # 1) App 1 populates disk model_cache.json via refresh=True.
+    app1, _, bearer1 = create_ui_app(repo, bound_port=43224)
+    hdr1 = {"Authorization": f"Bearer {bearer1}"}
+    r1 = _asgi_request(
+        app1,
+        "POST",
+        "/api/models/discover",
+        base_url=base_url,
+        headers=hdr1,
+        json_body={"refresh": True},
+    )
+    assert r1.status_code == 200
+    assert r1.json()["cached"] is False
+    assert r1.json()["stale"] is False
+    assert r1.json()["agents"]["agy"]["default_model"] == "gemini-4-neon"
+    assert probe_calls == 1
+    cache_file = get_model_cache_path()
+    assert cache_file.is_file()
+
+    # 2) App 2 (brand-new instance, fresh probe counter) hits disk on cache_only=True with 0 probes.
+    probe_calls = 0
+    app2, _, bearer2 = create_ui_app(repo, bound_port=43224)
+    hdr2 = {"Authorization": f"Bearer {bearer2}"}
+    r2 = _asgi_request(
+        app2,
+        "POST",
+        "/api/models/discover",
+        base_url=base_url,
+        headers=hdr2,
+        json_body={"cache_only": True},
+    )
+    assert r2.status_code == 200
+    assert r2.json()["cached"] is True
+    assert r2.json()["stale"] is False
+    assert r2.json()["agents"]["agy"]["default_model"] == "gemini-4-neon"
+    assert probe_calls == 0
+
+    # 3) App 3 (brand-new instance) hits disk on refresh=False with 0 probes.
+    app3, _, bearer3 = create_ui_app(repo, bound_port=43224)
+    hdr3 = {"Authorization": f"Bearer {bearer3}"}
+    r3 = _asgi_request(
+        app3,
+        "POST",
+        "/api/models/discover",
+        base_url=base_url,
+        headers=hdr3,
+        json_body={"refresh": False},
+    )
+    assert r3.status_code == 200
+    assert r3.json()["cached"] is True
+    assert r3.json()["stale"] is False
+    assert r3.json()["agents"]["agy"]["default_model"] == "gemini-4-neon"
+    assert probe_calls == 0
+
+    # 4) Disk-promoted TTL is capped by remaining disk TTL (not extended to full _MODEL_CACHE_TTL_SEC).
+    monkeypatch.setattr(settings, "_MODEL_CACHE_TTL_SEC", 10)
+    entry_key = settings.compute_binary_cache_key("agy", [sys.executable, str(fake_agy)])
+    raw_doc = json.loads(cache_file.read_text(encoding="utf-8"))
+    raw_doc["entries"][entry_key]["discovered_at"] = (
+        datetime.now(timezone.utc) - timedelta(seconds=7)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cache_file.write_text(json.dumps(raw_doc), encoding="utf-8")
+
+    mono_offset = 0.0
+    orig_monotonic = time.monotonic
+    monkeypatch.setattr(time, "monotonic", lambda: orig_monotonic() + mono_offset)
+
+    disk_read_calls = 0
+    orig_read_cached = settings.read_cached_domain_models
+
+    def _spy_read_cached(repo_root: Path) -> Any:
+        nonlocal disk_read_calls
+        disk_read_calls += 1
+        return orig_read_cached(repo_root)
+
+    monkeypatch.setattr(settings, "read_cached_domain_models", _spy_read_cached)
+
+    app4, _, bearer4 = create_ui_app(repo, bound_port=43224)
+    hdr4 = {"Authorization": f"Bearer {bearer4}"}
+    promote_resp = _asgi_request(
+        app4,
+        "POST",
+        "/api/models/discover",
+        base_url=base_url,
+        headers=hdr4,
+        json_body={"cache_only": True},
+    )
+    assert promote_resp.status_code == 200
+    assert promote_resp.json()["cached"] is True
+    assert promote_resp.json()["stale"] is False
+    assert disk_read_calls == 1
+    assert probe_calls == 0
+
+    # While within remaining ~3s TTL, refresh=False hits in-memory cache without touching disk or probing.
+    warm_mem = _asgi_request(
+        app4,
+        "POST",
+        "/api/models/discover",
+        base_url=base_url,
+        headers=hdr4,
+        json_body={"refresh": False},
+    )
+    assert warm_mem.status_code == 200
+    assert warm_mem.json()["cached"] is True
+    assert warm_mem.json()["stale"] is False
+    assert disk_read_calls == 1
+    assert probe_calls == 0
+
+    # Advance monotonic clock past ~3s remaining disk TTL (but < 10s full TTL) and mark disk expired.
+    mono_offset = 4.5
+    raw_doc["entries"][entry_key]["discovered_at"] = (
+        datetime.now(timezone.utc) - timedelta(seconds=20)
+    ).strftime("%Y-%m-%dT%H:%M:%SZ")
+    cache_file.write_text(json.dumps(raw_doc), encoding="utf-8")
+
+    after_rem_ttl = _asgi_request(
+        app4,
+        "POST",
+        "/api/models/discover",
+        base_url=base_url,
+        headers=hdr4,
+        json_body={"cache_only": True},
+    )
+    assert after_rem_ttl.status_code == 200
+    assert after_rem_ttl.json()["cached"] is True
+    assert after_rem_ttl.json()["stale"] is True
+    assert disk_read_calls == 2
+    assert probe_calls == 0
+
+    # Stale disk entry triggers live probe on refresh=False.
+    revalidated = _asgi_request(
+        app4,
+        "POST",
+        "/api/models/discover",
+        base_url=base_url,
+        headers=hdr4,
+        json_body={"refresh": False},
+    )
+    assert revalidated.status_code == 200
+    assert revalidated.json()["cached"] is False
+    assert revalidated.json()["stale"] is False
+    assert probe_calls == 1
+
+    # 5) Stale entry with discovered_at=None (invalid timestamp on disk) passes through cleanly on cache_only=True.
+    raw_doc_bad_ts = json.loads(cache_file.read_text(encoding="utf-8"))
+    raw_doc_bad_ts["entries"][entry_key]["discovered_at"] = "invalid-ts"
+    cache_file.write_text(json.dumps(raw_doc_bad_ts), encoding="utf-8")
+    app5, _, bearer5 = create_ui_app(repo, bound_port=43224)
+    stale_none_resp = _asgi_request(
+        app5,
+        "POST",
+        "/api/models/discover",
+        base_url=base_url,
+        headers={"Authorization": f"Bearer {bearer5}"},
+        json_body={"cache_only": True},
+    )
+    assert stale_none_resp.status_code == 200
+    stale_data = stale_none_resp.json()
+    assert stale_data["cached"] is True
+    assert stale_data["stale"] is True
+    assert stale_data["discovered_at"] is None
+    assert stale_data["agents"]["agy"]["default_model"] == "gemini-4-neon"
+    assert probe_calls == 1
+
+    # 6) Concurrent cache_only disk read returning slower than refresh=True never clobbers fresh memory cache.
+    raw_doc_old = json.loads(cache_file.read_text(encoding="utf-8"))
+    raw_doc_old["entries"][entry_key]["discovered_at"] = datetime.now(timezone.utc).strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+    raw_doc_old["entries"][entry_key]["result"]["default_model"] = "disk-older-model"
+    cache_file.write_text(json.dumps(raw_doc_old), encoding="utf-8")
+
+    app6, _, bearer6 = create_ui_app(repo, bound_port=43224)
+    hdr6 = {"Authorization": f"Bearer {bearer6}"}
+    probed_default = "live-newer-model"
+
+    async def _verify_non_clobber() -> None:
+        entered_disk_read = threading.Event()
+        release_disk_read = threading.Event()
+
+        def _slow_read_cached(repo_root: Path) -> Any:
+            res = orig_read_cached(repo_root)
+            entered_disk_read.set()
+            assert release_disk_read.wait(timeout=3.0)
+            return res
+
+        monkeypatch.setattr(settings, "read_cached_domain_models", _slow_read_cached)
+        transport = httpx.ASGITransport(app=app6)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url=base_url,
+            headers=hdr6,
+            trust_env=False,
+        ) as client:
+            cache_only_res: dict[str, Any] = {}
+
+            async def _do_cache_only() -> None:
+                resp = await client.post("/api/models/discover", json={"cache_only": True})
+                cache_only_res["status"] = resp.status_code
+                cache_only_res["body"] = resp.json()
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(_do_cache_only)
+                while not entered_disk_read.is_set():
+                    await anyio.sleep(0.01)
+                refresh_resp = await client.post("/api/models/discover", json={"refresh": True})
+                assert refresh_resp.status_code == 200
+                assert refresh_resp.json()["agents"]["agy"]["default_model"] == "live-newer-model"
+                release_disk_read.set()
+
+            assert cache_only_res["status"] == 200
+            monkeypatch.setattr(settings, "read_cached_domain_models", orig_read_cached)
+            after_resp = await client.post("/api/models/discover", json={"cache_only": True})
+            assert after_resp.status_code == 200
+            assert after_resp.json()["agents"]["agy"]["default_model"] == "live-newer-model"
+
+    anyio.run(_verify_non_clobber)
+
+    # 7) Symlinked model_cache.json returns 403 on cache_only=True.
+    outside_cache = tmp_path / "outside_model_cache.json"
+    outside_cache.write_text('{"version": 1, "entries": {}}', encoding="utf-8")
+    cache_file.unlink()
+    os.symlink(outside_cache, cache_file)
+    app7, _, bearer7 = create_ui_app(repo, bound_port=43224)
+    sym_resp = _asgi_request(
+        app7,
+        "POST",
+        "/api/models/discover",
+        base_url=base_url,
+        headers={"Authorization": f"Bearer {bearer7}"},
+        json_body={"cache_only": True},
+    )
+    assert sym_resp.status_code == 403
+    _assert_security_headers(sym_resp.headers)
+
+
+def test_stream_redaction_type_guards_and_replay_ordering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rika.ui_server as ui_server
+    from rika.ui_server import _read_new_stream_lines, _redact_stream_line, serve_ui
+
+    # 1) _redact_stream_line redacts secrets before truncating detail/sub_activity and drops non-strings.
+    raw_valid = json.dumps(
+        {
+            "agent_name": "agy",
+            "kind": "tool",
+            "text": "Authorization: Bearer sk-textsecret9999",
+            "timestamp": "2026-12-16T00:00:00Z",
+            "activity": "coding",
+            "detail": ("x" * 116) + " sk-detailsecret1234",
+            "sub_activity": ("z" * 28) + " sk-subsecret1234",
+            "replay": False,
+        }
+    )
+    redacted_replay = json.loads(_redact_stream_line(raw_valid, replay=True))
+    assert redacted_replay["replay"] is True
+    assert "sk-textsecret9999" not in redacted_replay["text"]
+    assert "sk-detailsecret1234" not in redacted_replay["detail"]
+    assert "sk-" not in redacted_replay["detail"]
+    assert len(redacted_replay["detail"]) == 120
+    assert "sk-subsecret1234" not in redacted_replay["sub_activity"]
+    assert "sk-" not in redacted_replay["sub_activity"]
+    assert len(redacted_replay["sub_activity"]) == 32
+
+    bad_telemetry = json.dumps(
+        {
+            "agent_name": "agy",
+            "kind": "status",
+            "text": "ok",
+            "timestamp": "2026-12-16T00:00:00Z",
+            "activity": 123,
+            "detail": ["bad", "list"],
+            "sub_activity": "   ",
+            "replay": "forged",
+        }
+    )
+    cleaned_bad = json.loads(_redact_stream_line(bad_telemetry, replay=False))
+    assert cleaned_bad["replay"] is False
+    assert "activity" not in cleaned_bad
+    assert "detail" not in cleaned_bad
+    assert "sub_activity" not in cleaned_bad
+
+    blank_activity = json.dumps(
+        {
+            "agent_name": "agy",
+            "kind": "status",
+            "text": "ok",
+            "timestamp": "2026-12-16T00:00:00Z",
+            "activity": " \t ",
+            "detail": None,
+            "sub_activity": True,
+        }
+    )
+    cleaned_blank = json.loads(_redact_stream_line(blank_activity, replay=True))
+    assert cleaned_blank["replay"] is True
+    assert "activity" not in cleaned_blank
+    assert "detail" not in cleaned_blank
+    assert "sub_activity" not in cleaned_blank
+
+    # Non-JSON and non-dict JSON fallbacks include redacted text and replay boolean.
+    bad_json_out = json.loads(_redact_stream_line("not json sk-rawsecret999", replay=True))
+    assert bad_json_out["replay"] is True
+    assert "sk-rawsecret999" not in bad_json_out["text"]
+    assert "[REDACTED]" in bad_json_out["text"]
+
+    list_json_out = json.loads(_redact_stream_line('["sk-listsecret888"]', replay=False))
+    assert list_json_out["replay"] is False
+    assert "sk-listsecret888" not in list_json_out["text"]
+    assert "[REDACTED]" in list_json_out["text"]
+
+    # 2) _read_new_stream_lines sorts .ndjson files by (st_mtime, name).
+    staging_root = tmp_path / "staging"
+    streams_dir = staging_root / "streams"
+    streams_dir.mkdir(parents=True)
+    f_z_early = streams_dir / "z_early.ndjson"
+    f_a_late = streams_dir / "a_late.ndjson"
+    f_b_tie = streams_dir / "b_tie.ndjson"
+    f_a_tie = streams_dir / "a_tie.ndjson"
+
+    for path, label, mtime in (
+        (f_z_early, "order-1-z-early", 1000.0),
+        (f_a_late, "order-2-a-late", 2000.0),
+        (f_b_tie, "order-4-b-tie", 3000.0),
+        (f_a_tie, "order-3-a-tie", 3000.0),
+    ):
+        path.write_text(
+            json.dumps(
+                {
+                    "agent_name": "agy",
+                    "kind": "stdout",
+                    "text": label,
+                    "timestamp": "2026-12-16T00:00:00Z",
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        os.utime(path, (mtime, mtime))
+
+    emitted = _read_new_stream_lines(
+        streams_dir, {}, {}, True, replay=True, staging_root=staging_root
+    )
+    assert [json.loads(line)["text"] for line in emitted] == [
+        "order-1-z-early",
+        "order-2-a-late",
+        "order-3-a-tie",
+        "order-4-b-tie",
+    ]
+    assert all(json.loads(line)["replay"] is True for line in emitted)
+
+    # 3) Live SSE stream tags initial ?once=1 and connect lines replay=True, appended live lines replay=False.
+    repo = tmp_path / "repo"
+    _init_council_room(repo)
+    live_streams = get_staging_root(repo) / "streams"
+    live_streams.mkdir(parents=True, exist_ok=True)
+    live_file = live_streams / "council_r1_a1_agy.ndjson"
+    live_file.write_text(
+        json.dumps(
+            {
+                "agent_name": "agy",
+                "kind": "status",
+                "text": "initial replay line",
+                "timestamp": "2026-12-16T00:00:01Z",
+                "activity": "thinking",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(ui_server, "_STREAM_POLL_STEP_SEC", 0.05)
+    monkeypatch.setattr(ui_server, "_STREAM_POLL_STEPS", 1)
+
+    ready_event = threading.Event()
+    handles: list[ui_server.UiServerHandle] = []
+    server_errors: list[BaseException] = []
+
+    def _on_ready(handle: ui_server.UiServerHandle) -> None:
+        handles.append(handle)
+        ready_event.set()
+
+    def _run_server() -> None:
+        try:
+            serve_ui(repo, port=0, on_ready=_on_ready)
+        except BaseException as exc:
+            server_errors.append(exc)
+            ready_event.set()
+
+    server_thread = threading.Thread(target=_run_server, daemon=True)
+    server_thread.start()
+    assert ready_event.wait(timeout=10.0)
+    assert not server_errors, f"serve_ui failed: {server_errors}"
+    handle = handles[0]
+    try:
+        base_url = f"http://127.0.0.1:{handle.port}"
+        bearer_hdr = {"Authorization": f"Bearer {handle.bearer_token}"}
+
+        with httpx.Client(base_url=base_url, timeout=5.0, trust_env=False) as client:
+            once_resp = client.get("/api/stream?once=1", headers=bearer_hdr)
+            assert once_resp.status_code == 200
+            once_streams = [
+                json.loads(line.removeprefix("data: "))
+                for line in once_resp.text.splitlines()
+                if line.startswith("data: ") and '"initial replay line"' in line
+            ]
+            assert len(once_streams) == 1
+            assert once_streams[0]["replay"] is True
+
+        replay_seen = threading.Event()
+        live_seen = threading.Event()
+        stream_events: list[dict[str, Any]] = []
+        reader_errors: list[BaseException] = []
+
+        def _read_stream() -> None:
+            try:
+                with httpx.Client(base_url=base_url, timeout=5.0, trust_env=False) as client:
+                    with client.stream("GET", "/api/stream", headers=bearer_hdr) as resp:
+                        assert resp.status_code == 200
+                        cur_event: str | None = None
+                        for raw in resp.iter_lines():
+                            if raw.startswith("event: "):
+                                cur_event = raw.removeprefix("event: ")
+                            elif raw.startswith("data: ") and cur_event == "stream":
+                                payload = json.loads(raw.removeprefix("data: "))
+                                stream_events.append(payload)
+                                if payload.get("text") == "initial replay line":
+                                    replay_seen.set()
+                                elif payload.get("text") == "live appended line":
+                                    live_seen.set()
+            except BaseException as exc:
+                reader_errors.append(exc)
+
+        reader = threading.Thread(target=_read_stream, daemon=True)
+        reader.start()
+        assert replay_seen.wait(timeout=3.0), f"Did not see replay line: {stream_events}"
+
+        with live_file.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "agent_name": "agy",
+                        "kind": "status",
+                        "text": "live appended line",
+                        "timestamp": "2026-12-16T00:00:02Z",
+                        "activity": "coding",
+                    }
+                )
+                + "\n"
+            )
+            fh.flush()
+
+        assert live_seen.wait(timeout=3.0), f"Did not see live line: {stream_events}"
+        handle.stop()
+        reader.join(timeout=3.0)
+        assert not reader.is_alive()
+        assert not reader_errors
+        assert stream_events[0]["text"] == "initial replay line"
+        assert stream_events[0]["replay"] is True
+        assert stream_events[1]["text"] == "live appended line"
+        assert stream_events[1]["replay"] is False
+    finally:
+        handle.stop()
+        server_thread.join(timeout=5.0)
+
+
+def test_stream_endpoint_handles_symlinked_streams_dir_and_files_safely(
+    tmp_path: Path,
+) -> None:
+    from rika.ui_server import _read_new_stream_lines, create_ui_app
+
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "leak.ndjson"
+    outside_file.write_text(
+        json.dumps(
+            {
+                "agent_name": "agy",
+                "kind": "stdout",
+                "text": "Authorization: Bearer sk-outside-leak-9999",
+                "timestamp": "2026-12-16T00:00:00Z",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 1) Symlinked streams_dir clears offsets/partials and returns [].
+    staging_root = tmp_path / "staging"
+    staging_root.mkdir()
+    sym_streams = staging_root / "streams"
+    os.symlink(outside_dir, sym_streams, target_is_directory=True)
+
+    offsets: dict[Path, int] = {sym_streams / "old.ndjson": 12}
+    partials: dict[Path, bytes] = {sym_streams / "old.ndjson": b"partial"}
+    assert (
+        _read_new_stream_lines(
+            sym_streams, offsets, partials, False, replay=True, staging_root=staging_root
+        )
+        == []
+    )
+    assert offsets == {}
+    assert partials == {}
+
+    # 2) Uncontained streams_dir (outside staging_root) clears offsets/partials and returns [].
+    uncontained_dir = tmp_path / "other_streams"
+    uncontained_dir.mkdir()
+    (uncontained_dir / "x.ndjson").write_text('{"text":"nope"}\n', encoding="utf-8")
+    offsets2: dict[Path, int] = {uncontained_dir / "x.ndjson": 5}
+    partials2: dict[Path, bytes] = {uncontained_dir / "x.ndjson": b"part"}
+    assert (
+        _read_new_stream_lines(
+            uncontained_dir, offsets2, partials2, False, staging_root=staging_root
+        )
+        == []
+    )
+    assert offsets2 == {}
+    assert partials2 == {}
+
+    # 3) Real streams_dir skips symlinked .ndjson files while tailing regular files cleanly.
+    sym_streams.unlink()
+    sym_streams.mkdir()
+    good_file = sym_streams / "good.ndjson"
+    good_file.write_text(
+        json.dumps(
+            {
+                "agent_name": "agy",
+                "kind": "stdout",
+                "text": "safe line",
+                "timestamp": "2026-12-16T00:00:00Z",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    sym_ndjson = sym_streams / "evil.ndjson"
+    os.symlink(outside_file, sym_ndjson)
+    offsets3: dict[Path, int] = {sym_ndjson: 10}
+    partials3: dict[Path, bytes] = {sym_ndjson: b"stale"}
+    lines = _read_new_stream_lines(
+        sym_streams, offsets3, partials3, True, replay=True, staging_root=staging_root
+    )
+    assert len(lines) == 1
+    assert json.loads(lines[0])["text"] == "safe line"
+    assert sym_ndjson not in offsets3
+    assert sym_ndjson not in partials3
+
+    # 4) GET /api/stream?once=1 against a room with symlinked staging streams dir omits secret stream events.
+    repo = tmp_path / "repo"
+    _init_council_room(repo)
+    room_streams = get_staging_root(repo) / "streams"
+    os.symlink(outside_dir, room_streams, target_is_directory=True)
+
+    app, _, bearer_token = create_ui_app(repo, bound_port=43225)
+    resp = _asgi_request(
+        app,
+        "GET",
+        "/api/stream?once=1",
+        base_url="http://127.0.0.1:43225",
+        headers={"Authorization": f"Bearer {bearer_token}"},
+    )
+    assert resp.status_code == 200
+    assert "event: snapshot\n" in resp.text
+    assert "event: stream\n" not in resp.text
+    assert "sk-outside-leak-9999" not in resp.text
 
 
 

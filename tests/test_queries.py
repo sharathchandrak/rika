@@ -849,9 +849,11 @@ def test_queries_project_none_reported_model_and_zero_turns_on_config_drift(tmp_
         "configurable",
         "effort_options",
     }
-    for payload in (summary, hot, state):
+    for payload in (summary, hot):
         for agent in payload["agents"]:
             assert set(agent) == expected_agent_keys
+    for agent in state["agents"]:
+        assert set(agent) == expected_agent_keys | {"is_running", "active_command"}
 
     agy = next(a for a in summary["agents"] if a["name"] == "agy")
     assert agy["configured_model"] == "other" and agy["configured_effort"] == "high"
@@ -882,5 +884,56 @@ def test_prepare_domain_config_shares_containment_and_loads_config(tmp_path: Pat
     assert real_rika.is_dir()
     assert db_path.name == "state.sqlite"
     assert "agy" in cfg.agents
+
+
+def test_collect_room_state_projects_live_active_processes_and_ignores_dead_pids(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rika.queries as queries_mod
+
+    repo = tmp_path / "repo"
+    init_blackboard(repo)
+    db = Database(repo / ".rika" / "state.sqlite")
+    live_pid = os.getpid()
+    db.register_process(live_pid, None, None, "agy.exe", "agy", "council", round_no=1)
+    db.register_process(999999, None, None, "codex.exe", "codex", "council", round_no=1)
+    monkeypatch.setattr(queries_mod, "_is_process_alive", lambda pid, ct: pid == live_pid)
+
+    state = collect_room_state(repo)
+    by_name = {a["name"]: a for a in state["agents"]}
+    assert by_name["agy"]["is_running"] is True
+    assert by_name["agy"]["active_command"] == "council"
+    assert by_name["codex"]["is_running"] is False
+    assert by_name["codex"]["active_command"] is None
+    assert all("is_running" not in a for a in read_room_summary(repo)["agents"])
+    assert all("is_running" not in a for a in read_hot_context(repo)["agents"])
+
+    # Multiple active_processes rows for the same agent: newest live entry wins; dead newer entry is skipped.
+    older_live_pid = 888001 if live_pid != 888001 else 888011
+    newer_live_pid = 888002 if live_pid != 888002 else 888012
+    dead_newest_pid = 888003 if live_pid != 888003 else 888013
+    db.register_process(older_live_pid, None, None, "claude.exe", "claude", "council", round_no=1)
+    db.register_process(newer_live_pid, None, None, "claude.exe", "claude", "critique", round_no=2)
+    db.register_process(dead_newest_pid, None, None, "claude.exe", "claude", "bakeoff", round_no=3)
+    with db.connect() as conn:
+        conn.execute(
+            "UPDATE active_processes SET started_at = '2026-12-16T00:00:01Z' WHERE pid = ?",
+            (older_live_pid,),
+        )
+        conn.execute(
+            "UPDATE active_processes SET started_at = '2026-12-16T00:00:02Z' WHERE pid = ?",
+            (newer_live_pid,),
+        )
+        conn.execute(
+            "UPDATE active_processes SET started_at = '2026-12-16T00:00:03Z' WHERE pid = ?",
+            (dead_newest_pid,),
+        )
+
+    alive_pids = {live_pid, older_live_pid, newer_live_pid}
+    monkeypatch.setattr(queries_mod, "_is_process_alive", lambda pid, ct: pid in alive_pids)
+    state2 = collect_room_state(repo)
+    by_name2 = {a["name"]: a for a in state2["agents"]}
+    assert by_name2["claude"]["is_running"] is True
+    assert by_name2["claude"]["active_command"] == "critique"
 
 

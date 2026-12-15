@@ -525,6 +525,19 @@ def _sql_get_worktree(
     return _row_to_dict(row) if row is not None else None
 
 
+def _sql_list_active_processes(conn: sqlite3.Connection, room_id: str) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT pid, process_create_time, agent_name, command, started_at
+        FROM active_processes
+        WHERE room_id = ?
+        ORDER BY started_at DESC, pid DESC
+        """,
+        (room_id,),
+    ).fetchall()
+    return [_row_to_dict(row) for row in rows]
+
+
 def _is_lease_row_live(row: sqlite3.Row, now: datetime) -> bool:
     is_unexpired = _parse_utc(row["expires_at"]) > now
     is_alive = _is_process_alive(int(row["owner_pid"]), row["owner_create_time"])
@@ -635,6 +648,11 @@ class _ReadQueryMixin:
         """Return a worktree record by ID for `room_id`, or `None`."""
         with self._read_connection() as conn:
             return _sql_get_worktree(conn, worktree_id, room_id)
+
+    def list_active_processes(self, room_id: str = "default") -> list[dict[str, Any]]:
+        """List registered active processes for `room_id` ordered newest first."""
+        with self._read_connection() as conn:
+            return _sql_list_active_processes(conn, room_id)
 
     def is_lease_active(
         self,

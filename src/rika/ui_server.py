@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import functools
 import json
 import os
 import re
@@ -43,7 +44,7 @@ from rika.blackboard import get_staging_root, redact_secrets
 from rika.cleanliness import CleanlinessError
 from rika.config import AGENT_NAME_RE, load_config
 from rika.db import Database, LeaseError, PhaseTransitionError
-from rika.fs_safety import SymlinkEscapeError
+from rika.fs_safety import SymlinkEscapeError, is_link_or_junction
 from rika.lock import LockError, run_lock
 from rika.orchestrator import OrchestrationError, run_council, run_critique, run_retry
 from rika.proc import reap_process_tree
@@ -441,7 +442,8 @@ def _redact_json_value(value: Any) -> Any:
     return value
 
 
-def _redact_stream_line(raw_line: str) -> str:
+def _redact_stream_line(raw_line: str, *, replay: bool = False) -> str:
+    is_replay = bool(replay)
     try:
         parsed = json.loads(raw_line)
     except json.JSONDecodeError:
@@ -451,18 +453,59 @@ def _redact_stream_line(raw_line: str) -> str:
                 "kind": "stdout",
                 "text": redact_secrets(raw_line),
                 "timestamp": "",
+                "replay": is_replay,
             }
         )
     if isinstance(parsed, dict):
-        return json.dumps(_redact_json_value(parsed))
+        out = _redact_json_value(parsed)
+        raw_activity = out.get("activity")
+        if isinstance(raw_activity, str):
+            cleaned_activity = raw_activity.strip()
+            if cleaned_activity:
+                out["activity"] = cleaned_activity
+            else:
+                out.pop("activity", None)
+        else:
+            out.pop("activity", None)
+
+        for key, limit in (("detail", 120), ("sub_activity", 32)):
+            if key not in out:
+                continue
+            raw_val = out[key]
+            if not isinstance(raw_val, str):
+                out.pop(key, None)
+                continue
+            cleaned = redact_secrets(raw_val.strip()).strip()
+            if cleaned:
+                out[key] = cleaned[:limit]
+            else:
+                out.pop(key, None)
+
+        out["replay"] = is_replay
+        return json.dumps(out)
     return json.dumps(
         {
             "agent_name": "stream",
             "kind": "stdout",
             "text": redact_secrets(str(parsed)),
             "timestamp": "",
+            "replay": is_replay,
         }
     )
+
+
+def _is_valid_streams_dir(streams_dir: Path, staging_root: Path | None) -> bool:
+    """Return True if `streams_dir` is a real directory strictly inside `staging_root`."""
+    if is_link_or_junction(streams_dir):
+        return False
+    if staging_root is not None:
+        if is_link_or_junction(staging_root):
+            return False
+        real_staging = Path(os.path.normcase(os.path.realpath(staging_root)))
+        real_streams = Path(os.path.normcase(os.path.realpath(streams_dir)))
+        if real_streams == real_staging or not real_streams.is_relative_to(real_staging):
+            return False
+    return streams_dir.is_dir()
 
 
 def _read_new_stream_lines(
@@ -470,21 +513,34 @@ def _read_new_stream_lines(
     offsets: dict[Path, int],
     partials: dict[Path, bytes],
     flush_partials: bool,
+    *,
+    replay: bool = False,
+    staging_root: Path | None = None,
 ) -> list[str]:
     """Read newly appended NDJSON stream lines from `streams_dir`, applying redaction."""
-    if not streams_dir.is_dir():
+    if not _is_valid_streams_dir(streams_dir, staging_root):
         offsets.clear()
         partials.clear()
         return []
 
-    real_streams_dir = Path(os.path.realpath(streams_dir))
-    files: list[Path] = []
-    for entry in sorted(streams_dir.glob("*.ndjson")):
-        if entry.is_symlink() or not entry.is_file():
+    real_streams_dir = Path(os.path.normcase(os.path.realpath(streams_dir)))
+    dated_files: list[tuple[float, str, Path]] = []
+    for entry in streams_dir.glob("*.ndjson"):
+        if is_link_or_junction(entry) or entry.is_symlink():
             continue
-        real_entry = Path(os.path.realpath(entry))
-        if real_entry.is_relative_to(real_streams_dir):
-            files.append(entry)
+        try:
+            if not entry.is_file():
+                continue
+            real_entry = Path(os.path.normcase(os.path.realpath(entry)))
+            if not real_entry.is_relative_to(real_streams_dir):
+                continue
+            st = entry.stat()
+        except OSError:
+            continue
+        dated_files.append((st.st_mtime, entry.name, entry))
+
+    dated_files.sort(key=lambda item: (item[0], item[1]))
+    files = [item[2] for item in dated_files]
 
     active_set = set(files)
     for stale in list(offsets):
@@ -519,14 +575,14 @@ def _read_new_stream_lines(
                 for raw_bytes in head.splitlines():
                     text = raw_bytes.decode("utf-8", errors="replace").strip()
                     if text:
-                        emitted.append(_redact_stream_line(text))
+                        emitted.append(_redact_stream_line(text, replay=replay))
             else:
                 partials[file_path] = buf
 
         if flush_partials:
             trailing = partials.pop(file_path, b"").decode("utf-8", errors="replace").strip()
             if trailing:
-                emitted.append(_redact_stream_line(trailing))
+                emitted.append(_redact_stream_line(trailing, replay=replay))
 
     return emitted
 
@@ -672,17 +728,10 @@ def create_ui_app(
     stop_event = threading.Event()
     static_dir = _resolve_static_dir()
     discovery_lock = anyio.Lock()
-    cached_discovery: tuple[tuple[tuple[str, str, str], ...], dict[str, Any]] | None = None
+    cached_discovery: tuple[settings.DiscoveryFingerprint, dict[str, Any], float] | None = None
 
-    def _current_discovery_fingerprint() -> tuple[tuple[str, str, str], ...]:
-        rika_dir, real_rika = queries.assert_contained_rika_dir(resolved_repo)
-        queries.assert_contained_regular_file(
-            rika_dir / "state.sqlite",
-            real_rika,
-            missing_is_ok=False,
-            missing_exc=queries.RoomNotInitializedError,
-        )
-        cfg = queries.load_optional_config(rika_dir, real_rika=real_rika)
+    def _current_discovery_fingerprint() -> settings.DiscoveryFingerprint:
+        _, _, _, _, cfg = queries.prepare_domain_config(resolved_repo)
         return settings.compute_discovery_fingerprint(cfg)
 
     async def auth_endpoint(request: Request) -> Response:
@@ -772,16 +821,27 @@ def create_ui_app(
                 )
                 last_snapshot_json = json.dumps(state)
                 yield f"event: snapshot\ndata: {last_snapshot_json}\n\n"
+                staging_root = await anyio.to_thread.run_sync(
+                    get_staging_root, resolved_repo
+                )
             except _SSE_POLL_ERRORS as exc:
                 yield f"event: error\ndata: {json.dumps({'error': _error_message_for_exception(exc)})}\n\n"
                 return
 
             offsets: dict[Path, int] = {}
             partials: dict[Path, bytes] = {}
-            streams_dir = get_staging_root(resolved_repo) / "streams"
+            streams_dir = staging_root / "streams"
 
             initial_lines = await anyio.to_thread.run_sync(
-                _read_new_stream_lines, streams_dir, offsets, partials, once_mode
+                functools.partial(
+                    _read_new_stream_lines,
+                    streams_dir,
+                    offsets,
+                    partials,
+                    once_mode,
+                    replay=True,
+                    staging_root=staging_root,
+                )
             )
             for payload_json in initial_lines:
                 yield f"event: stream\ndata: {payload_json}\n\n"
@@ -805,7 +865,15 @@ def create_ui_app(
 
                 emitted = False
                 new_lines = await anyio.to_thread.run_sync(
-                    _read_new_stream_lines, streams_dir, offsets, partials, False
+                    functools.partial(
+                        _read_new_stream_lines,
+                        streams_dir,
+                        offsets,
+                        partials,
+                        False,
+                        replay=False,
+                        staging_root=staging_root,
+                    )
                 )
                 for payload_json in new_lines:
                     yield f"event: stream\ndata: {payload_json}\n\n"
@@ -918,6 +986,24 @@ def create_ui_app(
 
         return await _run_post_action(request, _exec)
 
+    def _promote_disk_cache(
+        fp_disk: settings.DiscoveryFingerprint,
+        disk_payload: dict[str, Any],
+        rem_ttl: float | None,
+        *,
+        only_if_stale_or_absent: bool,
+    ) -> None:
+        nonlocal cached_discovery
+        if rem_ttl is None or rem_ttl <= 0:
+            return
+        now_mono = time.monotonic()
+        if only_if_stale_or_absent:
+            latest = cached_discovery
+            if latest is not None and latest[0] == fp_disk and now_mono < latest[2]:
+                return
+        ttl = min(float(settings._MODEL_CACHE_TTL_SEC), rem_ttl)
+        cached_discovery = (fp_disk, disk_payload, now_mono + ttl)
+
     async def discover_models_endpoint(request: Request) -> Response:
         nonlocal cached_discovery
         try:
@@ -928,10 +1014,34 @@ def create_ui_app(
                     _current_discovery_fingerprint
                 )
                 entry = cached_discovery
-                if entry is not None and entry[0] == current_fp:
-                    return JSONResponse({**entry[1], "cached": True}, status_code=200)
+                if (
+                    entry is not None
+                    and entry[0] == current_fp
+                    and time.monotonic() < entry[2]
+                ):
+                    return JSONResponse(
+                        {**entry[1], "cached": True, "stale": False},
+                        status_code=200,
+                    )
+                fp_disk, disk_payload, is_stale, rem_ttl = (
+                    await anyio.to_thread.run_sync(
+                        settings.read_cached_domain_models, resolved_repo
+                    )
+                )
+                if disk_payload is None:
+                    return JSONResponse(
+                        {"cached": False, "discovered_at": None, "agents": None},
+                        status_code=200,
+                    )
+                if not is_stale:
+                    _promote_disk_cache(
+                        fp_disk,
+                        disk_payload,
+                        rem_ttl,
+                        only_if_stale_or_absent=True,
+                    )
                 return JSONResponse(
-                    {"cached": False, "discovered_at": None, "agents": None},
+                    {**disk_payload, "cached": True, "stale": is_stale},
                     status_code=200,
                 )
 
@@ -940,8 +1050,34 @@ def create_ui_app(
                     _current_discovery_fingerprint
                 )
                 entry = cached_discovery
-                if not parsed.refresh and entry is not None and entry[0] == fp_before:
-                    return JSONResponse({**entry[1], "cached": True}, status_code=200)
+                if (
+                    not parsed.refresh
+                    and entry is not None
+                    and entry[0] == fp_before
+                    and time.monotonic() < entry[2]
+                ):
+                    return JSONResponse(
+                        {**entry[1], "cached": True, "stale": False},
+                        status_code=200,
+                    )
+                if not parsed.refresh:
+                    fp_disk, disk_payload, is_stale, rem_ttl = (
+                        await anyio.to_thread.run_sync(
+                            settings.read_cached_domain_models, resolved_repo
+                        )
+                    )
+                    if disk_payload is not None and not is_stale:
+                        if fp_disk == fp_before:
+                            _promote_disk_cache(
+                                fp_disk,
+                                disk_payload,
+                                rem_ttl,
+                                only_if_stale_or_absent=False,
+                            )
+                        return JSONResponse(
+                            {**disk_payload, "cached": True, "stale": False},
+                            status_code=200,
+                        )
                 fp_probed, fresh_payload = await settings.discover_domain_models(
                     resolved_repo
                 )
@@ -949,9 +1085,13 @@ def create_ui_app(
                     _current_discovery_fingerprint
                 )
                 if fp_probed == fp_after:
-                    cached_discovery = (fp_probed, fresh_payload)
+                    cached_discovery = (
+                        fp_probed,
+                        fresh_payload,
+                        time.monotonic() + float(settings._MODEL_CACHE_TTL_SEC),
+                    )
                 return JSONResponse(
-                    {**fresh_payload, "cached": False},
+                    {**fresh_payload, "cached": False, "stale": False},
                     status_code=200,
                 )
         except _POST_ERRORS as exc:

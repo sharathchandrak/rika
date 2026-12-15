@@ -14,7 +14,7 @@ from rika.blackboard import (
     redact_secrets,
 )
 from rika.config import AGENT_NAME_RE, AgentProfileConfig, RikaConfig, get_supported_efforts, load_config
-from rika.db import ReadOnlyDatabase
+from rika.db import ReadOnlyDatabase, _is_process_alive
 from rika.fs_safety import (
     SymlinkEscapeError,
     assert_contained_dir,
@@ -597,6 +597,22 @@ def collect_room_state(repo_root: Path) -> dict[str, Any]:
         events = ro_db.list_events()
         round_agents = ro_db.list_round_agents()
         lease_active = ro_db.is_lease_active()
+        active_by_agent: dict[str, dict[str, Any]] = {}
+        for row in ro_db.list_active_processes():
+            agent_name = str(row["agent_name"])
+            if agent_name in active_by_agent:
+                continue
+            if _is_process_alive(int(row["pid"]), row["process_create_time"]):
+                active_by_agent[agent_name] = row
+
+    for agent in summary["agents"]:
+        proc_row = active_by_agent.get(agent["name"])
+        agent["is_running"] = proc_row is not None
+        agent["active_command"] = (
+            str(proc_row["command"])
+            if proc_row is not None and proc_row.get("command") is not None
+            else None
+        )
 
     decisions_md = project_decisions_md(decisions, cfg.budgets.decisions_max_chars)
 
