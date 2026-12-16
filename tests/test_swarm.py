@@ -915,3 +915,324 @@ def test_swarm_controls_atomic_exit_fence_and_graceful_vs_immediate_pause(
         assert db.get_swarm_task(t_finished["id"])["status"] == "FINISHED"
 
     asyncio.run(_test_pause_resume_and_immediate_pause())
+
+
+def test_swarm_blocked_multihop_dag_and_pre_attempt_failure_do_not_spin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rika.swarm as swarm_mod
+
+    repo = _init_swarm_repo(tmp_path, monkeypatch)
+    _update_toml(
+        repo,
+        lambda c: (
+            setattr(c.swarm, "max_retries_per_task", 0),
+            setattr(c.swarm, "no_progress_cycle_limit", 5),
+        ),
+    )
+
+    # 1. Multi-hop blocked DAG: t0 -> t1 -> t2 where t0 ends UNFINISHED.
+    orch_calls = 0
+
+    class _BlockedDagAdapter:
+        def __init__(self, name: str) -> None:
+            self.agent_name = name
+
+        async def run_turn(
+            self,
+            prompt: str,
+            cwd: Path,
+            staging_dir: Path,
+            stream_log_path: Path,
+            mode: Literal["READ_ONLY", "WORKTREE_WRITE"],
+            session_id: str | None = None,
+            timeout_sec: int = 300,
+            env: dict[str, str] | None = None,
+            on_event: Any = None,
+            on_spawn: Any = None,
+            task_id: int | None = None,
+            role: Literal["orchestrator", "worker", "verifier"] | None = None,
+        ) -> TurnResult:
+            nonlocal orch_calls
+            del prompt, cwd, stream_log_path, session_id, timeout_sec, env, on_event, on_spawn, task_id
+            if role == "orchestrator":
+                orch_calls += 1
+                if orch_calls == 1:
+                    plan: dict[str, Any] = {
+                        "action": "PLAN",
+                        "summary": "Three-hop chain",
+                        "tasks": [
+                            {"key": "t0", "title": "Root", "allowed_paths": ["src/t0.py"]},
+                            {
+                                "key": "t1",
+                                "title": "Hop 1",
+                                "allowed_paths": ["src/t1.py"],
+                                "depends_on": ["t0"],
+                            },
+                            {
+                                "key": "t2",
+                                "title": "Hop 2",
+                                "allowed_paths": ["src/t2.py"],
+                                "depends_on": ["t1"],
+                            },
+                        ],
+                    }
+                else:
+                    plan = {
+                        "action": "FINISH",
+                        "summary": "Cancel blocked chain cleanly",
+                        "task_updates": [
+                            {"key": "t0", "status": "CANCELLED", "notes": "Root failed"},
+                            {"key": "t1", "status": "CANCELLED", "notes": "Upstream blocked"},
+                            {"key": "t2", "status": "CANCELLED", "notes": "Upstream blocked"},
+                        ],
+                    }
+                art = _write_turn_artifact(
+                    staging_dir, self.agent_name, f"```rika-swarm-plan\n{json.dumps(plan)}\n```"
+                )
+                return TurnResult(
+                    status="OK", cli_session_id="o1", artifact_path=art, exit_code=0,
+                    stderr_snippet="", cooldown_sec=None, duration_ms=5,
+                )
+            if mode == "WORKTREE_WRITE":
+                return TurnResult(
+                    status="ERROR", cli_session_id=None, artifact_path=None, exit_code=1,
+                    stderr_snippet="Worker failure on t0", cooldown_sec=None, duration_ms=5,
+                )
+            raise AssertionError("Verifier should not run when worker errored")
+
+    monkeypatch.setattr(
+        swarm_mod.worktrees,
+        "prepare_ready_adapters",
+        lambda cfg, ready, **kw: {n: (_BlockedDagAdapter(n), n) for n in ready},
+    )
+
+    dag_sum = start_swarm(repo, goal="Blocked multi-hop DAG")
+    assert dag_sum.status == "COMPLETED"
+    assert orch_calls == 2
+    db = Database(repo / ".rika" / "state.sqlite")
+    dag_tasks = {t["task_key"]: t for t in db.list_swarm_tasks(dag_sum.run_id)}
+    assert dag_tasks["t0"]["status"] == "CANCELLED"
+    assert dag_tasks["t1"]["status"] == "CANCELLED"
+    assert dag_tasks["t2"]["status"] == "CANCELLED"
+
+    # 2. Pre-attempt setup exception (`attempt_id is None`) transitions task out of RUNNING cleanly.
+    clean_swarm(repo)
+    _update_toml(repo, lambda c: setattr(c.swarm, "max_retries_per_task", 1))
+    pre_orch_calls = 0
+
+    class _PreAttemptAdapter:
+        def __init__(self, name: str) -> None:
+            self.agent_name = name
+
+        async def run_turn(
+            self,
+            prompt: str,
+            cwd: Path,
+            staging_dir: Path,
+            stream_log_path: Path,
+            mode: Literal["READ_ONLY", "WORKTREE_WRITE"],
+            session_id: str | None = None,
+            timeout_sec: int = 300,
+            env: dict[str, str] | None = None,
+            on_event: Any = None,
+            on_spawn: Any = None,
+            task_id: int | None = None,
+            role: Literal["orchestrator", "worker", "verifier"] | None = None,
+        ) -> TurnResult:
+            nonlocal pre_orch_calls
+            del prompt, stream_log_path, session_id, timeout_sec, env, on_event, on_spawn, task_id
+            if role == "orchestrator":
+                pre_orch_calls += 1
+                plan = (
+                    {
+                        "action": "PLAN",
+                        "summary": "Single task",
+                        "tasks": [{"key": "tp", "title": "Pre-fail task", "allowed_paths": ["src/tp.py"]}],
+                    }
+                    if pre_orch_calls == 1
+                    else {"action": "FINISH", "summary": "Done after recovery"}
+                )
+                art = _write_turn_artifact(
+                    staging_dir, self.agent_name, f"```rika-swarm-plan\n{json.dumps(plan)}\n```"
+                )
+                return TurnResult(
+                    status="OK", cli_session_id="o1", artifact_path=art, exit_code=0,
+                    stderr_snippet="", cooldown_sec=None, duration_ms=5,
+                )
+            if mode == "WORKTREE_WRITE":
+                (cwd / "src" / "tp.py").write_text("TP = 1\n", encoding="utf-8")
+                return TurnResult(
+                    status="OK", cli_session_id=None, artifact_path=None, exit_code=0,
+                    stderr_snippet="", cooldown_sec=None, duration_ms=5,
+                )
+            art = _write_turn_artifact(
+                staging_dir,
+                self.agent_name,
+                '```rika-verdict\n{"verdict": "FINISHED", "summary": "OK"}\n```',
+            )
+            return TurnResult(
+                status="OK", cli_session_id=None, artifact_path=art, exit_code=0,
+                stderr_snippet="", cooldown_sec=None, duration_ms=5,
+            )
+
+    monkeypatch.setattr(
+        swarm_mod.worktrees,
+        "prepare_ready_adapters",
+        lambda cfg, ready, **kw: {n: (_PreAttemptAdapter(n), n) for n in ready},
+    )
+
+    orig_run_git = swarm_mod.worktrees.run_git
+    worker_add_calls = 0
+
+    def _fail_first_worker_worktree_add(cwd: Path, args: list[str], **kwargs: Any) -> Any:
+        nonlocal worker_add_calls
+        if (
+            len(args) >= 5
+            and args[:3] == ["worktree", "add", "-b"]
+            and "/t" in args[3]
+            and args[3].endswith("_a1")
+            and worker_add_calls == 0
+        ):
+            worker_add_calls += 1
+            return subprocess.CompletedProcess(
+                args=["git", *args], returncode=1, stdout="", stderr="simulated worktree add failure"
+            )
+        return orig_run_git(cwd, args, **kwargs)
+
+    monkeypatch.setattr(swarm_mod.worktrees, "run_git", _fail_first_worker_worktree_add)
+    pre_sum = start_swarm(repo, goal="Pre-attempt worktree failure requeue test")
+    assert pre_sum.status == "COMPLETED"
+    assert pre_sum.finished_tasks == 1
+    assert worker_add_calls == 1
+    tp_row = db.list_swarm_tasks(pre_sum.run_id)[0]
+    assert tp_row["status"] == "FINISHED"
+    assert tp_row["retry_count"] == 1
+    assert len(db.list_swarm_task_attempts(pre_sum.run_id, tp_row["id"])) == 1
+
+    # Also verify pre-attempt failure at retry cap transitions directly to UNFINISHED without spinning!
+    clean_swarm(repo)
+    _update_toml(
+        repo,
+        lambda c: (
+            setattr(c.swarm, "max_retries_per_task", 0),
+            setattr(c.swarm, "no_progress_cycle_limit", 1),
+        ),
+    )
+    pre_orch_calls = 0
+
+    def _always_fail_worker_worktree_add(cwd: Path, args: list[str], **kwargs: Any) -> Any:
+        if len(args) >= 5 and args[:3] == ["worktree", "add", "-b"] and "/t" in args[3]:
+            return subprocess.CompletedProcess(
+                args=["git", *args], returncode=1, stdout="", stderr="permanent worktree add failure"
+            )
+        return orig_run_git(cwd, args, **kwargs)
+
+    monkeypatch.setattr(swarm_mod.worktrees, "run_git", _always_fail_worker_worktree_add)
+    pre_unfin = start_swarm(repo, goal="Pre-attempt worktree failure terminal test")
+    assert pre_unfin.status == "INTERRUPTED"
+    assert "no_progress_cycle_limit" in (pre_unfin.stop_reason or "")
+    tp_unfin = db.list_swarm_tasks(pre_unfin.run_id)[0]
+    assert tp_unfin["status"] == "UNFINISHED"
+    assert "Pre-attempt worker setup failed" in (tp_unfin["last_feedback"] or "")
+    assert len(db.list_swarm_task_attempts(pre_unfin.run_id, tp_unfin["id"])) == 0
+    assert not db.is_lease_active()
+    monkeypatch.setattr(swarm_mod.worktrees, "run_git", orig_run_git)
+
+
+def test_swarm_pause_immediate_and_cancel_interrupt_inflight_orchestrator(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rika.swarm as swarm_mod
+
+    repo = _init_swarm_repo(tmp_path, monkeypatch)
+
+    class _SlowOrchAdapter:
+        def __init__(self, name: str) -> None:
+            self.agent_name = name
+
+        async def run_turn(
+            self,
+            prompt: str,
+            cwd: Path,
+            staging_dir: Path,
+            stream_log_path: Path,
+            mode: Literal["READ_ONLY", "WORKTREE_WRITE"],
+            session_id: str | None = None,
+            timeout_sec: int = 300,
+            env: dict[str, str] | None = None,
+            on_event: Any = None,
+            on_spawn: Any = None,
+            task_id: int | None = None,
+            role: Literal["orchestrator", "worker", "verifier"] | None = None,
+        ) -> TurnResult:
+            del prompt, staging_dir, stream_log_path, session_id, timeout_sec, env, on_event, task_id
+            if role == "orchestrator":
+                from rika.proc import run_subprocess
+
+                await run_subprocess(
+                    [sys.executable, "-c", "import time; time.sleep(30)"],
+                    stdin_text="",
+                    cwd=cwd,
+                    timeout_sec=35.0,
+                    on_spawn=on_spawn,
+                )
+                return TurnResult(
+                    status="OK", cli_session_id=None, artifact_path=None, exit_code=0,
+                    stderr_snippet="", cooldown_sec=None, duration_ms=0,
+                )
+            raise AssertionError(f"Unexpected non-orchestrator call: {role} / {mode}")
+
+    monkeypatch.setattr(
+        swarm_mod.worktrees,
+        "prepare_ready_adapters",
+        lambda cfg, ready, **kw: {n: (_SlowOrchAdapter(n), n) for n in ready},
+    )
+
+    db = Database(repo / ".rika" / "state.sqlite")
+
+    async def _run_orch_interrupts() -> None:
+        # 1. PAUSE_IMMEDIATE interrupts & reaps in-flight Orchestrator turn in < 2.0s
+        run_id, tok, _ = prepare_swarm_start(
+            repo, goal="Interrupt slow orchestrator", hold_lease=True
+        )
+        wake1 = asyncio.Event()
+        coord1 = asyncio.create_task(
+            execute_swarm_coordinator(repo, run_id, lease_token=tok, wake_event=wake1)
+        )
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline and not db.list_active_processes():
+            await asyncio.sleep(0.02)
+        assert db.list_active_processes(), "Expected active orchestrator subprocess"
+
+        t0 = time.monotonic()
+        pause_swarm(repo, immediate=True)
+        wake1.set()
+        imm_sum = await coord1
+        assert time.monotonic() - t0 < 2.0
+        assert imm_sum.status == "INTERRUPTED"
+        assert db.list_active_processes() == []
+        assert not db.is_lease_active()
+
+        # 2. CANCEL interrupts & reaps resumed in-flight Orchestrator turn in < 2.0s
+        run_id2, tok2, _, woke2 = prepare_swarm_resume(repo, hold_lease=True)
+        assert not woke2 and run_id2 == run_id
+        wake2 = asyncio.Event()
+        coord2 = asyncio.create_task(
+            execute_swarm_coordinator(repo, run_id2, lease_token=tok2, wake_event=wake2)
+        )
+        deadline = time.monotonic() + 30.0
+        while time.monotonic() < deadline and not db.list_active_processes():
+            await asyncio.sleep(0.02)
+        assert db.list_active_processes(), "Expected active resumed orchestrator subprocess"
+
+        t1 = time.monotonic()
+        cancel_swarm(repo)
+        wake2.set()
+        can_sum = await coord2
+        assert time.monotonic() - t1 < 2.0
+        assert can_sum.status == "CANCELLED"
+        assert db.list_active_processes() == []
+        assert not db.is_lease_active()
+
+    asyncio.run(_run_orch_interrupts())

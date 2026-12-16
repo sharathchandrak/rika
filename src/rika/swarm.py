@@ -760,18 +760,31 @@ def _resolve_worktree_git_dir(wt_path: Path) -> Path | None:
 
 def _reset_git_worktree_clean(wt_path: Path, *, abort_ops: bool = False) -> None:
     """Abort optional in-progress git operations and reset/clean `wt_path` to HEAD."""
+    aborted_any = False
     if abort_ops:
         git_dir = _resolve_worktree_git_dir(wt_path)
         if git_dir is None:
+            aborted_any = True
             for op in ("rebase", "merge", "cherry-pick"):
                 worktrees.run_git(wt_path, [op, "--abort"])
         else:
             if (git_dir / "rebase-merge").exists() or (git_dir / "rebase-apply").exists():
                 worktrees.run_git(wt_path, ["rebase", "--abort"])
+                aborted_any = True
             if (git_dir / "MERGE_HEAD").exists():
                 worktrees.run_git(wt_path, ["merge", "--abort"])
+                aborted_any = True
             if (git_dir / "CHERRY_PICK_HEAD").exists():
                 worktrees.run_git(wt_path, ["cherry-pick", "--abort"])
+                aborted_any = True
+
+    if not aborted_any:
+        status_proc = worktrees.run_git(
+            wt_path, ["-c", "core.quotepath=false", "status", "--porcelain", "-uall"]
+        )
+        if status_proc.returncode == 0 and not status_proc.stdout.strip():
+            return
+
     reset_proc = worktrees.run_git(wt_path, ["reset", "--hard", "HEAD"])
     if reset_proc.returncode != 0:
         detail = reset_proc.stderr.strip() or reset_proc.stdout.strip() or f"exit={reset_proc.returncode}"
@@ -883,7 +896,21 @@ def reconcile_swarm_git_recovery(
             run_git_fn=worktrees.run_git,
         )
 
-    worktrees.run_git(repo_root, ["worktree", "prune"])
+    need_prune = bool(seen_norm)
+    if not need_prune:
+        wt_meta = repo_root / ".git" / "worktrees"
+        if wt_meta.is_dir():
+            for entry in wt_meta.iterdir():
+                gitdir_file = entry / "gitdir"
+                if not gitdir_file.is_file():
+                    need_prune = True
+                    break
+                target = Path(gitdir_file.read_text(encoding="utf-8", errors="replace").strip())
+                if not target.exists():
+                    need_prune = True
+                    break
+    if need_prune:
+        worktrees.run_git(repo_root, ["worktree", "prune"])
 
 
 def select_verifier_agent(
@@ -2060,8 +2087,16 @@ def promote_swarm(
                 )
                 if merge_proc.returncode != 0:
                     detail = merge_proc.stderr.strip() or merge_proc.stdout.strip() or f"exit={merge_proc.returncode}"
-                    worktrees.run_git(repo_root, ["merge", "--abort"])
-                    _reset_git_worktree_clean(repo_root)
+                    git_dir = _resolve_worktree_git_dir(repo_root)
+                    if git_dir is None or (git_dir / "MERGE_HEAD").exists():
+                        abort_proc = worktrees.run_git(repo_root, ["merge", "--abort"])
+                        if abort_proc.returncode != 0:
+                            abort_detail = (
+                                abort_proc.stderr.strip()
+                                or abort_proc.stdout.strip()
+                                or f"exit={abort_proc.returncode}"
+                            )
+                            detail = f"{detail}; merge --abort failed: {abort_detail}"
                     raise SwarmError(
                         f"Merge conflict promoting '{integration_branch}' into '{resolved_target}'; aborted cleanly: {detail}",
                         status_code=409,
@@ -2083,6 +2118,48 @@ def promote_swarm(
             )
     except LeaseError as exc:
         raise SwarmError(f"Could not acquire control lease: {exc}", status_code=409) from exc
+
+
+def _cleanup_swarm_branches(
+    repo_root: Path,
+    db_branches: list[str],
+    warnings: list[str],
+) -> int:
+    """Delete only `rika/swarm/*` branches, never touching other `rika/*` branches."""
+    current_branch: str | None = None
+    git_branches: list[str] = []
+    try:
+        cur_proc = worktrees.run_git(repo_root, ["branch", "--show-current"])
+        if cur_proc.returncode == 0:
+            current_branch = cur_proc.stdout.strip() or None
+        list_proc = worktrees.run_git(repo_root, ["branch", "--list", "rika/swarm/*"])
+        if list_proc.returncode == 0:
+            git_branches, star_branch = worktrees.parse_branch_list(list_proc.stdout)
+            if current_branch is None:
+                current_branch = star_branch
+    except OSError as exc:
+        warnings.append(f"Failed to list swarm git branches: {exc}")
+        return 0
+
+    candidates = list(dict.fromkeys([*db_branches, *git_branches]))
+    removed_branches = 0
+    for branch in candidates:
+        if not branch.startswith("rika/swarm/"):
+            continue
+        if current_branch is not None and branch == current_branch:
+            warnings.append(f"Skipped deleting currently checked-out swarm branch '{branch}'.")
+            continue
+        try:
+            del_proc = worktrees.run_git(repo_root, ["branch", "-D", branch])
+        except OSError as exc:
+            warnings.append(f"Failed to delete swarm branch '{branch}': {exc}")
+            continue
+        if del_proc.returncode == 0:
+            removed_branches += 1
+        else:
+            detail = del_proc.stderr.strip() or del_proc.stdout.strip() or f"exit={del_proc.returncode}"
+            warnings.append(f"Failed to delete swarm branch '{branch}': {detail}")
+    return removed_branches
 
 
 def clean_swarm(repo_root: Path) -> SwarmCleanSummary:
@@ -2185,8 +2262,8 @@ def clean_swarm(repo_root: Path) -> SwarmCleanSummary:
 
             worktrees.run_git(repo_root, ["worktree", "prune"])
 
-            # Delete `rika/swarm/*` branches (passing exclude_prefixes=())
-            removed_branches = worktrees.cleanup_rika_branches(
+            # Delete ONLY `rika/swarm/*` branches (never non-swarm `rika/*` branches)
+            removed_branches = _cleanup_swarm_branches(
                 repo_root,
                 [
                     str(run["integration_branch"])
@@ -2194,8 +2271,6 @@ def clean_swarm(repo_root: Path) -> SwarmCleanSummary:
                     if str(run.get("integration_branch") or "").startswith("rika/swarm/")
                 ],
                 warnings,
-                exclude_prefixes=(),
-                run_git_fn=worktrees.run_git,
             )
 
             # Remove `swarm_*` staging stream logs and staging directories
@@ -2661,6 +2736,12 @@ class _SwarmRuntime:
                 lease_token=self.lease_token,
             )
 
+    def _has_abort_control(self) -> bool:
+        return any(
+            str(ctrl.get("command")) in ("CANCEL", "PAUSE_IMMEDIATE")
+            for ctrl in self.db.list_pending_swarm_controls(self.run_id)
+        )
+
     def _process_pending_controls(self) -> None:
         """Process all `PENDING` controls in FIFO order, latching `abort_mode` on cancel/immediate."""
         self.wake_event.clear()
@@ -2988,24 +3069,77 @@ class _SwarmRuntime:
                     )
                     snap_repo = capture_cleanliness_snapshot(self.repo_root, include_rika=False)
                     snap_int = capture_cleanliness_snapshot(self.integration_wt, include_rika=True)
-                    turn_res = await _run_adapter_turn(
-                        adapter,
-                        executable=executable,
-                        agent_name=orch_agent,
-                        prompt=prompt,
-                        cwd=self.integration_wt,
-                        staging_dir=turn_staging,
-                        stream_log_path=stream_log_path,
-                        mode="READ_ONLY",
-                        session_id=session_id,
-                        timeout_sec=self.cfg.room.round_timeout_sec,
-                        env=None,
-                        db=self.db,
-                        lease_token=self.lease_token,
-                        task_id=None,
-                        role="orchestrator",
-                        on_event=self.on_event,
+                    orch_task = asyncio.create_task(
+                        _run_adapter_turn(
+                            adapter,
+                            executable=executable,
+                            agent_name=orch_agent,
+                            prompt=prompt,
+                            cwd=self.integration_wt,
+                            staging_dir=turn_staging,
+                            stream_log_path=stream_log_path,
+                            mode="READ_ONLY",
+                            session_id=session_id,
+                            timeout_sec=self.cfg.room.round_timeout_sec,
+                            env=None,
+                            db=self.db,
+                            lease_token=self.lease_token,
+                            task_id=None,
+                            role="orchestrator",
+                            on_event=self.on_event,
+                        )
                     )
+                    try:
+                        while not orch_task.done():
+                            if self.heartbeat_task is not None and self.heartbeat_task.done():
+                                await worktrees.abort_on_heartbeat_done(
+                                    self.heartbeat_task,
+                                    {orch_task},
+                                    [orch_task],
+                                    error_cls=SwarmError,
+                                    label="swarm orchestrator",
+                                )
+                            self.wake_event.clear()
+                            if self.abort_mode is not None or self._has_abort_control():
+                                self._process_pending_controls()
+                                if self.abort_mode is not None:
+                                    orch_task.cancel()
+                                    await asyncio.gather(orch_task, return_exceptions=True)
+                                    return "ABORT", None
+                            if orch_task.done():
+                                break
+
+                            wake_wait = asyncio.create_task(self.wake_event.wait())
+                            watch: set[asyncio.Task[Any]] = {orch_task, wake_wait}
+                            if self.heartbeat_task is not None:
+                                watch.add(self.heartbeat_task)
+                            done, _ = await asyncio.wait(
+                                watch,
+                                timeout=_MAX_COOLDOWN_POLL_SLICE_SEC,
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if not wake_wait.done():
+                                wake_wait.cancel()
+                                await asyncio.gather(wake_wait, return_exceptions=True)
+
+                            if self.heartbeat_task is not None and self.heartbeat_task in done:
+                                await worktrees.abort_on_heartbeat_done(
+                                    self.heartbeat_task,
+                                    {orch_task},
+                                    [orch_task],
+                                    error_cls=SwarmError,
+                                    label="swarm orchestrator",
+                                )
+
+                        if self.abort_mode is not None or self._has_abort_control():
+                            self._process_pending_controls()
+                            if self.abort_mode is not None:
+                                return "ABORT", None
+                        turn_res = orch_task.result()
+                    finally:
+                        if not orch_task.done():
+                            orch_task.cancel()
+                            await asyncio.gather(orch_task, return_exceptions=True)
                     drift_repo = verify_cleanliness_unchanged(
                         snap_repo, self.repo_root, include_rika=False
                     )
@@ -3082,7 +3216,12 @@ class _SwarmRuntime:
                     self._process_pending_controls()
                     if self.abort_mode is not None:
                         return "ABORT", None
-                    if self._has_runnable_or_pending_tasks():
+                    post_tasks = self.db.list_swarm_tasks(self.run_id)
+                    if self._has_runnable_or_pending_tasks() or any(
+                        str(t["status"])
+                        in ("QUEUED", "RUNNING", "VERIFYING", "REDO", "UNFINISHED", "INTERRUPTED")
+                        for t in post_tasks
+                    ):
                         self._write_board()
                         return "CONTINUE", None
                     latest_run = self.db.get_swarm_run(self.run_id)
@@ -3198,35 +3337,15 @@ class _SwarmRuntime:
         eligible.sort()
         return eligible[0][3]
 
-    def _finish_attempt_and_requeue_or_unfinished(
+    def _requeue_or_unfinished_task(
         self,
         *,
         task_id: int,
-        attempt_id: int,
         retry_count: int,
-        outcome: str,
         feedback: str,
-        tier1_status: str | None = None,
-        tier1_summary: str | None = None,
-        tier2_verdict: str | None = None,
-        tier2_summary: str | None = None,
-        verdict_json: str | None = None,
-        verifier_agent: str | None = None,
         diff_rel: str | None = None,
     ) -> None:
         bounded_fb = redact_secrets(feedback)[: self.cfg.budgets.swarm_feedback_max_chars]
-        self.db.finish_swarm_attempt(
-            attempt_id,
-            lease_token=self.lease_token,
-            outcome=outcome,
-            verifier_agent=verifier_agent,
-            tier1_status=tier1_status,
-            tier1_summary=tier1_summary,
-            tier2_verdict=tier2_verdict,
-            tier2_summary=tier2_summary,
-            verdict_json=verdict_json,
-            diff_path=diff_rel,
-        )
         if retry_count < self.cfg.swarm.max_retries_per_task:
             self.db.update_swarm_task(
                 task_id,
@@ -3245,6 +3364,41 @@ class _SwarmRuntime:
                 lease_token=self.lease_token,
             )
         self._write_board()
+
+    def _finish_attempt_and_requeue_or_unfinished(
+        self,
+        *,
+        task_id: int,
+        attempt_id: int,
+        retry_count: int,
+        outcome: str,
+        feedback: str,
+        tier1_status: str | None = None,
+        tier1_summary: str | None = None,
+        tier2_verdict: str | None = None,
+        tier2_summary: str | None = None,
+        verdict_json: str | None = None,
+        verifier_agent: str | None = None,
+        diff_rel: str | None = None,
+    ) -> None:
+        self.db.finish_swarm_attempt(
+            attempt_id,
+            lease_token=self.lease_token,
+            outcome=outcome,
+            verifier_agent=verifier_agent,
+            tier1_status=tier1_status,
+            tier1_summary=tier1_summary,
+            tier2_verdict=tier2_verdict,
+            tier2_summary=tier2_summary,
+            verdict_json=verdict_json,
+            diff_path=diff_rel,
+        )
+        self._requeue_or_unfinished_task(
+            task_id=task_id,
+            retry_count=retry_count,
+            feedback=feedback,
+            diff_rel=diff_rel,
+        )
 
     async def _run_tier1_checks(
         self,
@@ -3634,30 +3788,11 @@ class _SwarmRuntime:
 
         retry_count = int(task["retry_count"])
         rate_limit_count = int(task["rate_limit_count"])
-        prior_attempts = self.db.list_swarm_task_attempts(self.run_id, task_id)
-        attempt_no = max((int(a["attempt_no"]) for a in prior_attempts), default=0) + 1
-
-        start_commit = worktrees.run_git(
-            self.integration_wt, ["rev-parse", "--verify", "HEAD"]
-        ).stdout.strip()
-        worker_branch = f"rika/swarm/{self.run_id}/t{task_id}_a{attempt_no}"
-        worker_wt = worktrees.ensure_within_root(
-            self.swarm_wt_root / f"t{task_id}_a{attempt_no}",
-            self.swarm_wt_root,
-            "Worker worktree",
-            error_cls=SwarmError,
-        )
-
         slot_env = {
             **os.environ,
             "RIKA_AGENT_SLOT": str(slot),
             "RIKA_PORT_OFFSET": str(slot * 100),
         }
-        worker_stream_log = (
-            self.streams_dir
-            / f"swarm_{self.run_id}_t{task_id}_a{attempt_no}_worker_{worker_agent}.ndjson"
-        )
-        worker_staging = self.run_staging_dir / f"t{task_id}_a{attempt_no}_worker_{worker_agent}"
         tier1_configured = bool(self.cfg.bakeoff.lint_cmd or self.cfg.bakeoff.test_cmd)
         cli_count_held = True
 
@@ -3676,6 +3811,24 @@ class _SwarmRuntime:
                 self.slot_queue.put_nowait(slot)
 
         try:
+            prior_attempts = self.db.list_swarm_task_attempts(self.run_id, task_id)
+            attempt_no = max((int(a["attempt_no"]) for a in prior_attempts), default=0) + 1
+            start_commit = worktrees.run_git(
+                self.integration_wt, ["rev-parse", "--verify", "HEAD"]
+            ).stdout.strip()
+            worker_branch = f"rika/swarm/{self.run_id}/t{task_id}_a{attempt_no}"
+            worker_wt = worktrees.ensure_within_root(
+                self.swarm_wt_root / f"t{task_id}_a{attempt_no}",
+                self.swarm_wt_root,
+                "Worker worktree",
+                error_cls=SwarmError,
+            )
+            worker_stream_log = (
+                self.streams_dir
+                / f"swarm_{self.run_id}_t{task_id}_a{attempt_no}_worker_{worker_agent}.ndjson"
+            )
+            worker_staging = self.run_staging_dir / f"t{task_id}_a{attempt_no}_worker_{worker_agent}"
+
             add_proc = worktrees.run_git(
                 self.repo_root,
                 ["worktree", "add", "-b", worker_branch, str(worker_wt), start_commit],
@@ -4041,20 +4194,29 @@ class _SwarmRuntime:
             raise
         except Exception as exc:
             _release_cli_count()
-            if attempt_id is not None and self.abort_mode is None:
-                try:
-                    self._finish_attempt_and_requeue_or_unfinished(
-                        task_id=task_id,
-                        attempt_id=attempt_id,
-                        retry_count=retry_count,
-                        outcome="ERROR",
-                        feedback=f"Internal worker pipeline error: {exc}",
-                        tier1_status="SKIPPED",
-                    )
-                except (LeaseError, sqlite3.Error):
-                    pass
             if isinstance(exc, LeaseError):
                 raise
+            if self.abort_mode is None:
+                try:
+                    if attempt_id is not None:
+                        self._finish_attempt_and_requeue_or_unfinished(
+                            task_id=task_id,
+                            attempt_id=attempt_id,
+                            retry_count=retry_count,
+                            outcome="ERROR",
+                            feedback=f"Internal worker pipeline error: {exc}",
+                            tier1_status="SKIPPED",
+                        )
+                    else:
+                        self._requeue_or_unfinished_task(
+                            task_id=task_id,
+                            retry_count=retry_count,
+                            feedback=f"Pre-attempt worker setup failed: {exc}",
+                        )
+                except LeaseError:
+                    raise
+                except sqlite3.Error:
+                    pass
         finally:
             _release_cli_count()
             _release_slot()
@@ -4144,18 +4306,40 @@ class _SwarmRuntime:
     def _has_runnable_or_pending_tasks(self) -> bool:
         tasks = self.db.list_swarm_tasks(self.run_id)
         tasks_by_key = {str(t["task_key"]): t for t in tasks}
+        memo: dict[str, bool] = {}
+        visiting: set[str] = set()
+
+        def _is_transitively_runnable(tkey: str) -> bool:
+            if tkey in memo:
+                return memo[tkey]
+            if tkey in visiting:
+                return False
+            row = tasks_by_key.get(tkey)
+            if row is None:
+                memo[tkey] = False
+                return False
+            st = str(row["status"])
+            if st == "FINISHED" or st in ("RUNNING", "VERIFYING", "REDO"):
+                memo[tkey] = True
+                return True
+            if st != "QUEUED":
+                memo[tkey] = False
+                return False
+            visiting.add(tkey)
+            deps_ok = all(
+                _is_transitively_runnable(str(dep))
+                for dep in (row.get("depends_on") or [])
+            )
+            visiting.remove(tkey)
+            memo[tkey] = deps_ok
+            return deps_ok
+
         for task in tasks:
-            st = task["status"]
+            st = str(task["status"])
             if st in ("RUNNING", "VERIFYING", "REDO"):
                 return True
-            if st == "QUEUED":
-                deps = list(task.get("depends_on") or [])
-                if all(
-                    dep in tasks_by_key
-                    and tasks_by_key[dep]["status"] not in ("INVALID", "CANCELLED", "UNFINISHED")
-                    for dep in deps
-                ):
-                    return True
+            if st == "QUEUED" and _is_transitively_runnable(str(task["task_key"])):
+                return True
         return False
 
     async def _wait_for_active_or_control(self) -> None:

@@ -491,3 +491,108 @@ def test_swarm_parallel_drift_trial_rebase_conflict_and_promote_clean(
     assert not int_wt.exists()
     assert _git(repo, "branch", "--list", "rika/swarm/*").stdout.strip() == ""
     assert db.get_swarm_run(summary.run_id)["cleaned_at"] is not None
+
+
+def test_swarm_clean_preserves_bakeoff_branches_and_promote_conflict_keeps_untracked_rika(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rika.swarm as swarm_mod
+
+    repo = _init_repo(tmp_path, monkeypatch)
+    # Remove `.rika` from `.gitignore` so `.rika/` is untracked & unignored in `repo_root`:
+    # `promote_swarm` conflict recovery must NEVER wipe `.rika/state.sqlite` or untracked files via `git clean -fd`.
+    (repo / ".gitignore").write_text("*.pyc\n", encoding="utf-8")
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-m", "drop .rika from gitignore")
+    (repo / ".rika" / "keep_me.txt").write_text("do not wipe\n", encoding="utf-8")
+
+    # Create a non-swarm Bake-Off branch (`rika/bk1/agy`) that clean_swarm MUST preserve!
+    _git(repo, "branch", "rika/bk1/agy")
+
+    orch_calls = 0
+
+    class _ConflictPromoteAdapter:
+        def __init__(self, name: str) -> None:
+            self.agent_name = name
+
+        async def run_turn(
+            self,
+            prompt: str,
+            cwd: Path,
+            staging_dir: Path,
+            stream_log_path: Path,
+            mode: Literal["READ_ONLY", "WORKTREE_WRITE"],
+            session_id: str | None = None,
+            timeout_sec: int = 300,
+            env: dict[str, str] | None = None,
+            on_event: Any = None,
+            on_spawn: Any = None,
+            task_id: int | None = None,
+            role: Literal["orchestrator", "worker", "verifier"] | None = None,
+        ) -> TurnResult:
+            nonlocal orch_calls
+            del prompt, stream_log_path, session_id, timeout_sec, env, on_event, on_spawn, task_id
+            if role == "orchestrator":
+                orch_calls += 1
+                plan = (
+                    {
+                        "action": "PLAN",
+                        "summary": "Modify app.py",
+                        "tasks": [{"key": "t1", "title": "Update app", "allowed_paths": ["src/app.py"]}],
+                    }
+                    if orch_calls == 1
+                    else {"action": "FINISH", "summary": "Done"}
+                )
+                art = _write_turn_artifact(
+                    staging_dir, self.agent_name, f"```rika-swarm-plan\n{json.dumps(plan)}\n```"
+                )
+                return TurnResult(
+                    status="OK", cli_session_id="o1", artifact_path=art, exit_code=0,
+                    stderr_snippet="", cooldown_sec=None, duration_ms=5,
+                )
+            if mode == "WORKTREE_WRITE":
+                (cwd / "src" / "app.py").write_text("VALUE = 'SWARM_CHANGE'\n", encoding="utf-8")
+                return TurnResult(
+                    status="OK", cli_session_id=None, artifact_path=None, exit_code=0,
+                    stderr_snippet="", cooldown_sec=None, duration_ms=5,
+                )
+            art = _write_turn_artifact(
+                staging_dir,
+                self.agent_name,
+                '```rika-verdict\n{"verdict": "FINISHED", "summary": "LGTM"}\n```',
+            )
+            return TurnResult(
+                status="OK", cli_session_id=None, artifact_path=art, exit_code=0,
+                stderr_snippet="", cooldown_sec=None, duration_ms=5,
+            )
+
+    monkeypatch.setattr(
+        swarm_mod.worktrees,
+        "prepare_ready_adapters",
+        lambda cfg, ready, **kw: {n: (_ConflictPromoteAdapter(n), n) for n in ready},
+    )
+
+    summary = start_swarm(repo, goal="Conflict promote and branch isolation")
+    assert summary.status == "COMPLETED"
+
+    # Conflicting commit on `main` touching `src/app.py`
+    (repo / "src" / "app.py").write_text("VALUE = 'MAIN_CONFLICT'\n", encoding="utf-8")
+    _git(repo, "add", "src/app.py")
+    _git(repo, "commit", "-m", "conflicting main change")
+
+    with pytest.raises(SwarmError) as exc_prom:
+        promote_swarm(repo, merge=True)
+    assert exc_prom.value.status_code == 409
+    assert "Merge conflict" in str(exc_prom.value)
+
+    # `repo_root` merge was aborted cleanly without `git clean -fd`: untracked `.rika/` MUST survive intact!
+    assert (repo / ".rika" / "state.sqlite").is_file()
+    assert (repo / ".rika" / "keep_me.txt").read_text(encoding="utf-8") == "do not wipe\n"
+    assert (repo / "src" / "app.py").read_text(encoding="utf-8") == "VALUE = 'MAIN_CONFLICT'\n"
+    assert "UU " not in _git(repo, "status", "--porcelain").stdout
+
+    # `clean_swarm` deletes `rika/swarm/*` while leaving Bake-Off `rika/bk1/agy` untouched!
+    cleaned = clean_swarm(repo)
+    assert cleaned.cleaned_runs >= 1
+    assert _git(repo, "branch", "--list", "rika/swarm/*").stdout.strip() == ""
+    assert "rika/bk1/agy" in _git(repo, "branch", "--list", "rika/bk1/agy").stdout
