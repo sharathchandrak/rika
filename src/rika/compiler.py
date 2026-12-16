@@ -31,7 +31,7 @@ _HEADING_RE = re.compile(r"^[ \t]{0,3}#{1,6}[ \t]+.+$")
 _BULLET_RE = re.compile(r"^[ \t]*(?:[-*+]|\d+\.)[ \t]+.+$")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 
-_PEER_DATA_TAG_RE = re.compile(r"(?i)<(\s*/?\s*rika_peer_data)")
+_RIKA_TAG_RE = re.compile(r"(?i)<(\s*/?\s*rika_[A-Za-z0-9_]+)")
 _HTML_COMMENT_RE = re.compile(r"<!--|-->")
 
 
@@ -98,9 +98,9 @@ def _normalize_newlines(text: str) -> str:
 
 
 def _sanitize_payload(text: str) -> str:
-    """Redact secrets and neutralize peer-data XML tags and HTML comments."""
+    """Redact secrets and neutralize Rika XML tags and HTML comments."""
     cleaned = redact_secrets(_normalize_newlines(text))
-    cleaned = _PEER_DATA_TAG_RE.sub(r"&lt;\1", cleaned)
+    cleaned = _RIKA_TAG_RE.sub(r"&lt;\1", cleaned)
     cleaned = _HTML_COMMENT_RE.sub(
         lambda m: "&lt;!--" if m.group(0) == "<!--" else "--&gt;",
         cleaned,
@@ -191,26 +191,34 @@ def _join_within_budget(
     return sep.join(kept) if kept else empty
 
 
-def _extract_first_rika_brief_block(
+def _extract_first_fenced_block(
     raw_md: str,
+    info_name: str,
 ) -> tuple[bool, str | None, tuple[int, int] | None]:
-    """Return `(found_opener, block_body, closed_span)` for the first top-level `rika-brief` fence."""
+    """Return `(found_opener, block_body, closed_span)` for the first top-level `info_name` fence."""
+    cleaned_info = info_name.strip()
+    if not cleaned_info:
+        raise ValueError("info_name must be non-empty")
+    open_re = re.compile(
+        rf"^[ \t]{{0,3}}(`{{3,}})\s*{re.escape(cleaned_info)}[ \t]*$",
+        re.IGNORECASE,
+    )
     lines = _normalize_newlines(raw_md).split("\n")
     outer_fence: tuple[str, int] | None = None
-    brief_fence_len: int | None = None
-    brief_start_idx: int | None = None
-    brief_lines: list[str] = []
+    target_fence_len: int | None = None
+    target_start_idx: int | None = None
+    body_lines: list[str] = []
 
     for idx, line in enumerate(lines):
-        if brief_fence_len is not None and brief_start_idx is not None:
+        if target_fence_len is not None and target_start_idx is not None:
             close_m = _FENCE_CLOSE_RE.match(line)
             if (
                 close_m
                 and close_m.group(1)[0] == "`"
-                and len(close_m.group(1)) >= brief_fence_len
+                and len(close_m.group(1)) >= target_fence_len
             ):
-                return True, "\n".join(brief_lines), (brief_start_idx, idx)
-            brief_lines.append(line)
+                return True, "\n".join(body_lines), (target_start_idx, idx)
+            body_lines.append(line)
             continue
 
         if line.lstrip().startswith(">"):
@@ -226,10 +234,10 @@ def _extract_first_rika_brief_block(
                 outer_fence = None
             continue
 
-        brief_m = _OPEN_RIKA_BRIEF_RE.match(line)
-        if brief_m:
-            brief_fence_len = len(brief_m.group(1))
-            brief_start_idx = idx
+        target_m = open_re.match(line)
+        if target_m:
+            target_fence_len = len(target_m.group(1))
+            target_start_idx = idx
             continue
 
         fence_m = _ANY_FENCE_OPEN_RE.match(line)
@@ -239,9 +247,16 @@ def _extract_first_rika_brief_block(
             if not (fence_token[0] == "`" and "`" in info):
                 outer_fence = (fence_token[0], len(fence_token))
 
-    if brief_fence_len is not None:
+    if target_fence_len is not None:
         return True, None, None
     return False, None, None
+
+
+def _extract_first_rika_brief_block(
+    raw_md: str,
+) -> tuple[bool, str | None, tuple[int, int] | None]:
+    """Return `(found_opener, block_body, closed_span)` for the first top-level `rika-brief` fence."""
+    return _extract_first_fenced_block(raw_md, "rika-brief")
 
 
 def _format_brief_data(data: BriefData, max_chars: int) -> str:
