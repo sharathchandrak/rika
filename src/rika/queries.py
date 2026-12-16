@@ -597,6 +597,7 @@ def collect_room_state(repo_root: Path) -> dict[str, Any]:
         events = ro_db.list_events()
         round_agents = ro_db.list_round_agents()
         lease_active = ro_db.is_lease_active()
+        total_turns_by_agent = ro_db.count_agent_total_turns()
         active_by_agent: dict[str, dict[str, Any]] = {}
         for row in ro_db.list_active_processes():
             agent_name = str(row["agent_name"])
@@ -612,6 +613,10 @@ def collect_room_state(repo_root: Path) -> dict[str, Any]:
             str(proc_row["command"])
             if proc_row is not None and proc_row.get("command") is not None
             else None
+        )
+        agent["total_turns"] = max(
+            int(agent["turns"]),
+            int(total_turns_by_agent.get(agent["name"], 0)),
         )
 
     decisions_md = project_decisions_md(decisions, cfg.budgets.decisions_max_chars)

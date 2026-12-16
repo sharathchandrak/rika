@@ -853,7 +853,7 @@ def test_queries_project_none_reported_model_and_zero_turns_on_config_drift(tmp_
         for agent in payload["agents"]:
             assert set(agent) == expected_agent_keys
     for agent in state["agents"]:
-        assert set(agent) == expected_agent_keys | {"is_running", "active_command"}
+        assert set(agent) == expected_agent_keys | {"is_running", "active_command", "total_turns"}
 
     agy = next(a for a in summary["agents"] if a["name"] == "agy")
     assert agy["configured_model"] == "other" and agy["configured_effort"] == "high"
@@ -935,5 +935,100 @@ def test_collect_room_state_projects_live_active_processes_and_ignores_dead_pids
     by_name2 = {a["name"]: a for a in state2["agents"]}
     assert by_name2["claude"]["is_running"] is True
     assert by_name2["claude"]["active_command"] == "critique"
+
+
+def test_collect_room_state_projects_monotonic_total_turns_without_affecting_summary_or_hot(
+    tmp_path: Path,
+) -> None:
+    import tomllib
+    import tomli_w
+
+    repo = tmp_path / "repo"
+    init_blackboard(repo)
+    db = Database(repo / ".rika" / "state.sqlite")
+
+    with db.lease_session("test", os.getpid(), None) as tok:
+        db.create_round(1, 1, "COUNCIL", 2, tok)
+        db.log_event(1, "agy", "TURN_OK", "round 1 ok", lease_token=tok)
+        db.finish_round(1, "COMPLETED", 2, tok, new_phase="COUNCIL", current_round=1)
+
+        db.create_round(2, 1, "CRITIQUE", 2, tok)
+        db.log_event(2, "agy", "TURN_OK", "round 2 ok", lease_token=tok)
+        db.finish_round(2, "COMPLETED", 2, tok, new_phase="CRITIQUE", current_round=2)
+
+        # Bake-off TURN_OK plus non-TURN_OK events for agy
+        db.log_event(None, "agy", "TURN_OK", "bakeoff ok", lease_token=tok)
+        db.log_event(None, "agy", "BAKEOFF_CHECK", "bakeoff check", lease_token=tok)
+        db.log_event(None, "agy", "TURN_ERROR", "turn error", lease_token=tok)
+
+        # Codex has 1 TURN_OK, 1 BAKEOFF_CHECK, and an active session with turn_count=2
+        db.log_event(1, "codex", "TURN_OK", "codex ok", lease_token=tok)
+        db.log_event(None, "codex", "BAKEOFF_CHECK", "codex check", lease_token=tok)
+        db.upsert_session(
+            "codex",
+            "codex-s1",
+            1,
+            2,
+            0,
+            str(repo),
+            "OK",
+            "2026-12-16T00:00:00Z",
+            lease_token=tok,
+            model="",
+            effort="",
+        )
+
+        # System/empty authors must be excluded from per-agent total_turns
+        db.log_event(None, "rika", "TURN_OK", "system", lease_token=tok)
+        db.log_event(None, "", "TURN_OK", "empty author", lease_token=tok)
+
+        # Simulate rika lock archiving active agy session so agy["turns"] == 0
+        db.upsert_session(
+            "agy",
+            "agy-s1",
+            1,
+            2,
+            0,
+            str(repo),
+            "OK",
+            "2026-12-16T00:00:00Z",
+            lease_token=tok,
+            model="",
+            effort="",
+        )
+        db.archive_session("agy", lease_token=tok)
+
+    db_path = repo / ".rika" / "state.sqlite"
+    mtime_before = db_path.stat().st_mtime_ns
+    summary = read_room_summary(repo)
+    hot = read_hot_context(repo)
+    state = collect_room_state(repo)
+    assert db_path.stat().st_mtime_ns == mtime_before
+
+    for payload in (summary, hot):
+        for agent in payload["agents"]:
+            assert "total_turns" not in agent
+            assert len(agent) == 12
+
+    by_name = {a["name"]: a for a in state["agents"]}
+    assert by_name["agy"]["turns"] == 0
+    assert by_name["agy"]["total_turns"] == 3
+    assert by_name["codex"]["turns"] == 2
+    assert by_name["codex"]["total_turns"] == 2
+    assert by_name["claude"]["turns"] == 0
+    assert by_name["claude"]["total_turns"] == 0
+
+    # Simulate config drift for codex without touching SQLite
+    cfg_path = repo / ".rika" / "config.toml"
+    cfg_raw = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+    cfg_raw["agents"]["codex"]["model"] = "drifted-model"
+    cfg_path.write_text(tomli_w.dumps(cfg_raw), encoding="utf-8")
+
+    state_drifted = collect_room_state(repo)
+    assert db_path.stat().st_mtime_ns == mtime_before
+    by_name_drifted = {a["name"]: a for a in state_drifted["agents"]}
+    assert by_name_drifted["codex"]["turns"] == 0
+    assert by_name_drifted["codex"]["total_turns"] == 1
+
 
 

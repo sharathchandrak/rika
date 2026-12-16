@@ -538,6 +538,22 @@ def _sql_list_active_processes(conn: sqlite3.Connection, room_id: str) -> list[d
     return [_row_to_dict(row) for row in rows]
 
 
+def _sql_count_agent_total_turns(conn: sqlite3.Connection, room_id: str) -> dict[str, int]:
+    rows = conn.execute(
+        """
+        SELECT author, COUNT(*) AS cnt
+        FROM events
+        WHERE room_id = ?
+          AND author != 'rika'
+          AND author != ''
+          AND type = 'TURN_OK'
+        GROUP BY author
+        """,
+        (room_id,),
+    ).fetchall()
+    return {str(row["author"]): int(row["cnt"]) for row in rows}
+
+
 def _is_lease_row_live(row: sqlite3.Row, now: datetime) -> bool:
     is_unexpired = _parse_utc(row["expires_at"]) > now
     is_alive = _is_process_alive(int(row["owner_pid"]), row["owner_create_time"])
@@ -653,6 +669,11 @@ class _ReadQueryMixin:
         """List registered active processes for `room_id` ordered newest first."""
         with self._read_connection() as conn:
             return _sql_list_active_processes(conn, room_id)
+
+    def count_agent_total_turns(self, room_id: str = "default") -> dict[str, int]:
+        """Return cumulative ``TURN_OK`` counts keyed by agent author for ``room_id``."""
+        with self._read_connection() as conn:
+            return _sql_count_agent_total_turns(conn, room_id)
 
     def is_lease_active(
         self,

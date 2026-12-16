@@ -1626,3 +1626,201 @@ print(json.dumps({"event": "result", "result": {"conversation_id": "tel-1", "sta
     ]
 
 
+def test_bakeoff_lifecycle_events_emit_concise_detail_and_keep_full_diagnostics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import rika.bakeoff as bakeoff_mod
+
+    repo, _ = _prepare_locked_git_repo(tmp_path, monkeypatch)
+    db = Database(repo / ".rika" / "state.sqlite")
+
+    fake_agy_ok = _write_script(
+        tmp_path,
+        "fake_agy_concise_ok",
+        """
+import json
+from pathlib import Path
+
+Path("app.py").write_text("def greet():\\n    return 'concise ok'\\n", encoding="utf-8")
+print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "ok"}}), flush=True)
+""",
+    )
+    _patch_fake_binaries(monkeypatch, {"agy": fake_agy_ok})
+    _update_config(
+        repo,
+        {
+            '[agents.codex]\nadapter = "codex"\nenabled = true': '[agents.codex]\nadapter = "codex"\nenabled = false',
+            '[agents.claude]\nadapter = "claude"\nenabled = true': '[agents.claude]\nadapter = "claude"\nenabled = false',
+        },
+    )
+
+    # Site 1a: bootstrap failure with exit code 2 and multiline stderr
+    bs_fail = _write_script(
+        tmp_path,
+        "bs_multiline_fail",
+        "import sys; sys.stderr.write('bs err line1\\nbs err line2\\n'); sys.exit(2)\n",
+    )
+    bs_fail_argv = f"[{json.dumps(sys.executable)}, {json.dumps(str(bs_fail))}]"
+    _update_config(repo, {"bootstrap_cmd = []": f"bootstrap_cmd = {bs_fail_argv}"})
+
+    events_bs: list[StreamEvent] = []
+    res_bs = run_bakeoff(repo, on_event=events_bs.append)
+    assert res_bs.results[0].status == "ERROR"
+    ev_bs = events_bs[-1]
+    assert (ev_bs.activity, ev_bs.sub_activity) == ("error", "bootstrap")
+    assert ev_bs.detail == "Bootstrap failed (exit 2)"
+    assert "\n" not in (ev_bs.detail or "")
+    assert "bs err line1\nbs err line2" in ev_bs.text.replace("\r\n", "\n")
+    row_bs = db.get_worktree(res_bs.results[0].worktree_id)
+    assert row_bs is not None and "bs err line1\nbs err line2" in (
+        row_bs["check_summary"] or ""
+    ).replace("\r\n", "\n")
+
+    # Site 1b: bootstrap failure with exit_code=None (timeout)
+    with monkeypatch.context() as mp:
+        async def _fake_bs_timeout(*args, **kwargs):
+            return (False, None, "bootstrap_cmd timed out after 1s\nextra detail", 1000)
+
+        mp.setattr(bakeoff_mod, "_run_single_check_step", _fake_bs_timeout)
+        events_bs_none: list[StreamEvent] = []
+        res_bs_none = run_bakeoff(repo, on_event=events_bs_none.append)
+    ev_bs_none = events_bs_none[-1]
+    assert (ev_bs_none.activity, ev_bs_none.sub_activity) == ("error", "bootstrap")
+    assert ev_bs_none.detail == "Bootstrap failed"
+    assert "\n" not in (ev_bs_none.detail or "")
+    assert "bootstrap_cmd timed out after 1s\nextra detail" in ev_bs_none.text.replace("\r\n", "\n")
+    row_bs_none = db.get_worktree(res_bs_none.results[0].worktree_id)
+    assert row_bs_none is not None and "bootstrap_cmd timed out after 1s\nextra detail" in (
+        row_bs_none["check_summary"] or ""
+    ).replace("\r\n", "\n")
+
+    _update_config(repo, {f"bootstrap_cmd = {bs_fail_argv}": "bootstrap_cmd = []"})
+
+    # Site 2a: authoring turn ERROR with multiline error
+    fake_agy_err = _write_script(
+        tmp_path,
+        "fake_agy_err",
+        """
+import json
+print(json.dumps({"event": "result", "result": {"status": "ERROR", "error": "auth line1\\nauth line2"}}), flush=True)
+""",
+    )
+    with monkeypatch.context() as mp:
+        _patch_fake_binaries(mp, {"agy": fake_agy_err})
+        events_auth_err: list[StreamEvent] = []
+        res_auth_err = run_bakeoff(repo, on_event=events_auth_err.append)
+    ev_auth_err = events_auth_err[-1]
+    assert (ev_auth_err.activity, ev_auth_err.sub_activity) == ("error", None)
+    assert ev_auth_err.detail == "Authoring failed (ERROR)"
+    assert "\n" not in (ev_auth_err.detail or "")
+    assert "auth line1\nauth line2" in ev_auth_err.text.replace("\r\n", "\n")
+    row_auth_err = db.get_worktree(res_auth_err.results[0].worktree_id)
+    assert row_auth_err is not None and "auth line1\nauth line2" in (
+        row_auth_err["check_summary"] or ""
+    ).replace("\r\n", "\n")
+
+    # Site 2b: authoring turn TIMEOUT with multiline error
+    fake_agy_timeout = _write_script(
+        tmp_path,
+        "fake_agy_timeout",
+        """
+import json
+print(json.dumps({"event": "result", "result": {"status": "ERROR", "error": "timeout line1\\ntimeout line2", "finished_reason": "print_timeout"}}), flush=True)
+""",
+    )
+    with monkeypatch.context() as mp:
+        _patch_fake_binaries(mp, {"agy": fake_agy_timeout})
+        events_auth_to: list[StreamEvent] = []
+        res_auth_to = run_bakeoff(repo, on_event=events_auth_to.append)
+    ev_auth_to = events_auth_to[-1]
+    assert (ev_auth_to.activity, ev_auth_to.sub_activity) == ("error", None)
+    assert ev_auth_to.detail == "Authoring failed (TIMEOUT)"
+    assert "\n" not in (ev_auth_to.detail or "")
+    assert "timeout line1\ntimeout line2" in ev_auth_to.text.replace("\r\n", "\n")
+    row_auth_to = db.get_worktree(res_auth_to.results[0].worktree_id)
+    assert row_auth_to is not None and "timeout line1\ntimeout line2" in (
+        row_auth_to["check_summary"] or ""
+    ).replace("\r\n", "\n")
+
+    # Site 3: diff capture failure with multiline error
+    with monkeypatch.context() as mp:
+        mp.setattr(
+            bakeoff_mod,
+            "_capture_git_diff_sync",
+            lambda wt_path, base_commit: (False, "line1\nline2 diff error"),
+        )
+        events_diff: list[StreamEvent] = []
+        res_diff = run_bakeoff(repo, on_event=events_diff.append)
+    ev_diff = events_diff[-1]
+    assert (ev_diff.activity, ev_diff.sub_activity) == ("error", "diff")
+    assert ev_diff.detail == "Diff capture failed"
+    assert "\n" not in (ev_diff.detail or "")
+    assert "line2 diff error" in ev_diff.text
+    row_diff = db.get_worktree(res_diff.results[0].worktree_id)
+    assert row_diff is not None and "line2 diff error" in (row_diff["check_summary"] or "")
+
+    # Site 4a: verification checks pass with multiline output
+    test_pass = _write_script(
+        tmp_path,
+        "test_multiline_pass",
+        "print('pass line1\\npass line2')\n",
+    )
+    test_pass_argv = f"[{json.dumps(sys.executable)}, {json.dumps(str(test_pass))}]"
+    _update_config(repo, {"test_cmd = []": f"test_cmd = {test_pass_argv}"})
+
+    events_pass: list[StreamEvent] = []
+    res_pass = run_bakeoff(repo, on_event=events_pass.append)
+    assert res_pass.results[0].status == "PASSED"
+    ev_pass = events_pass[-1]
+    assert (ev_pass.activity, ev_pass.sub_activity) == ("done", None)
+    assert ev_pass.detail == "Checks passed (exit 0)"
+    assert "\n" not in (ev_pass.detail or "")
+    assert "pass line1\npass line2" in ev_pass.text.replace("\r\n", "\n")
+    row_pass = db.get_worktree(res_pass.results[0].worktree_id)
+    assert row_pass is not None and "pass line1\npass line2" in (
+        row_pass["check_summary"] or ""
+    ).replace("\r\n", "\n")
+
+    # Site 4b: verification checks fail with exit code 4 and multiline failure trace
+    test_fail = _write_script(
+        tmp_path,
+        "test_multiline_fail",
+        "import sys; sys.stderr.write('fail line1\\nfail line2\\n'); sys.exit(4)\n",
+    )
+    test_fail_argv = f"[{json.dumps(sys.executable)}, {json.dumps(str(test_fail))}]"
+    _update_config(repo, {f"test_cmd = {test_pass_argv}": f"test_cmd = {test_fail_argv}"})
+
+    events_fail: list[StreamEvent] = []
+    res_fail = run_bakeoff(repo, on_event=events_fail.append)
+    assert res_fail.results[0].status == "FAILED"
+    ev_fail = events_fail[-1]
+    assert (ev_fail.activity, ev_fail.sub_activity) == ("error", None)
+    assert ev_fail.detail == "Checks failed (exit 4)"
+    assert "\n" not in (ev_fail.detail or "")
+    assert "fail line1\nfail line2" in ev_fail.text.replace("\r\n", "\n")
+    row_fail = db.get_worktree(res_fail.results[0].worktree_id)
+    assert row_fail is not None and "fail line1\nfail line2" in (
+        row_fail["check_summary"] or ""
+    ).replace("\r\n", "\n")
+
+    # Site 4c: verification checks fail with check_exit_code=None (timeout)
+    with monkeypatch.context() as mp:
+        async def _fake_checks_timeout(*args, **kwargs):
+            return ("FAILED", None, "test_cmd timed out\ndetail", 1000)
+
+        mp.setattr(bakeoff_mod, "_run_verification_checks", _fake_checks_timeout)
+        events_chk_none: list[StreamEvent] = []
+        res_chk_none = run_bakeoff(repo, on_event=events_chk_none.append)
+    ev_chk_none = events_chk_none[-1]
+    assert (ev_chk_none.activity, ev_chk_none.sub_activity) == ("error", None)
+    assert ev_chk_none.detail == "Checks failed"
+    assert "\n" not in (ev_chk_none.detail or "")
+    assert "test_cmd timed out\ndetail" in ev_chk_none.text.replace("\r\n", "\n")
+    row_chk_none = db.get_worktree(res_chk_none.results[0].worktree_id)
+    assert row_chk_none is not None and "test_cmd timed out\ndetail" in (
+        row_chk_none["check_summary"] or ""
+    ).replace("\r\n", "\n")
+
+
+

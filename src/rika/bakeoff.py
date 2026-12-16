@@ -714,6 +714,32 @@ async def _run_single_check_step(
     return (True, 0, redact_secrets(msg), out.duration_ms)
 
 
+def _format_lifecycle_detail(
+    stage: Literal["bootstrap", "authoring", "diff", "checks"],
+    *,
+    status: str | None = None,
+    exit_code: int | None = None,
+) -> str:
+    """Format a concise single-line lifecycle detail string for stream badges."""
+    if stage == "bootstrap":
+        return (
+            f"Bootstrap failed (exit {exit_code})"
+            if exit_code is not None
+            else "Bootstrap failed"
+        )
+    if stage == "authoring":
+        return f"Authoring failed ({status or 'ERROR'})"
+    if stage == "diff":
+        return "Diff capture failed"
+    if status == "PASSED":
+        return "Checks passed (exit 0)"
+    return (
+        f"Checks failed (exit {exit_code})"
+        if exit_code is not None
+        else "Checks failed"
+    )
+
+
 def _emit_lifecycle_event(
     stream_log_path: Path,
     agent_name: str,
@@ -910,7 +936,7 @@ async def _run_candidate(
                 kind="stderr",
                 text=bs_summary,
                 activity="error",
-                detail=bs_summary,
+                detail=_format_lifecycle_detail("bootstrap", exit_code=bs_code),
                 sub_activity="bootstrap",
                 on_event=on_event,
             )
@@ -978,7 +1004,7 @@ async def _run_candidate(
             kind="stderr",
             text=summary,
             activity="error",
-            detail=summary,
+            detail=_format_lifecycle_detail("authoring", status=turn_res.status),
             sub_activity=None,
             on_event=on_event,
         )
@@ -1024,7 +1050,7 @@ async def _run_candidate(
             kind="stderr",
             text=diff_err,
             activity="error",
-            detail=diff_err,
+            detail=_format_lifecycle_detail("diff"),
             sub_activity="diff",
             on_event=on_event,
         )
@@ -1071,7 +1097,11 @@ async def _run_candidate(
         kind="status" if status == "PASSED" else "stderr",
         text=check_summary,
         activity="done" if status == "PASSED" else "error",
-        detail=check_summary,
+        detail=_format_lifecycle_detail(
+            "checks",
+            status=status,
+            exit_code=check_exit_code,
+        ),
         sub_activity=None,
         on_event=on_event,
     )
