@@ -40,7 +40,7 @@ from rika.fs_safety import (
     assert_contained_file,
     is_link_or_junction,
 )
-from rika.proc import get_process_create_time, reap_process_tree
+from rika.proc import get_process_create_time, is_process_alive, reap_process_tree
 from rika.prompts import (
     build_swarm_orchestrator_prompt,
     build_swarm_verifier_prompt,
@@ -720,9 +720,13 @@ def _write_swarm_board(
     cfg: RikaConfig,
     db: Database,
     run_id: str,
-    lease_token: str,
+    lease_token: str | None,
+    *,
+    verify_lease: bool = True,
 ) -> None:
-    db.verify_lease_held(lease_token)
+    if verify_lease:
+        assert lease_token is not None
+        db.verify_lease_held(lease_token)
     run = db.get_swarm_run(run_id)
     if run is None:
         return
@@ -1147,6 +1151,7 @@ def prepare_swarm_start(
             )
             raise SwarmError(f"Failed to create integration worktree: {detail}")
 
+        run_row: dict[str, Any] | None = None
         try:
             orch_profile = cfg.agents[orch_agent]
             run_row = db.create_swarm_run(
@@ -1166,16 +1171,29 @@ def prepare_swarm_start(
                 lease_token=lease_token,
             )
             _write_swarm_board(repo_root, cfg, db, run_id, lease_token)
-        except BaseException:
-            worktrees.rollback_created_worktrees(
-                repo_root,
-                [(integration_branch, integration_wt)],
-                swarm_wt_root,
-                f"swarm_{run_id}",
-                [],
-                run_git_fn=worktrees.run_git,
-                error_cls=SwarmError,
-            )
+        except BaseException as exc:
+            try:
+                worktrees.rollback_created_worktrees(
+                    repo_root,
+                    [(integration_branch, integration_wt)],
+                    swarm_wt_root,
+                    f"swarm_{run_id}",
+                    [],
+                    run_git_fn=worktrees.run_git,
+                    error_cls=SwarmError,
+                )
+            finally:
+                if run_row is not None:
+                    reason = redact_secrets(f"Swarm startup failed: {exc!r}")
+                    try:
+                        db.recover_aborted_swarm_run(
+                            run_id,
+                            status="FAILED",
+                            stop_reason=reason,
+                            lease_token=lease_token,
+                        )
+                    except (LeaseError, sqlite3.Error, KeyError):
+                        pass
             raise
 
         if not hold_lease:
@@ -1211,20 +1229,29 @@ def prepare_swarm_resume(
     if status == "PAUSING":
         try:
             _, _, _ = db.submit_swarm_control(run_id, "RESUME")
+            updated = db.get_swarm_run(run_id) or latest
+            return run_id, None, updated, True
         except KeyError as exc:
             raise SwarmError(str(exc), status_code=404) from exc
-        except ValueError as exc:
-            raise SwarmError(str(exc), status_code=400) from exc
-        except LeaseError as exc:
-            raise SwarmError(str(exc), status_code=409) from exc
-        updated = db.get_swarm_run(run_id) or latest
-        return run_id, None, updated, True
+        except (ValueError, LeaseError) as exc:
+            re_read = db.get_latest_swarm_run()
+            if re_read is None:
+                raise SwarmError(f"Swarm run not found: {run_id}", status_code=404) from exc
+            latest = re_read
+            run_id = str(latest["id"])
+            status = str(latest["status"])
+            if status == "RUNNING":
+                raise SwarmError("Swarm run is already RUNNING.", status_code=409) from exc
+            if status == "PAUSING":
+                raise SwarmError(str(exc), status_code=409) from exc
 
     if latest.get("cleaned_at") is not None or status in ("COMPLETED", "FAILED", "CANCELLED"):
         raise SwarmError(
             f"Cannot resume swarm run '{run_id}' (status={status}, cleaned={latest.get('cleaned_at') is not None}).",
             status_code=400,
         )
+    if not hold_lease:
+        return run_id, None, latest, False
 
     try:
         lease_token = db.acquire_lease(
@@ -2156,7 +2183,7 @@ def _cleanup_swarm_branches(
             continue
         if del_proc.returncode == 0:
             removed_branches += 1
-        else:
+        elif "not found" not in (del_proc.stderr or "").lower():
             detail = del_proc.stderr.strip() or del_proc.stdout.strip() or f"exit={del_proc.returncode}"
             warnings.append(f"Failed to delete swarm branch '{branch}': {detail}")
     return removed_branches
@@ -2277,17 +2304,26 @@ def clean_swarm(repo_root: Path) -> SwarmCleanSummary:
             pruned_logs = 0
             staging_root = get_staging_root(repo_root)
             streams_dir = staging_root / "streams"
-            if streams_dir.is_dir():
+            if streams_dir.is_dir() and not is_link_or_junction(streams_dir):
                 for item in sorted(streams_dir.glob("swarm_*.ndjson")):
-                    if item.is_file() or item.is_symlink():
+                    if is_link_or_junction(item) or item.is_file():
                         try:
-                            item.unlink()
+                            worktrees._unlink_symlink_or_junction(item)
                             pruned_logs += 1
                         except OSError as exc:
                             warnings.append(f"Failed to remove swarm stream log '{item}': {exc}")
-            if staging_root.is_dir():
+            if staging_root.is_dir() and not is_link_or_junction(staging_root):
                 for entry in sorted(staging_root.iterdir()):
-                    if entry.name.startswith("swarm_") and entry.is_dir() and not entry.is_symlink():
+                    if not entry.name.startswith("swarm_"):
+                        continue
+                    if is_link_or_junction(entry):
+                        try:
+                            worktrees._unlink_symlink_or_junction(entry)
+                            pruned_logs += 1
+                        except OSError as exc:
+                            warnings.append(f"Failed to remove symlinked swarm staging entry '{entry}': {exc}")
+                        continue
+                    if entry.is_dir():
                         try:
                             shutil.rmtree(entry, ignore_errors=False)
                             pruned_logs += 1
@@ -2487,6 +2523,7 @@ class _SwarmRuntime:
         self.active_merge_task: asyncio.Task[bool] | None = None
         self.abort_mode: Literal["PAUSE_IMMEDIATE", "CANCEL"] | None = None
         self.abort_ctrl_id: int | None = None
+        self._aborted_cleanup = False
         self.limit_interrupted_reason: str | None = None
         self.heartbeat_task: asyncio.Task[None] | None = None
 
@@ -2593,10 +2630,16 @@ class _SwarmRuntime:
             pid = int(row["pid"])
             pgid = row.get("pgid")
             pct = row.get("process_create_time")
-            await asyncio.to_thread(reap_process_tree, pid, pgid, pct)
+            reaped = await asyncio.to_thread(reap_process_tree, pid, pgid, pct)
             try:
                 self.db.unregister_process(pid, lease_token=self.lease_token)
-            except (LeaseError, sqlite3.Error):
+            except LeaseError:
+                if reaped or not await asyncio.to_thread(is_process_alive, pid, pct):
+                    try:
+                        self.db.unregister_process(pid, lease_token=None)
+                    except sqlite3.Error:
+                        pass
+            except sqlite3.Error:
                 pass
 
         await asyncio.gather(*(_reap_one(row) for row in targets), return_exceptions=True)
@@ -2785,6 +2828,7 @@ class _SwarmRuntime:
     async def _abort_and_finalize(self) -> SwarmRunSummary:
         """Shield active merge, cancel other tasks, reap swarm PIDs (<2s), and finalize run."""
         mode = self.abort_mode or "PAUSE_IMMEDIATE"
+        self._aborted_cleanup = True
 
         # 1. Await any atomic merge currently inside `merge_lock`
         if self.active_merge_task is not None and not self.active_merge_task.done():
@@ -2851,6 +2895,7 @@ class _SwarmRuntime:
 
     async def _finalize_interrupted(self, reason: str) -> SwarmRunSummary:
         """Mark active tasks/attempts `INTERRUPTED`, preserve branches, and exit cleanly."""
+        self._aborted_cleanup = True
         if self.active_merge_task is not None and not self.active_merge_task.done():
             await asyncio.gather(self.active_merge_task, return_exceptions=True)
 
@@ -2936,6 +2981,15 @@ class _SwarmRuntime:
         """Sleep up to `seconds` waking early on `wake_event`, `heartbeat_task`, or `0.5s` poll."""
         deadline = time.monotonic() + max(0.0, seconds)
         while time.monotonic() < deadline:
+            if self.heartbeat_task is not None and self.heartbeat_task.done():
+                me = asyncio.current_task()
+                await worktrees.abort_on_heartbeat_done(
+                    self.heartbeat_task,
+                    {t for t in self.active_worker_tasks if t is not me},
+                    [t for t in self.active_worker_tasks if t is not me],
+                    error_cls=SwarmError,
+                    label="swarm execution",
+                )
             self._process_pending_controls()
             if self.abort_mode is not None:
                 return
@@ -2951,11 +3005,14 @@ class _SwarmRuntime:
             if not wake_wait.done():
                 wake_wait.cancel()
                 await asyncio.gather(wake_wait, return_exceptions=True)
-            if self.heartbeat_task is not None and self.heartbeat_task in done:
+            if self.heartbeat_task is not None and (
+                self.heartbeat_task in done or self.heartbeat_task.done()
+            ):
+                me = asyncio.current_task()
                 await worktrees.abort_on_heartbeat_done(
                     self.heartbeat_task,
-                    set(self.active_worker_tasks),
-                    list(self.active_worker_tasks),
+                    {t for t in self.active_worker_tasks if t is not me},
+                    [t for t in self.active_worker_tasks if t is not me],
                     error_cls=SwarmError,
                     label="swarm execution",
                 )
@@ -3014,10 +3071,6 @@ class _SwarmRuntime:
                     )
                 return "FAILED", "All eligible orchestrator CLI(s) failed or timed out."
 
-            ok_budget, budget_reason = self._reserve_llm_turn()
-            if not ok_budget:
-                return "INTERRUPTED", budget_reason
-
             decisions_md = self._read_decisions_md()
             existing_tasks = self.db.list_swarm_tasks(self.run_id)
             board_md = render_swarm_board_md(
@@ -3058,6 +3111,14 @@ class _SwarmRuntime:
             self.active_cli_counts[orch_agent] = self.active_cli_counts.get(orch_agent, 0) + 1
             try:
                 async with self.cli_semaphores[orch_agent]:
+                    if self.abort_mode is not None:
+                        return "ABORT", None
+                    if self.db.get_agent_health(orch_agent).get("cooldown_until") is not None:
+                        excluded.add(orch_agent)
+                        continue
+                    ok_budget, budget_reason = self._reserve_llm_turn()
+                    if not ok_budget:
+                        return "INTERRUPTED", budget_reason
                     self._emit_event(
                         stream_log_path=stream_log_path,
                         agent_name=orch_agent,
@@ -3302,10 +3363,13 @@ class _SwarmRuntime:
                 if finalized:
                     self._write_board()
                     return "COMPLETED", plan.summary.strip() or "All tasks finished"
-                # A PENDING control arrived before exit; drain controls and continue!
+                # A PENDING control arrived or PAUSING is active; drain controls and pause or continue!
                 self._process_pending_controls()
                 if self.abort_mode is not None:
                     return "ABORT", None
+                latest_run = self.db.get_swarm_run(self.run_id)
+                if latest_run is not None and latest_run["status"] == "PAUSING":
+                    return "PAUSED", "Paused gracefully by user"
                 return "CONTINUE", None
 
             if cycle_no == 0 and bool(run["review_plan"]):
@@ -3504,11 +3568,6 @@ class _SwarmRuntime:
                 if self.abort_mode is not None:
                     return None
 
-                ok_budget, budget_reason = self._reserve_llm_turn()
-                if not ok_budget:
-                    self.limit_interrupted_reason = budget_reason
-                    return None
-
                 prof = self.cfg.agents[verifier_agent]
                 adapter, executable = self._get_adapter_tuple(verifier_agent)
                 stream_log_path = (
@@ -3529,11 +3588,17 @@ class _SwarmRuntime:
                 self.active_cli_counts[verifier_agent] = self.active_cli_counts.get(verifier_agent, 0) + 1
                 try:
                     async with self.cli_semaphores[verifier_agent]:
+                        if self.abort_mode is not None:
+                            return None
                         # Re-check cooldown after acquiring semaphore in case another role hit 429
                         if self.db.get_agent_health(verifier_agent).get("cooldown_until") is not None:
                             excluded.add(verifier_agent)
                             failed_to_next_peer = True
                             break
+                        ok_budget, budget_reason = self._reserve_llm_turn()
+                        if not ok_budget:
+                            self.limit_interrupted_reason = budget_reason
+                            return None
 
                         self._emit_event(
                             stream_log_path=stream_log_path,
@@ -3652,6 +3717,7 @@ class _SwarmRuntime:
         final_tier1_summary = tier1_summary
 
         if cur_int_head != last_seen_int_head:
+            _reset_git_worktree_clean(worker_wt, abort_ops=True)
             rebased_ok, conflict_msg = self._try_rebase_onto_integration(
                 worker_wt, cur_int_head
             )
@@ -3776,6 +3842,7 @@ class _SwarmRuntime:
     ) -> None:
         """Execute Worker turn -> Pre-test diff/commit -> Trial-rebase + Tier 1 -> Tier 2 -> Merge."""
         worker_wt: Path | None = None
+        created_worker_branch: str | None = None
         slot_released = False
         attempt_id: int | None = None
         task = self.db.get_swarm_task(task_id, self.run_id)
@@ -3836,6 +3903,7 @@ class _SwarmRuntime:
             if add_proc.returncode != 0:
                 detail = add_proc.stderr.strip() or add_proc.stdout.strip() or f"exit={add_proc.returncode}"
                 raise SwarmError(f"git worktree add failed for task #{task_id}: {detail}")
+            created_worker_branch = worker_branch
 
             attempt_id = self.db.create_swarm_attempt(
                 task_id=task_id,
@@ -3880,19 +3948,6 @@ class _SwarmRuntime:
                     return
 
             # Worker LLM turn under global per-CLI semaphore (`session_id=None` always!)
-            ok_budget, budget_reason = self._reserve_llm_turn()
-            if not ok_budget:
-                _release_cli_count()
-                self.limit_interrupted_reason = budget_reason
-                self.db.finish_swarm_attempt(
-                    attempt_id, lease_token=self.lease_token, outcome="INTERRUPTED"
-                )
-                self.db.update_swarm_task(
-                    task_id, status="INTERRUPTED", lease_token=self.lease_token
-                )
-                self._write_board()
-                return
-
             decisions_md = self._read_decisions_md()
             last_diff_text = self._read_task_diff_text(task.get("last_diff_path"))
             prompt = build_swarm_worker_prompt(
@@ -3911,6 +3966,36 @@ class _SwarmRuntime:
             adapter, executable = self._get_adapter_tuple(worker_agent)
             try:
                 async with self.cli_semaphores[worker_agent]:
+                    if self.abort_mode is not None:
+                        return
+                    if self.db.get_agent_health(worker_agent).get("cooldown_until") is not None:
+                        _release_cli_count()
+                        self.db.finish_swarm_attempt(
+                            attempt_id,
+                            lease_token=self.lease_token,
+                            outcome="RATE_LIMITED",
+                            tier1_status="SKIPPED",
+                        )
+                        self.db.update_swarm_task(
+                            task_id,
+                            status="QUEUED",
+                            last_feedback=f"Worker '{worker_agent}' entered cooldown before turn start; requeuing",
+                            lease_token=self.lease_token,
+                        )
+                        self._write_board()
+                        return
+                    ok_budget, budget_reason = self._reserve_llm_turn()
+                    if not ok_budget:
+                        _release_cli_count()
+                        self.limit_interrupted_reason = budget_reason
+                        self.db.finish_swarm_attempt(
+                            attempt_id, lease_token=self.lease_token, outcome="INTERRUPTED"
+                        )
+                        self.db.update_swarm_task(
+                            task_id, status="INTERRUPTED", lease_token=self.lease_token
+                        )
+                        self._write_board()
+                        return
                     self._emit_event(
                         stream_log_path=worker_stream_log,
                         agent_name=worker_agent,
@@ -4032,6 +4117,7 @@ class _SwarmRuntime:
                     self.integration_wt, ["rev-parse", "--verify", "HEAD"]
                 ).stdout.strip()
             if last_seen_int_head != start_commit:
+                _reset_git_worktree_clean(worker_wt, abort_ops=True)
                 rebased_ok, conflict_msg = self._try_rebase_onto_integration(
                     worker_wt, last_seen_int_head
                 )
@@ -4065,8 +4151,6 @@ class _SwarmRuntime:
                 task_id=task_id,
                 role="worker",
             )
-            # Release worker slot cleanly after Tier 1 checks finish
-            _release_slot()
 
             if tier1_status == "FAILED":
                 self._finish_attempt_and_requeue_or_unfinished(
@@ -4194,7 +4278,11 @@ class _SwarmRuntime:
             raise
         except Exception as exc:
             _release_cli_count()
-            if isinstance(exc, LeaseError):
+            if (
+                isinstance(exc, LeaseError)
+                or isinstance(exc.__cause__, LeaseError)
+                or (self.heartbeat_task is not None and self.heartbeat_task.done())
+            ):
                 raise
             if self.abort_mode is None:
                 try:
@@ -4220,7 +4308,8 @@ class _SwarmRuntime:
         finally:
             _release_cli_count()
             _release_slot()
-            if worker_wt is not None:
+            skip_abort_wt_cleanup = self.abort_mode is not None or self._aborted_cleanup
+            if worker_wt is not None and (not skip_abort_wt_cleanup or attempt_id is None):
                 worktrees.remove_worktree_entry(
                     self.repo_root,
                     worker_wt,
@@ -4229,6 +4318,11 @@ class _SwarmRuntime:
                     run_git_fn=worktrees.run_git,
                 )
                 worktrees.run_git(self.repo_root, ["worktree", "prune"])
+            if attempt_id is None and created_worker_branch is not None:
+                try:
+                    worktrees.run_git(self.repo_root, ["branch", "-D", created_worker_branch])
+                except OSError:
+                    pass
 
     def _dispatch_ready_tasks(self) -> tuple[int, bool]:
         """Dispatch dependency- & scope-ready `QUEUED` tasks; return `(dispatched, all_cooled_down)`."""
@@ -4510,6 +4604,7 @@ class _SwarmRuntime:
                 if outcome == "INTERRUPTED":
                     return await self._finalize_interrupted(reason or "Interrupted")
         finally:
+            self._aborted_cleanup = True
             for task in list(self.active_worker_tasks):
                 if not task.done():
                     task.cancel()
@@ -4519,6 +4614,105 @@ class _SwarmRuntime:
                 if not self.heartbeat_task.done():
                     self.heartbeat_task.cancel()
                 await asyncio.gather(self.heartbeat_task, return_exceptions=True)
+
+
+def _recover_aborted_coordinator_state(
+    *,
+    repo_root: Path,
+    rika_dir: Path,
+    db: Database,
+    cfg: RikaConfig | None,
+    run_id: str,
+    lease_token: str,
+    exc: BaseException,
+) -> None:
+    """Persist `'INTERRUPTED'` state, reconcile git, and refresh board after unexpected abort."""
+    try:
+        run_row = db.get_swarm_run(run_id)
+    except sqlite3.Error:
+        return
+    if run_row is None or str(run_row["status"]) not in ("RUNNING", "PAUSING"):
+        return
+
+    reason = (
+        "Aborted unexpectedly: coordinator cancelled"
+        if isinstance(exc, asyncio.CancelledError)
+        else redact_secrets(f"Aborted unexpectedly: {exc!r}")
+    )
+
+    lease_lost = False
+    try:
+        for task in db.list_swarm_tasks(run_id):
+            if task["status"] in ("RUNNING", "VERIFYING"):
+                db.update_swarm_task(
+                    int(task["id"]), status="INTERRUPTED", lease_token=lease_token
+                )
+        for att in db.list_swarm_task_attempts(run_id):
+            if att["outcome"] == "RUNNING":
+                db.finish_swarm_attempt(
+                    int(att["id"]), lease_token=lease_token, outcome="INTERRUPTED"
+                )
+        db.update_swarm_run(
+            run_id,
+            status="INTERRUPTED",
+            stop_reason=reason,
+            lease_token=lease_token,
+        )
+    except LeaseError:
+        lease_lost = True
+        try:
+            db.recover_aborted_swarm_run(
+                run_id,
+                status="INTERRUPTED",
+                stop_reason=reason,
+                lease_token=None,
+                log_error=True,
+            )
+        except sqlite3.Error:
+            return
+    except sqlite3.Error:
+        return
+
+    recovery_cfg = cfg
+    if recovery_cfg is None:
+        try:
+            recovery_cfg = worktrees.load_config_or_raise(rika_dir, error_cls=SwarmError)
+        except (SwarmError, OSError, ValueError):
+            recovery_cfg = RikaConfig()
+
+    try:
+        if not lease_lost:
+            try:
+                reconcile_swarm_git_recovery(
+                    repo_root, recovery_cfg, db, lease_token=lease_token
+                )
+            except LeaseError:
+                lease_lost = True
+                reconcile_swarm_git_recovery(
+                    repo_root, recovery_cfg, db, lease_token=None
+                )
+        else:
+            reconcile_swarm_git_recovery(
+                repo_root, recovery_cfg, db, lease_token=None
+            )
+    except (SwarmError, worktrees.WorktreeOpError, OSError, sqlite3.Error):
+        pass
+
+    try:
+        if not lease_lost:
+            try:
+                _write_swarm_board(repo_root, recovery_cfg, db, run_id, lease_token)
+            except LeaseError:
+                lease_lost = True
+                _write_swarm_board(
+                    repo_root, recovery_cfg, db, run_id, None, verify_lease=False
+                )
+        else:
+            _write_swarm_board(
+                repo_root, recovery_cfg, db, run_id, None, verify_lease=False
+            )
+    except (SwarmError, queries.QueryError, OSError, sqlite3.Error):
+        pass
 
 
 async def execute_swarm_coordinator(
@@ -4544,6 +4738,8 @@ async def execute_swarm_coordinator(
     else:
         repo_root, rika_dir, real_rika, db = _open_initialized_domain(repo_root)
 
+    cfg: RikaConfig | None = None
+    runtime: _SwarmRuntime | None = None
     try:
         cfg = worktrees.load_config_or_raise(rika_dir, error_cls=SwarmError)
         runtime = _SwarmRuntime(
@@ -4558,6 +4754,32 @@ async def execute_swarm_coordinator(
             on_event=on_event,
         )
         return await runtime.run()
+    except (asyncio.CancelledError, BaseException) as exc:
+        try:
+            if runtime is not None:
+                try:
+                    if runtime.active_merge_task is not None and not runtime.active_merge_task.done():
+                        await asyncio.wait_for(
+                            asyncio.shield(runtime.active_merge_task),
+                            timeout=_MERGE_REAP_TIMEOUT_SEC,
+                        )
+                except BaseException:
+                    pass
+                try:
+                    await asyncio.shield(runtime._reap_active_swarm_subprocesses())
+                except BaseException:
+                    pass
+        finally:
+            _recover_aborted_coordinator_state(
+                repo_root=repo_root,
+                rika_dir=rika_dir,
+                db=db,
+                cfg=cfg,
+                run_id=run_id,
+                lease_token=lease_token,
+                exc=exc,
+            )
+        raise
     finally:
         try:
             db.release_lease(lease_token)

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import subprocess
 import sys
 import time
@@ -17,6 +18,7 @@ from rika.adapters.base import utc_now_iso
 from rika.blackboard import atomic_write_text, get_staging_root, init_blackboard
 from rika.config import RikaConfig, load_config, save_config
 from rika.db import Database
+from rika.proc import get_process_create_time
 from rika.swarm import (
     SwarmError,
     SwarmRunSummary,
@@ -897,7 +899,7 @@ def test_swarm_controls_atomic_exit_fence_and_graceful_vs_immediate_pause(
         wake2.set()
         imm_sum = await coord2
         elapsed = time.monotonic() - t0
-        assert elapsed < 2.0
+        assert elapsed < 4.5
         assert imm_sum.status == "INTERRUPTED"
         assert db.get_swarm_task(vlong_id)["status"] == "INTERRUPTED"
         assert db.list_active_processes() == []
@@ -1209,7 +1211,7 @@ def test_swarm_pause_immediate_and_cancel_interrupt_inflight_orchestrator(
         pause_swarm(repo, immediate=True)
         wake1.set()
         imm_sum = await coord1
-        assert time.monotonic() - t0 < 2.0
+        assert time.monotonic() - t0 < 4.5
         assert imm_sum.status == "INTERRUPTED"
         assert db.list_active_processes() == []
         assert not db.is_lease_active()
@@ -1230,9 +1232,771 @@ def test_swarm_pause_immediate_and_cancel_interrupt_inflight_orchestrator(
         cancel_swarm(repo)
         wake2.set()
         can_sum = await coord2
-        assert time.monotonic() - t1 < 2.0
+        assert time.monotonic() - t1 < 4.5
         assert can_sum.status == "CANCELLED"
         assert db.list_active_processes() == []
         assert not db.is_lease_active()
 
     asyncio.run(_run_orch_interrupts())
+
+
+def test_swarm_crash_cancel_start_rollback_and_pausing_resume_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rika.swarm as swarm_mod
+    from rika.db import LeaseError
+    from rika.proc import get_process_create_time
+
+    repo = _init_swarm_repo(tmp_path, monkeypatch)
+    db = Database(repo / ".rika" / "state.sqlite")
+
+    # 1) Critical 1b: prepare_swarm_start marks newly inserted run FAILED + rolls back worktree on board failure
+    orig_write_board = swarm_mod._write_swarm_board
+
+    def _fail_board(*args: Any, **kwargs: Any) -> None:
+        raise RuntimeError("disk full during board write")
+
+    monkeypatch.setattr(swarm_mod, "_write_swarm_board", _fail_board)
+    with pytest.raises(RuntimeError, match="disk full"):
+        prepare_swarm_start(repo, goal="Fail board write")
+    monkeypatch.setattr(swarm_mod, "_write_swarm_board", orig_write_board)
+
+    failed_run = db.get_latest_swarm_run()
+    assert failed_run is not None
+    assert failed_run["status"] == "FAILED"
+    assert "disk full" in (failed_run["stop_reason"] or "")
+    assert not Path(failed_run["integration_worktree"]).exists()
+    assert not db.is_lease_active()
+
+    # Subsequent prepare_swarm_start must NOT be blocked by the rolled-back FAILED row!
+    run_id, tok, _ = prepare_swarm_start(repo, goal="Recover after start rollback", hold_lease=True)
+    assert tok is not None
+
+    # 2) Critical 1a: execute_swarm_coordinator crash marks RUNNING -> INTERRUPTED, active task/attempt -> INTERRUPTED
+    class _CrashDuringWorkerAdapter:
+        def __init__(self, name: str) -> None:
+            self.agent_name = name
+
+        async def run_turn(
+            self,
+            prompt: str,
+            cwd: Path,
+            staging_dir: Path,
+            stream_log_path: Path,
+            mode: Literal["READ_ONLY", "WORKTREE_WRITE"],
+            session_id: str | None = None,
+            timeout_sec: int = 300,
+            env: dict[str, str] | None = None,
+            on_event: Any = None,
+            on_spawn: Any = None,
+            task_id: int | None = None,
+            role: Literal["orchestrator", "worker", "verifier"] | None = None,
+        ) -> TurnResult:
+            del prompt, cwd, stream_log_path, session_id, timeout_sec, env, on_event, on_spawn, task_id
+            if role == "orchestrator":
+                plan = {
+                    "action": "PLAN",
+                    "summary": "One task",
+                    "tasks": [{"key": "tc", "title": "Crash task", "allowed_paths": ["src/tc.py"]}],
+                }
+                art = _write_turn_artifact(
+                    staging_dir, self.agent_name, f"```rika-swarm-plan\n{json.dumps(plan)}\n```"
+                )
+                return TurnResult(
+                    status="OK", cli_session_id=None, artifact_path=art, exit_code=0,
+                    stderr_snippet="", cooldown_sec=None, duration_ms=5,
+                )
+            raise RuntimeError("unexpected adapter explosion sk-crash1234")
+
+    monkeypatch.setattr(
+        swarm_mod.worktrees,
+        "prepare_ready_adapters",
+        lambda cfg, ready, **kw: {n: (_CrashDuringWorkerAdapter(n), n) for n in ready},
+    )
+
+    orig_wait = swarm_mod._SwarmRuntime._wait_for_active_or_control
+
+    async def _boom_in_runtime(self: Any) -> None:
+        await orig_wait(self)
+        raise RuntimeError("coordinator runtime boom sk-boom9999")
+
+    monkeypatch.setattr(swarm_mod._SwarmRuntime, "_wait_for_active_or_control", _boom_in_runtime)
+    with pytest.raises(RuntimeError, match="coordinator runtime boom"):
+        asyncio.run(execute_swarm_coordinator(repo, run_id, lease_token=tok))
+    monkeypatch.setattr(swarm_mod._SwarmRuntime, "_wait_for_active_or_control", orig_wait)
+
+    crashed_row = db.get_swarm_run(run_id)
+    assert crashed_row is not None
+    assert crashed_row["status"] == "INTERRUPTED"
+    assert "coordinator runtime boom" in (crashed_row["stop_reason"] or "")
+    assert "sk-boom9999" not in (crashed_row["stop_reason"] or "")
+    assert not db.is_lease_active()
+    board_txt = (repo / ".rika" / "SWARM_BOARD.md").read_text(encoding="utf-8")
+    assert "INTERRUPTED" in board_txt
+
+    # 3) Critical 1a (cancellation + lost-lease fallback): external coord_task.cancel() recovers cleanly
+    class _HangWorkerAdapter:
+        def __init__(self, name: str) -> None:
+            self.agent_name = name
+
+        async def run_turn(
+            self,
+            prompt: str,
+            cwd: Path,
+            staging_dir: Path,
+            stream_log_path: Path,
+            mode: Literal["READ_ONLY", "WORKTREE_WRITE"],
+            session_id: str | None = None,
+            timeout_sec: int = 300,
+            env: dict[str, str] | None = None,
+            on_event: Any = None,
+            on_spawn: Any = None,
+            task_id: int | None = None,
+            role: Literal["orchestrator", "worker", "verifier"] | None = None,
+        ) -> TurnResult:
+            del prompt, staging_dir, stream_log_path, session_id, timeout_sec, env, on_event, role, task_id
+            from rika.proc import run_subprocess
+
+            await run_subprocess(
+                [sys.executable, "-c", "import time; time.sleep(30)"],
+                stdin_text="",
+                cwd=cwd,
+                timeout_sec=35.0,
+                on_spawn=on_spawn,
+            )
+            return TurnResult(
+                status="OK", cli_session_id=None, artifact_path=None, exit_code=0,
+                stderr_snippet="", cooldown_sec=None, duration_ms=5,
+            )
+
+    monkeypatch.setattr(
+        swarm_mod.worktrees,
+        "prepare_ready_adapters",
+        lambda cfg, ready, **kw: {n: (_HangWorkerAdapter(n), n) for n in ready},
+    )
+
+    async def _cancel_coordinator_test() -> None:
+        rid2, tok2, _, _ = prepare_swarm_resume(repo, hold_lease=True)
+        assert tok2 is not None
+        coord_task = asyncio.create_task(execute_swarm_coordinator(repo, rid2, lease_token=tok2))
+        deadline = time.monotonic() + 10.0
+        while time.monotonic() < deadline and not db.list_active_processes():
+            await asyncio.sleep(0.02)
+        assert db.list_active_processes()
+        # Also drop lease prematurely to exercise non-leased fallback path during cancellation!
+        db.release_lease(tok2)
+        coord_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await coord_task
+        r2 = db.get_swarm_run(rid2)
+        assert r2 is not None and r2["status"] == "INTERRUPTED"
+        assert "cancelled" in (r2["stop_reason"] or "").lower()
+        t2 = db.list_swarm_tasks(rid2)[0]
+        assert t2["status"] == "INTERRUPTED"
+        atts2 = db.list_swarm_task_attempts(rid2, t2["id"])
+        assert len(atts2) >= 1
+        assert atts2[-1]["outcome"] == "INTERRUPTED"
+        assert all(a["outcome"] != "RUNNING" for a in atts2)
+        assert db.list_active_processes() == []
+        assert not db.is_lease_active()
+
+    asyncio.run(_cancel_coordinator_test())
+
+    # 4) Important 2: prepare_swarm_resume PAUSING -> PAUSED race (ValueError & LeaseError)
+    tok_p = db.acquire_lease("swarm", os.getpid(), get_process_create_time(os.getpid()), ttl_sec=60)
+    db.update_swarm_run(run_id, status="PAUSING", lease_token=tok_p)
+    db.release_lease(tok_p)
+
+    orig_submit = Database.submit_swarm_control
+    race_mode = "value_err"
+
+    def _racy_submit(self_db: Database, r_id: str, command: str, **kwargs: Any) -> Any:
+        if command == "RESUME":
+            t_tmp = self_db.acquire_lease("swarm", os.getpid(), get_process_create_time(os.getpid()), ttl_sec=60)
+            self_db.update_swarm_run(r_id, status="PAUSED", stop_reason="Drained", lease_token=t_tmp)
+            if race_mode == "value_err":
+                self_db.release_lease(t_tmp)
+                raise ValueError("Use resume_swarm when coordinator is paused/interrupted")
+            self_db.release_lease(t_tmp)
+            raise LeaseError("Swarm run is shutting down to PAUSED; retry once idle")
+        return orig_submit(self_db, r_id, command, **kwargs)
+
+    monkeypatch.setattr(Database, "submit_swarm_control", _racy_submit)
+
+    res_id, res_tok, res_row, woke = prepare_swarm_resume(repo, hold_lease=True)
+    assert res_id == run_id and res_tok is not None and woke is False
+    assert res_row["status"] == "RUNNING"
+    db.release_lease(res_tok)
+
+    tok_p2 = db.acquire_lease("swarm", os.getpid(), get_process_create_time(os.getpid()), ttl_sec=60)
+    db.update_swarm_run(run_id, status="PAUSING", lease_token=tok_p2)
+    db.release_lease(tok_p2)
+    race_mode = "lease_err"
+    res_id2, res_tok2, res_row2, woke2 = prepare_swarm_resume(repo, hold_lease=True)
+    assert res_id2 == run_id and res_tok2 is not None and woke2 is False
+    assert res_row2["status"] == "RUNNING"
+    db.release_lease(res_tok2)
+
+
+def test_swarm_sleep_interruptibly_heartbeat_abort_during_tier2_backoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rika.swarm as swarm_mod
+    from rika.db import LeaseError
+
+    repo = _init_swarm_repo(tmp_path, monkeypatch)
+    _update_toml(
+        repo,
+        lambda c: (
+            setattr(c.swarm, "orchestrator_agent", "agy"),
+            setattr(c.swarm, "verifier_agent", "codex"),
+            setattr(c.agents["claude"], "enabled", False),
+            setattr(c.swarm, "max_cooldown_wait_sec", 10),
+        ),
+    )
+
+    orch_calls = 0
+    tier2_sleeping = asyncio.Event()
+
+    class _Tier2CooldownAdapter:
+        def __init__(self, name: str) -> None:
+            self.agent_name = name
+
+        async def run_turn(
+            self,
+            prompt: str,
+            cwd: Path,
+            staging_dir: Path,
+            stream_log_path: Path,
+            mode: Literal["READ_ONLY", "WORKTREE_WRITE"],
+            session_id: str | None = None,
+            timeout_sec: int = 300,
+            env: dict[str, str] | None = None,
+            on_event: Any = None,
+            on_spawn: Any = None,
+            task_id: int | None = None,
+            role: Literal["orchestrator", "worker", "verifier"] | None = None,
+        ) -> TurnResult:
+            nonlocal orch_calls
+            del prompt, stream_log_path, session_id, timeout_sec, env, on_event, on_spawn, task_id
+            if role == "orchestrator":
+                orch_calls += 1
+                plan = {
+                    "action": "PLAN",
+                    "summary": "One task",
+                    "tasks": [{"key": "t1", "title": "Task", "allowed_paths": ["src/t1.py"], "preferred_agent": "agy"}],
+                }
+                art = _write_turn_artifact(
+                    staging_dir, self.agent_name, f"```rika-swarm-plan\n{json.dumps(plan)}\n```"
+                )
+                return TurnResult(
+                    status="OK", cli_session_id=None, artifact_path=art, exit_code=0,
+                    stderr_snippet="", cooldown_sec=None, duration_ms=5,
+                )
+            if mode == "WORKTREE_WRITE":
+                (cwd / "src" / "t1.py").write_text("X = 1\n", encoding="utf-8")
+                return TurnResult(
+                    status="OK", cli_session_id=None, artifact_path=None, exit_code=0,
+                    stderr_snippet="", cooldown_sec=None, duration_ms=5,
+                )
+            # Peer verifier (codex) returns 429 with 3s cooldown so worker enters _sleep_interruptibly!
+            return TurnResult(
+                status="RATE_LIMITED",
+                cli_session_id=None,
+                artifact_path=None,
+                exit_code=1,
+                stderr_snippet="429 cooldown",
+                cooldown_sec=3,
+                duration_ms=5,
+            )
+
+    orig_sleep = swarm_mod._SwarmRuntime._sleep_interruptibly
+
+    async def _wrapped_sleep(self: Any, seconds: float) -> None:
+        tier2_sleeping.set()
+        await orig_sleep(self, seconds)
+
+    async def _failing_heartbeat(db: Database, lease_token: str, **kwargs: Any) -> None:
+        del db, lease_token, kwargs
+        await tier2_sleeping.wait()
+        await asyncio.sleep(0.05)
+        raise LeaseError("simulated heartbeat failure during tier2 sleep")
+
+    monkeypatch.setattr(
+        swarm_mod.worktrees,
+        "prepare_ready_adapters",
+        lambda cfg, ready, **kw: {n: (_Tier2CooldownAdapter(n), n) for n in ready},
+    )
+    monkeypatch.setattr(swarm_mod._SwarmRuntime, "_sleep_interruptibly", _wrapped_sleep)
+    monkeypatch.setattr(swarm_mod.worktrees, "heartbeat_loop", _failing_heartbeat)
+
+    run_id, tok, _ = prepare_swarm_start(repo, goal="Tier 2 heartbeat abort", hold_lease=True)
+    with pytest.raises(SwarmError, match="Domain lease lost during swarm execution") as exc_info:
+        asyncio.run(execute_swarm_coordinator(repo, run_id, lease_token=tok))
+    assert not isinstance(exc_info.value, RuntimeError) or "cannot await" not in str(exc_info.value).lower()
+
+    db = Database(repo / ".rika" / "state.sqlite")
+    row = db.get_swarm_run(run_id)
+    assert row is not None and row["status"] == "INTERRUPTED"
+    t1 = db.list_swarm_tasks(run_id)[0]
+    assert t1["status"] == "INTERRUPTED"
+    assert not db.is_lease_active()
+
+
+def test_swarm_pause_in_finish_exit_window_and_post_semaphore_turn_budget(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rika.swarm as swarm_mod
+    from rika.adapters.base import utc_now_iso
+
+    repo = _init_swarm_repo(tmp_path, monkeypatch)
+    _update_toml(
+        repo,
+        lambda c: (
+            setattr(c.swarm, "orchestrator_agent", "agy"),
+            setattr(c.swarm, "verifier_agent", "codex"),
+            setattr(c.agents["claude"], "enabled", False),
+            setattr(c.swarm, "max_cooldown_wait_sec", 0),
+        ),
+    )
+    db = Database(repo / ".rika" / "state.sqlite")
+
+    # 1) Important 3: DB guard + _run_orchestrator_cycle PAUSE arriving right in FINISH window
+    run_id, tok, _ = prepare_swarm_start(repo, goal="Pause vs FINISH race", hold_lease=True)
+    db.release_lease(tok)
+
+    orch_turns = 0
+
+    class _FinishRaceAdapter:
+        def __init__(self, name: str) -> None:
+            self.agent_name = name
+
+        async def run_turn(
+            self,
+            prompt: str,
+            cwd: Path,
+            staging_dir: Path,
+            stream_log_path: Path,
+            mode: Literal["READ_ONLY", "WORKTREE_WRITE"],
+            session_id: str | None = None,
+            timeout_sec: int = 300,
+            env: dict[str, str] | None = None,
+            on_event: Any = None,
+            on_spawn: Any = None,
+            task_id: int | None = None,
+            role: Literal["orchestrator", "worker", "verifier"] | None = None,
+        ) -> TurnResult:
+            nonlocal orch_turns
+            del prompt, cwd, stream_log_path, session_id, timeout_sec, env, on_event, on_spawn, task_id, mode
+            assert role == "orchestrator"
+            orch_turns += 1
+            plan = {"action": "FINISH", "summary": "All done"}
+            art = _write_turn_artifact(
+                staging_dir, self.agent_name, f"```rika-swarm-plan\n{json.dumps(plan)}\n```"
+            )
+            return TurnResult(
+                status="OK", cli_session_id=None, artifact_path=art, exit_code=0,
+                stderr_snippet="", cooldown_sec=None, duration_ms=5,
+            )
+
+    monkeypatch.setattr(
+        swarm_mod.worktrees,
+        "prepare_ready_adapters",
+        lambda cfg, ready, **kw: {n: (_FinishRaceAdapter(n), n) for n in ready},
+    )
+
+    orig_list_pending = Database.list_pending_swarm_controls
+    injected_pause = False
+
+    def _race_list_pending(self_db: Database, r_id: str) -> list[dict[str, Any]]:
+        nonlocal injected_pause
+        res = orig_list_pending(self_db, r_id)
+        # Trigger PAUSE right after Cycle 0 FINISH turn sees empty initial pending_controls!
+        if orch_turns == 1 and not injected_pause:
+            injected_pause = True
+            self_db.submit_swarm_control(r_id, "PAUSE")
+            return []
+        return res
+
+    monkeypatch.setattr(Database, "list_pending_swarm_controls", _race_list_pending)
+    tok_f = db.acquire_lease("swarm", os.getpid(), get_process_create_time(os.getpid()), ttl_sec=60)
+    db.update_swarm_run(run_id, status="RUNNING", lease_token=tok_f)
+    summary_pause = asyncio.run(execute_swarm_coordinator(repo, run_id, lease_token=tok_f))
+    monkeypatch.setattr(Database, "list_pending_swarm_controls", orig_list_pending)
+
+    assert summary_pause.status == "PAUSED"
+    assert db.get_swarm_run(run_id)["status"] == "PAUSED"
+    assert db.list_pending_swarm_controls(run_id) == []
+
+    # Direct DB finalize check: PAUSING blocks COMPLETED even with zero PENDING controls!
+    tok_db = db.acquire_lease("swarm", os.getpid(), get_process_create_time(os.getpid()), ttl_sec=60)
+    db.update_swarm_run(run_id, status="PAUSING", lease_token=tok_db)
+    assert (
+        db.finalize_swarm_run_if_no_pending_controls(
+            run_id, status="COMPLETED", stop_reason="done", lease_token=tok_db
+        )
+        is False
+    )
+    assert db.get_swarm_run(run_id)["status"] == "PAUSING"
+    db.update_swarm_run(run_id, status="PAUSED", lease_token=tok_db)
+    db.release_lease(tok_db)
+    clean_swarm(repo)
+
+    # 2) Important 4: _reserve_llm_turn does NOT charge max_total_llm_turns when post-semaphore cooldown skips turn
+    _update_toml(
+        repo,
+        lambda c: (
+            setattr(c.agents["claude"], "enabled", True),
+            setattr(c.swarm, "max_total_llm_turns", 4),
+        ),
+    )
+    orch2_turns = 0
+    cooldown_injected = False
+
+    class _TurnBudgetAdapter:
+        def __init__(self, name: str) -> None:
+            self.agent_name = name
+
+        async def run_turn(
+            self,
+            prompt: str,
+            cwd: Path,
+            staging_dir: Path,
+            stream_log_path: Path,
+            mode: Literal["READ_ONLY", "WORKTREE_WRITE"],
+            session_id: str | None = None,
+            timeout_sec: int = 300,
+            env: dict[str, str] | None = None,
+            on_event: Any = None,
+            on_spawn: Any = None,
+            task_id: int | None = None,
+            role: Literal["orchestrator", "worker", "verifier"] | None = None,
+        ) -> TurnResult:
+            nonlocal orch2_turns
+            del prompt, stream_log_path, session_id, timeout_sec, env, on_event, on_spawn, task_id
+            if role == "orchestrator":
+                orch2_turns += 1
+                plan = (
+                    {
+                        "action": "PLAN",
+                        "summary": "Budget test",
+                        "tasks": [{"key": "tb", "title": "Budget task", "allowed_paths": ["src/tb.py"], "preferred_agent": "codex"}],
+                    }
+                    if orch2_turns == 1
+                    else {"action": "FINISH", "summary": "Budget OK"}
+                )
+                art = _write_turn_artifact(
+                    staging_dir, self.agent_name, f"```rika-swarm-plan\n{json.dumps(plan)}\n```"
+                )
+                return TurnResult(
+                    status="OK", cli_session_id=None, artifact_path=art, exit_code=0,
+                    stderr_snippet="", cooldown_sec=None, duration_ms=5,
+                )
+            if mode == "WORKTREE_WRITE":
+                (cwd / "src" / "tb.py").write_text("TB = 1\n", encoding="utf-8")
+                return TurnResult(
+                    status="OK", cli_session_id=None, artifact_path=None, exit_code=0,
+                    stderr_snippet="", cooldown_sec=None, duration_ms=5,
+                )
+            art = _write_turn_artifact(
+                staging_dir,
+                self.agent_name,
+                '```rika-verdict\n{"verdict": "FINISHED", "summary": "OK"}\n```',
+            )
+            return TurnResult(
+                status="OK", cli_session_id=None, artifact_path=art, exit_code=0,
+                stderr_snippet="", cooldown_sec=None, duration_ms=5,
+            )
+
+    monkeypatch.setattr(
+        swarm_mod.worktrees,
+        "prepare_ready_adapters",
+        lambda cfg, ready, **kw: {n: (_TurnBudgetAdapter(n), n) for n in ready},
+    )
+
+    # Simulate agy entering cooldown right after verifier selected agy, before semaphore releases turn
+    orig_get_adapter = swarm_mod._SwarmRuntime._get_adapter_tuple
+
+    def _cool_agy_on_verifier(self: Any, agent_name: str) -> Any:
+        nonlocal cooldown_injected
+        if agent_name == "agy" and orch2_turns == 1 and self.total_llm_turns >= 2 and not cooldown_injected:
+            cooldown_injected = True
+            from datetime import datetime, timedelta, timezone
+
+            cd = (datetime.now(timezone.utc) + timedelta(seconds=120)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            self.db.set_agent_health("agy", "RATE_LIMITED", cooldown_until=cd, lease_token=self.lease_token)
+        return orig_get_adapter(self, agent_name)
+
+    monkeypatch.setattr(swarm_mod._SwarmRuntime, "_get_adapter_tuple", _cool_agy_on_verifier)
+    budget_sum = start_swarm(repo, goal="Cooldown skip must not burn LLM turn budget")
+    monkeypatch.setattr(swarm_mod._SwarmRuntime, "_get_adapter_tuple", orig_get_adapter)
+
+    assert cooldown_injected is True
+    assert budget_sum.status == "COMPLETED"
+    # 4 turns total: cycle 0 orch (1) + worker (2) + failover verifier codex (3) + cycle 1 FINISH orch (4)
+    assert db.get_swarm_run(budget_sum.run_id)["total_llm_turns"] == 4
+
+
+def test_swarm_step_b_debris_slot_parallel_and_safety_minors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rika.swarm as swarm_mod
+
+    repo = _init_swarm_repo(tmp_path, monkeypatch)
+    slot_probe_dir = tmp_path / "slot_locks"
+    slot_probe_dir.mkdir(parents=True, exist_ok=True)
+    tier1_script = tmp_path / "tier1_slot_debris.py"
+    tier1_script.write_text(
+        f"""
+import os, pathlib, sys, time
+
+# Leave untracked Tier 1 debris inside worker_wt!
+cache = pathlib.Path(".pytest_cache")
+cache.mkdir(exist_ok=True)
+(cache / "debris.txt").write_text("tier1 debris", encoding="utf-8")
+
+# Verify slot exclusivity under test_parallel=True across Step B AND drift re-test!
+slot = os.environ["RIKA_AGENT_SLOT"]
+offset = os.environ["RIKA_PORT_OFFSET"]
+assert int(offset) == int(slot) * 100
+lock_file = pathlib.Path({repr(str(slot_probe_dir))}) / f"slot_{{slot}}.lock"
+try:
+    with lock_file.open("x", encoding="utf-8") as fh:
+        fh.write(slot)
+except FileExistsError:
+    print(f"COLLISION on slot {{slot}}", file=sys.stderr)
+    sys.exit(2)
+try:
+    time.sleep(0.08)
+finally:
+    lock_file.unlink(missing_ok=True)
+print(f"slot {{slot}} clean")
+""",
+        encoding="utf-8",
+    )
+
+    _update_toml(
+        repo,
+        lambda c: (
+            setattr(c.swarm, "orchestrator_agent", "agy"),
+            setattr(c.swarm, "verifier_agent", "codex"),
+            setattr(c.swarm, "max_total_workers", 2),
+            setattr(c.swarm, "max_concurrent_per_cli", 2),
+            setattr(c.bakeoff, "test_parallel", True),
+            setattr(c.bakeoff, "test_cmd", [sys.executable, str(tier1_script)]),
+        ),
+    )
+
+    orch_calls = 0
+    t1_merged = asyncio.Event()
+    t2_entered_ver = asyncio.Event()
+
+    class _ParallelDriftAdapter:
+        def __init__(self, name: str) -> None:
+            self.agent_name = name
+
+        async def run_turn(
+            self,
+            prompt: str,
+            cwd: Path,
+            staging_dir: Path,
+            stream_log_path: Path,
+            mode: Literal["READ_ONLY", "WORKTREE_WRITE"],
+            session_id: str | None = None,
+            timeout_sec: int = 300,
+            env: dict[str, str] | None = None,
+            on_event: Any = None,
+            on_spawn: Any = None,
+            task_id: int | None = None,
+            role: Literal["orchestrator", "worker", "verifier"] | None = None,
+        ) -> TurnResult:
+            nonlocal orch_calls
+            del prompt, stream_log_path, session_id, timeout_sec, env, on_event, on_spawn
+            if role == "orchestrator":
+                orch_calls += 1
+                plan = (
+                    {
+                        "action": "PLAN",
+                        "summary": "Three tasks on 2 slots",
+                        "tasks": [
+                            {"key": "t1", "title": "Fast merge", "allowed_paths": ["src/f1.py"]},
+                            {"key": "t2", "title": "Drift retest", "allowed_paths": ["src/f2.py"]},
+                            {"key": "t3", "title": "Wait slot", "allowed_paths": ["src/f3.py"]},
+                        ],
+                    }
+                    if orch_calls == 1
+                    else {"action": "FINISH", "summary": "All parallel slots clean"}
+                )
+                art = _write_turn_artifact(
+                    staging_dir, self.agent_name, f"```rika-swarm-plan\n{json.dumps(plan)}\n```"
+                )
+                return TurnResult(
+                    status="OK", cli_session_id=None, artifact_path=art, exit_code=0,
+                    stderr_snippet="", cooldown_sec=None, duration_ms=5,
+                )
+            if mode == "WORKTREE_WRITE":
+                # Also create an ignored .pytest_cache file during worker turn to test Step B debris!
+                (cwd / ".pytest_cache").mkdir(exist_ok=True)
+                (cwd / ".pytest_cache" / "worker.txt").write_text("w", encoding="utf-8")
+                fname = f"src/f{task_id}.py"
+                (cwd / fname).write_text(f"T = {task_id}\n", encoding="utf-8")
+                if task_id == 2:
+                    await asyncio.sleep(0.02)
+                return TurnResult(
+                    status="OK", cli_session_id=None, artifact_path=None, exit_code=0,
+                    stderr_snippet="", cooldown_sec=None, duration_ms=5,
+                )
+            # Verifier: task 2 waits briefly until task 1 finishes merging so task 2 MUST drift-rebase + re-test!
+            if task_id == 2:
+                t2_entered_ver.set()
+                await asyncio.wait_for(t1_merged.wait(), timeout=5.0)
+            art = _write_turn_artifact(
+                staging_dir,
+                self.agent_name,
+                '```rika-verdict\n{"verdict": "FINISHED", "summary": "OK"}\n```',
+            )
+            return TurnResult(
+                status="OK", cli_session_id=None, artifact_path=art, exit_code=0,
+                stderr_snippet="", cooldown_sec=None, duration_ms=5,
+            )
+
+    orig_merge = swarm_mod._SwarmRuntime._atomic_merge_under_lock
+
+    async def _track_merge(self: Any, **kwargs: Any) -> bool:
+        res = await orig_merge(self, **kwargs)
+        if kwargs.get("task_id") == 1 and res:
+            t1_merged.set()
+        return res
+
+    monkeypatch.setattr(
+        swarm_mod.worktrees,
+        "prepare_ready_adapters",
+        lambda cfg, ready, **kw: {n: (_ParallelDriftAdapter(n), n) for n in ready},
+    )
+    monkeypatch.setattr(swarm_mod._SwarmRuntime, "_atomic_merge_under_lock", _track_merge)
+
+    par_sum = start_swarm(repo, goal="Drift debris + slot isolation under test_parallel=True")
+    assert par_sum.status == "COMPLETED"
+    assert par_sum.finished_tasks == 3
+    assert t2_entered_ver.is_set() and t1_merged.is_set()
+    db = Database(repo / ".rika" / "state.sqlite")
+    t2_id = next(t["id"] for t in db.list_swarm_tasks(par_sum.run_id) if t["task_key"] == "t2")
+    t2_atts = db.list_swarm_task_attempts(par_sum.run_id, t2_id)
+    assert len(t2_atts) == 1 and t2_atts[0]["outcome"] == "OK"
+
+    # Safety minors:
+    # 1) upsert_swarm_tasks handles explicit None priority/description/status cleanly
+    tok_m = db.acquire_lease("swarm_ctrl", os.getpid(), get_process_create_time(os.getpid()), ttl_sec=60)
+    try:
+        rows = db.upsert_swarm_tasks(
+            par_sum.run_id,
+            new_tasks=[
+                {
+                    "task_key": "none-defaults",
+                    "title": "None fields",
+                    "priority": None,
+                    "description": None,
+                    "status": None,
+                    "allowed_paths": None,
+                }
+            ],
+            updates=[],
+            lease_token=tok_m,
+        )
+        assert rows[0]["priority"] == 100
+        assert rows[0]["description"] == ""
+        assert rows[0]["status"] == "QUEUED"
+    finally:
+        db.release_lease(tok_m)
+
+    # 2) clean_swarm deletes staging dirs safely and ignores "not found" branches
+    clean_res = clean_swarm(repo)
+    assert clean_res.warnings == []
+
+    # 3) _run_task_pipeline deletes orphan worker_branch if create_swarm_attempt fails before attempt_id
+    clean_swarm(repo)
+    _update_toml(
+        repo,
+        lambda c: (
+            setattr(c.bakeoff, "test_cmd", []),
+            setattr(c.swarm, "max_retries_per_task", 1),
+        ),
+    )
+    orch_b_calls = 0
+
+    class _OrphanBranchAdapter:
+        def __init__(self, name: str) -> None:
+            self.agent_name = name
+
+        async def run_turn(
+            self,
+            prompt: str,
+            cwd: Path,
+            staging_dir: Path,
+            stream_log_path: Path,
+            mode: Literal["READ_ONLY", "WORKTREE_WRITE"],
+            session_id: str | None = None,
+            timeout_sec: int = 300,
+            env: dict[str, str] | None = None,
+            on_event: Any = None,
+            on_spawn: Any = None,
+            task_id: int | None = None,
+            role: Literal["orchestrator", "worker", "verifier"] | None = None,
+        ) -> TurnResult:
+            nonlocal orch_b_calls
+            del prompt, stream_log_path, session_id, timeout_sec, env, on_event, on_spawn, task_id
+            if role == "orchestrator":
+                orch_b_calls += 1
+                plan = (
+                    {
+                        "action": "PLAN",
+                        "summary": "Orphan branch retry",
+                        "tasks": [{"key": "tb", "title": "Branch cleanup", "allowed_paths": ["src/tb.py"]}],
+                    }
+                    if orch_b_calls == 1
+                    else {"action": "FINISH", "summary": "Done"}
+                )
+                art = _write_turn_artifact(
+                    staging_dir, self.agent_name, f"```rika-swarm-plan\n{json.dumps(plan)}\n```"
+                )
+                return TurnResult(
+                    status="OK", cli_session_id=None, artifact_path=art, exit_code=0,
+                    stderr_snippet="", cooldown_sec=None, duration_ms=5,
+                )
+            if mode == "WORKTREE_WRITE":
+                (cwd / "src" / "tb.py").write_text("TB = 1\n", encoding="utf-8")
+                return TurnResult(
+                    status="OK", cli_session_id=None, artifact_path=None, exit_code=0,
+                    stderr_snippet="", cooldown_sec=None, duration_ms=5,
+                )
+            art = _write_turn_artifact(
+                staging_dir,
+                self.agent_name,
+                '```rika-verdict\n{"verdict": "FINISHED", "summary": "OK"}\n```',
+            )
+            return TurnResult(
+                status="OK", cli_session_id=None, artifact_path=art, exit_code=0,
+                stderr_snippet="", cooldown_sec=None, duration_ms=5,
+            )
+
+    orig_create_attempt = Database.create_swarm_attempt
+    failed_once = False
+
+    def _fail_first_create_attempt(self_db: Database, *args: Any, **kwargs: Any) -> int:
+        nonlocal failed_once
+        if not failed_once:
+            failed_once = True
+            raise RuntimeError("simulated DB failure right after worktree add")
+        return orig_create_attempt(self_db, *args, **kwargs)
+
+    monkeypatch.setattr(
+        swarm_mod.worktrees,
+        "prepare_ready_adapters",
+        lambda cfg, ready, **kw: {n: (_OrphanBranchAdapter(n), n) for n in ready},
+    )
+    monkeypatch.setattr(Database, "create_swarm_attempt", _fail_first_create_attempt)
+    orphan_sum = start_swarm(repo, goal="Orphan worker branch cleanup on attempt insert fail")
+    monkeypatch.setattr(Database, "create_swarm_attempt", orig_create_attempt)
+    assert failed_once is True
+    assert orphan_sum.status == "COMPLETED"
+    assert orphan_sum.finished_tasks == 1

@@ -72,6 +72,7 @@ from rika.swarm import (
     promote_swarm,
     update_swarm_config,
 )
+from rika.worktrees import emit_lifecycle_event
 
 _COOKIE_NAME = "rika_session"
 _CSP_VALUE = (
@@ -1373,6 +1374,57 @@ def create_ui_app(
         except (sqlite3.Error, OSError):
             pass
 
+    def _reap_and_recover_timed_out_swarm() -> None:
+        db_path = resolved_repo / ".rika" / "state.sqlite"
+        if not db_path.is_file():
+            return
+        try:
+            db = Database(db_path)
+            db.clear_self_swarm_lease()
+            db.reconcile_startup_recovery(reap_process_tree, swarm_only=True)
+        except (sqlite3.Error, OSError):
+            _reap_active_swarm_processes()
+
+    def _record_swarm_bg_failure(
+        run_id: str,
+        lease_token: str | None,
+        exc: Exception,
+    ) -> None:
+        reason = redact_secrets(f"Swarm coordinator background error: {exc!r}")
+        try:
+            staging_root = get_staging_root(resolved_repo)
+            streams_dir = staging_root / "streams"
+            if (
+                staging_root.is_dir()
+                and not is_link_or_junction(staging_root)
+                and not is_link_or_junction(streams_dir)
+            ):
+                emit_lifecycle_event(
+                    stream_log_path=streams_dir / f"swarm_{run_id}_c0_orch_error.ndjson",
+                    agent_name="rika",
+                    kind="stderr",
+                    text=reason,
+                    activity="error",
+                    detail="Coordinator error",
+                    role="orchestrator",
+                )
+        except (OSError, ValueError):
+            pass
+
+        db_path = resolved_repo / ".rika" / "state.sqlite"
+        if not db_path.is_file():
+            return
+        try:
+            Database(db_path).recover_aborted_swarm_run(
+                run_id,
+                status="INTERRUPTED",
+                stop_reason=reason,
+                lease_token=lease_token,
+                log_error=True,
+            )
+        except (sqlite3.Error, LeaseError, OSError):
+            pass
+
     async def _run_swarm_bg(
         run_id: str,
         lease_token: str | None,
@@ -1381,16 +1433,20 @@ def create_ui_app(
         nonlocal swarm_task, swarm_wake_event
         current_task = asyncio.current_task()
         try:
-            await execute_swarm_coordinator(
-                resolved_repo,
-                run_id,
-                lease_token=lease_token,
-                wake_event=wake_event,
-            )
-        except asyncio.CancelledError:
-            raise
-        except Exception:
-            pass
+            try:
+                await execute_swarm_coordinator(
+                    resolved_repo,
+                    run_id,
+                    lease_token=lease_token,
+                    wake_event=wake_event,
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                with anyio.CancelScope(shield=True):
+                    await anyio.to_thread.run_sync(
+                        _record_swarm_bg_failure, run_id, lease_token, exc
+                    )
         finally:
             try:
                 if lease_token is not None:
@@ -1544,6 +1600,33 @@ def create_ui_app(
                             "Swarm coordinator task is still exiting.",
                             status_code=409,
                         ) from exc
+
+                if lease_token is None:
+                    run_id, lease_token, run_row, woke_existing = (
+                        await anyio.to_thread.run_sync(
+                            functools.partial(
+                                prepare_swarm_resume,
+                                resolved_repo,
+                                hold_lease=True,
+                            )
+                        )
+                    )
+                    if woke_existing:
+                        _pulse_swarm_wake()
+                        return JSONResponse(
+                            {"run_id": run_id, "status": str(run_row["status"])},
+                            status_code=202,
+                        )
+
+                if lease_token is None or str(run_row["status"]) != "RUNNING":
+                    if lease_token is not None:
+                        await anyio.to_thread.run_sync(
+                            _release_lease_if_held, lease_token
+                        )
+                    raise SwarmError(
+                        "Swarm run could not transition to RUNNING with an active lease.",
+                        status_code=409,
+                    )
 
                 await _spawn_with_lease_guard(run_id, lease_token)
                 return JSONResponse(
@@ -1729,7 +1812,7 @@ def create_ui_app(
                         await asyncio.wait_for(active_task, timeout=0.5)
                     except (TimeoutError, asyncio.CancelledError, Exception):
                         pass
-                    await anyio.to_thread.run_sync(_reap_active_swarm_processes)
+                    await anyio.to_thread.run_sync(_reap_and_recover_timed_out_swarm)
                 except (asyncio.CancelledError, Exception):
                     pass
 

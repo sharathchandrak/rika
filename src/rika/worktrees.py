@@ -37,6 +37,7 @@ from rika.blackboard import (
 from rika.cleanliness import non_rika_status_lines
 from rika.config import RikaConfig, load_config
 from rika.db import UTC_FORMAT, Database, LeaseError
+from rika.fs_safety import is_link_or_junction
 from rika.proc import (
     RunOutput,
     get_process_create_time,
@@ -402,10 +403,13 @@ async def abort_on_heartbeat_done(
     label: str = "worktree execution",
 ) -> NoReturn:
     """Cancel pending worker tasks when the heartbeat task finishes unexpectedly."""
+    current = asyncio.current_task()
     for task in pending_tasks:
-        if not task.done():
+        if task is not current and not task.done():
             task.cancel()
-    await asyncio.gather(*all_tasks, return_exceptions=True)
+    gather_targets = [task for task in all_tasks if task is not current]
+    if gather_targets:
+        await asyncio.gather(*gather_targets, return_exceptions=True)
     if heartbeat_task.cancelled():
         raise asyncio.CancelledError()
     hb_exc = heartbeat_task.exception()
@@ -697,6 +701,18 @@ async def capture_and_publish_diff(
     return (True, "")
 
 
+def _unlink_symlink_or_junction(path: Path) -> None:
+    """Remove a symlink or Windows directory junction without descending into target."""
+    if path.is_symlink():
+        path.unlink(missing_ok=True)
+        return
+    try:
+        path.unlink(missing_ok=True)
+    except OSError:
+        if path.exists():
+            path.rmdir()
+
+
 def remove_worktree_entry(
     repo_root: Path,
     wt_path: Path,
@@ -708,23 +724,35 @@ def remove_worktree_entry(
     retry_delay_sec: float = 0.25,
 ) -> bool:
     """Remove a worktree via `git worktree remove` with bounded Windows EBUSY `rmtree` retry."""
-    existed = wt_path.exists() or wt_path.is_symlink()
+    existed = wt_path.exists() or is_link_or_junction(wt_path)
     if existed:
-        try:
-            run_git_fn(repo_root, ["worktree", "remove", "--force", str(wt_path)])
-        except OSError as exc:
-            warnings.append(f"git worktree remove failed for '{wt_path}': {exc}")
+        if is_link_or_junction(wt_path):
+            try:
+                _unlink_symlink_or_junction(wt_path)
+            except OSError as exc:
+                warnings.append(f"Failed to remove symlinked worktree '{wt_path}': {exc}")
+        else:
+            try:
+                run_git_fn(repo_root, ["worktree", "remove", "--force", str(wt_path)])
+            except OSError as exc:
+                warnings.append(f"git worktree remove failed for '{wt_path}': {exc}")
 
-        if wt_path.exists() or wt_path.is_symlink():
-            for attempt in range(max(0, retries)):
-                try:
-                    shutil.rmtree(wt_path, ignore_errors=False)
-                    break
-                except OSError:
-                    if retry_delay_sec > 0 and attempt + 1 < retries:
-                        time.sleep(retry_delay_sec)
-            if wt_path.exists() or wt_path.is_symlink():
-                shutil.rmtree(wt_path, ignore_errors=True)
+            if wt_path.exists() or is_link_or_junction(wt_path):
+                if is_link_or_junction(wt_path):
+                    try:
+                        _unlink_symlink_or_junction(wt_path)
+                    except OSError as exc:
+                        warnings.append(f"Failed to remove symlinked worktree '{wt_path}': {exc}")
+                else:
+                    for attempt in range(max(0, retries)):
+                        try:
+                            shutil.rmtree(wt_path, ignore_errors=False)
+                            break
+                        except OSError:
+                            if retry_delay_sec > 0 and attempt + 1 < retries:
+                                time.sleep(retry_delay_sec)
+                    if wt_path.exists():
+                        shutil.rmtree(wt_path, ignore_errors=True)
 
     run_dir = wt_path.parent
     if run_id and run_dir.name == run_id and run_dir.is_dir():
@@ -734,7 +762,7 @@ def remove_worktree_entry(
         except OSError:
             pass
 
-    if existed and (wt_path.exists() or wt_path.is_symlink()):
+    if existed and (wt_path.exists() or is_link_or_junction(wt_path)):
         warnings.append(f"Worktree directory remained after cleanup: {wt_path}")
         return False
     return existed

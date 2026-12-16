@@ -427,6 +427,7 @@ def test_worktrees_git_validation_diff_cmd_failure_and_abort_on_heartbeat_done(
         capture_git_diff_sync,
         check_working_tree_cleanliness,
         format_cmd_failure,
+        remove_worktree_entry,
         verify_git_repo_with_head,
     )
 
@@ -503,4 +504,36 @@ def test_worktrees_git_validation_diff_cmd_failure_and_abort_on_heartbeat_done(
         assert worker_task.cancelled()
 
     asyncio.run(_verify_abort())
+
+    # remove_worktree_entry unlinks symlinks cleanly instead of calling shutil.rmtree
+    target_dir = tmp_path / "real_wt_target"
+    target_dir.mkdir()
+    (target_dir / "keep.txt").write_text("keep", encoding="utf-8")
+    link_wt = tmp_path / "wt_sym_run" / "agy"
+    link_wt.parent.mkdir(parents=True)
+    try:
+        os.symlink(target_dir, link_wt, target_is_directory=True)
+    except (OSError, NotImplementedError):
+        # Fallback: simulate is_symlink() returning True on a file/dir wrapper
+        link_wt.write_text("sym", encoding="utf-8")
+        orig_is_symlink = Path.is_symlink
+        monkeypatch.setattr(
+            Path,
+            "is_symlink",
+            lambda p: True if p == link_wt else orig_is_symlink(p),
+        )
+    warn_sym: list[str] = []
+    assert (
+        remove_worktree_entry(
+            tmp_path,
+            link_wt,
+            "wt_sym_run",
+            warn_sym,
+            run_git_fn=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must not call git on symlink")),
+        )
+        is True
+    )
+    assert not link_wt.exists() and not link_wt.is_symlink()
+    assert (target_dir / "keep.txt").read_text(encoding="utf-8") == "keep"
+    assert warn_sym == []
 

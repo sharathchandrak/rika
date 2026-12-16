@@ -79,8 +79,8 @@
   let manualStageMode = null;
   let autoSwitchedSwarm = false;
   let swarmQueueFilter = "ALL";
-  let swarmRoleSelectSig = "";
-  let swarmInjectPreferredSig = "";
+  let swarmRoleSelectSig = null;
+  let swarmInjectPreferredSig = null;
 
   function byId(id) {
     return document.getElementById(id);
@@ -3014,7 +3014,7 @@
     const agents = state && Array.isArray(state.agents) ? state.agents : [];
     const names = [];
     for (let i = 0; i < agents.length; i += 1) {
-      if (agents[i] && agents[i].name) {
+      if (agents[i] && agents[i].name && agents[i].enabled !== false) {
         names.push(String(agents[i].name));
       }
     }
@@ -3033,18 +3033,26 @@
       for (let s = 0; s < selects.length; s += 1) {
         const cfg = selects[s];
         clearChildren(cfg.el);
-        for (let i = 0; i < names.length; i += 1) {
-          const opt = document.createElement("option");
-          opt.value = names[i];
-          opt.textContent = names[i];
-          cfg.el.appendChild(opt);
-        }
-        if (cfg.prev && names.indexOf(cfg.prev) !== -1) {
-          cfg.el.value = cfg.prev;
-        } else if (names.length > 0) {
-          cfg.el.value = names[cfg.fallbackIdx] || names[0];
-        } else {
+        if (names.length === 0) {
+          const emptyOpt = document.createElement("option");
+          emptyOpt.value = "";
+          emptyOpt.textContent = "No enabled agents";
+          emptyOpt.disabled = true;
+          emptyOpt.selected = true;
+          cfg.el.appendChild(emptyOpt);
           cfg.el.value = "";
+        } else {
+          for (let i = 0; i < names.length; i += 1) {
+            const opt = document.createElement("option");
+            opt.value = names[i];
+            opt.textContent = names[i];
+            cfg.el.appendChild(opt);
+          }
+          if (cfg.prev && names.indexOf(cfg.prev) !== -1) {
+            cfg.el.value = cfg.prev;
+          } else {
+            cfg.el.value = names[cfg.fallbackIdx] || names[0];
+          }
         }
       }
     }
@@ -3240,6 +3248,18 @@
         return {
           enabled: ok,
           hint: ok ? "" : "Cannot edit task in status " + tst,
+        };
+      }
+      if (action === "task-cancel") {
+        const ok =
+          tst !== "RUNNING" &&
+          tst !== "VERIFYING" &&
+          tst !== "FINISHED" &&
+          tst !== "CANCELLED" &&
+          tst !== "INVALID";
+        return {
+          enabled: ok,
+          hint: ok ? "" : "Cannot cancel task in status " + tst,
         };
       }
       const ok = tst !== "RUNNING" && tst !== "VERIFYING" && tst !== "FINISHED";

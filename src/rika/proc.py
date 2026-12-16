@@ -149,6 +149,9 @@ def _is_process_still_alive(pid: int, expected_create_time: float | None) -> boo
     return True
 
 
+is_process_alive = _is_process_still_alive
+
+
 def _kill_psutil_tree(pid: int, *, graceful_timeout: float = 0.0) -> None:
     """Kill `pid` and any recursive descendants via `psutil`."""
     try:

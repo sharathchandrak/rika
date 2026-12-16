@@ -4148,9 +4148,210 @@ def test_ui_server_shutdown_triggers_immediate_swarm_pause_within_5s(
             (999992, 999992, 200.0),
             (999993, 999993, 300.0),
         }
+        hung_db = Database(hung_repo / ".rika" / "state.sqlite")
+        hung_run = hung_db.get_latest_swarm_run()
+        assert hung_run is not None and hung_run["status"] == "INTERRUPTED"
+        assert hung_db.is_lease_active() is False
     finally:
         hung_handle.stop()
         hung_thread.join(timeout=5.0)
+
+
+def test_ui_server_swarm_bg_crash_recovery_and_pausing_to_paused_resume_race(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rika.ui_server as ui_server
+    from rika.blackboard import get_staging_root
+    from rika.swarm import SwarmRunSummary
+
+    _setup_cache_env(tmp_path, monkeypatch)
+    repo = _init_swarm_git_repo(tmp_path / "repo")
+    port = 43235
+    base_url = f"http://127.0.0.1:{port}"
+    app, _, bearer_token = ui_server.create_ui_app(repo, bound_port=port)
+    bearer_hdr = {"Authorization": f"Bearer {bearer_token}"}
+    db = Database(repo / ".rika" / "state.sqlite")
+
+    # 1) Unhandled exception inside _run_swarm_bg emits staging error StreamEvent,
+    #    marks RUNNING/PAUSING -> INTERRUPTED, releases lease, and clears app.state.swarm_task.
+    crash_entered = asyncio.Event()
+
+    async def _crashing_coordinator(
+        repo_root: Path,
+        run_id: str,
+        *,
+        lease_token: str | None = None,
+        wake_event: asyncio.Event | None = None,
+        on_event: Any = None,
+    ) -> SwarmRunSummary:
+        del repo_root, run_id, lease_token, wake_event, on_event
+        crash_entered.set()
+        raise RuntimeError("simulated bg crash sk-secret9999")
+
+    monkeypatch.setattr(ui_server, "execute_swarm_coordinator", _crashing_coordinator)
+
+    async def _test_bg_crash() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url=base_url,
+            headers=bearer_hdr,
+            trust_env=False,
+        ) as client:
+            r_start = await client.post("/api/swarm/start", json={"goal": "Crash bg task"})
+            assert r_start.status_code == 202
+            run_id = r_start.json()["run_id"]
+            await asyncio.wait_for(crash_entered.wait(), timeout=2.0)
+            for _ in range(50):
+                if app.state.swarm_task is None:
+                    break
+                await asyncio.sleep(0.02)
+            assert app.state.swarm_task is None
+            assert db.is_lease_active() is False
+
+            swarm_resp = await client.get("/api/swarm")
+            assert swarm_resp.status_code == 200
+            run_data = swarm_resp.json()["run"]
+            assert run_data is not None and run_data["id"] == run_id
+            assert run_data["status"] == "INTERRUPTED"
+            assert "simulated bg crash" in (run_data["stop_reason"] or "")
+            assert "sk-secret9999" not in (run_data["stop_reason"] or "")
+
+            streams_dir = get_staging_root(repo) / "streams"
+            err_log = streams_dir / f"swarm_{run_id}_c0_orch_error.ndjson"
+            assert err_log.is_file()
+            log_text = err_log.read_text(encoding="utf-8")
+            assert "simulated bg crash" in log_text
+            assert "sk-secret9999" not in log_text
+
+    anyio.run(_test_bg_crash)
+
+    # 2) PAUSING -> PAUSED TOCTOU race in swarm_resume_endpoint:
+    #    has_active_task=True & cur_status=="PAUSING", coordinator drains to PAUSED right before
+    #    prepare_swarm_resume(..., hold_lease=False) runs; endpoint awaits old task, re-runs
+    #    prepare_swarm_resume(..., hold_lease=True), holds a lease, spawns new task, and returns RUNNING!
+    coord_calls: list[dict[str, Any]] = []
+    first_entered = asyncio.Event()
+    second_entered = asyncio.Event()
+    allow_drain_exit = asyncio.Event()
+    resume_hold_calls: list[bool] = []
+    orig_prepare_resume = ui_server.prepare_swarm_resume
+
+    async def _racing_coordinator(
+        repo_root: Path,
+        run_id: str,
+        *,
+        lease_token: str | None = None,
+        wake_event: asyncio.Event | None = None,
+        on_event: Any = None,
+    ) -> SwarmRunSummary:
+        del wake_event, on_event
+        idx = len(coord_calls)
+        coord_calls.append({"idx": idx, "run_id": run_id, "lease_token": lease_token})
+        local_db = Database(repo_root / ".rika" / "state.sqlite")
+        if idx == 0:
+            first_entered.set()
+            await allow_drain_exit.wait()
+            try:
+                assert lease_token is not None
+                local_db.update_swarm_run(
+                    run_id, status="PAUSED", stop_reason="Drained", lease_token=lease_token
+                )
+                row = local_db.get_swarm_run(run_id)
+                assert row is not None
+                return SwarmRunSummary(
+                    run_id=run_id,
+                    status="PAUSED",
+                    base_branch=str(row["base_branch"]),
+                    integration_branch=str(row["integration_branch"]),
+                    cycle_count=0,
+                    total_tasks=0,
+                    finished_tasks=0,
+                    unfinished_tasks=0,
+                    stop_reason="Drained",
+                )
+            finally:
+                if lease_token is not None:
+                    try:
+                        local_db.release_lease(lease_token)
+                    except LeaseError:
+                        pass
+        second_entered.set()
+        try:
+            row = local_db.get_swarm_run(run_id)
+            assert row is not None
+            return SwarmRunSummary(
+                run_id=run_id,
+                status="COMPLETED",
+                base_branch=str(row["base_branch"]),
+                integration_branch=str(row["integration_branch"]),
+                cycle_count=0,
+                total_tasks=0,
+                finished_tasks=0,
+                unfinished_tasks=0,
+                stop_reason="Done",
+            )
+        finally:
+            if lease_token is not None:
+                try:
+                    local_db.release_lease(lease_token)
+                except LeaseError:
+                    pass
+
+    race_triggered = False
+
+    def _spy_race_prepare_resume(repo_root: Path, *, hold_lease: bool = False) -> Any:
+        nonlocal race_triggered
+        resume_hold_calls.append(hold_lease)
+        if not hold_lease and not race_triggered:
+            race_triggered = True
+            # Simulate coordinator finishing drain PAUSING -> PAUSED and releasing its lease
+            # right as prepare_swarm_resume(hold_lease=False) is invoked!
+            first_tok = coord_calls[0]["lease_token"]
+            run_id_cur = coord_calls[0]["run_id"]
+            assert first_tok is not None
+            db.update_swarm_run(run_id_cur, status="PAUSED", stop_reason="Drained", lease_token=first_tok)
+            db.release_lease(first_tok)
+            allow_drain_exit.set()
+        return orig_prepare_resume(repo_root, hold_lease=hold_lease)
+
+    monkeypatch.setattr(ui_server, "execute_swarm_coordinator", _racing_coordinator)
+    monkeypatch.setattr(ui_server, "prepare_swarm_resume", _spy_race_prepare_resume)
+
+    async def _test_resume_race() -> None:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url=base_url,
+            headers=bearer_hdr,
+            trust_env=False,
+        ) as client:
+            r_clean = await client.post("/api/swarm/clean", json={})
+            assert r_clean.status_code == 200
+
+            r_start = await client.post("/api/swarm/start", json={"goal": "Race PAUSING -> PAUSED"})
+            assert r_start.status_code == 202
+            run_id = r_start.json()["run_id"]
+            await asyncio.wait_for(first_entered.wait(), timeout=2.0)
+
+            r_pause = await client.post("/api/swarm/pause", json={"immediate": False})
+            assert r_pause.status_code == 200
+            assert r_pause.json()["status"] == "PAUSING"
+
+            r_resume = await client.post("/api/swarm/resume", json={})
+            assert r_resume.status_code == 202
+            assert r_resume.json() == {"run_id": run_id, "status": "RUNNING"}
+            assert resume_hold_calls == [False, True]
+            await asyncio.wait_for(second_entered.wait(), timeout=2.0)
+            assert len(coord_calls) == 2
+            assert coord_calls[1]["lease_token"] is not None
+
+            for _ in range(50):
+                if app.state.swarm_task is None:
+                    break
+                await asyncio.sleep(0.02)
+
+    anyio.run(_test_resume_race)
 
 
 

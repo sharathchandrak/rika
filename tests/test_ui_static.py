@@ -3965,6 +3965,58 @@ function assertCleanFeedback(expectedSubstring, expectedClass) {
   assert.strictEqual(t3Btns.find((b) => b.dataset.swarmAction === "edit").disabled, false);
   assert.strictEqual(t4Btns.find((b) => b.dataset.swarmAction === "diff").disabled, false);
 
+  // Disabled task-cancel for CANCELLED/INVALID while override stays enabled
+  const terminalTaskSwarm = JSON.parse(JSON.stringify(currentSwarmState));
+  terminalTaskSwarm.tasks.push(
+    {
+      id: 5,
+      task_key: "t5",
+      priority: 50,
+      title: "Cancelled Task",
+      description: "",
+      allowed_paths: ["src/c.py"],
+      depends_on: [],
+      preferred_agent: null,
+      assigned_agent: null,
+      verifier_agent: null,
+      cross_cli_verified: null,
+      status: "CANCELLED",
+      retry_count: 0,
+      rate_limit_count: 0,
+      last_feedback: null,
+      last_diff_path: null,
+    },
+    {
+      id: 6,
+      task_key: "t6",
+      priority: 60,
+      title: "Invalid Task",
+      description: "",
+      allowed_paths: ["src/i.py"],
+      depends_on: [],
+      preferred_agent: null,
+      assigned_agent: null,
+      verifier_agent: null,
+      cross_cli_verified: null,
+      status: "INVALID",
+      retry_count: 0,
+      rate_limit_count: 0,
+      last_feedback: null,
+      last_diff_path: null,
+    }
+  );
+  latestEventSource.emit("swarm", { data: JSON.stringify(terminalTaskSwarm) });
+  const updatedRows = elements["swarm-tasks-list"].children;
+  const t5Row = updatedRows.find((r) => r.dataset.taskId === "5");
+  const t6Row = updatedRows.find((r) => r.dataset.taskId === "6");
+  const t5Btns = collectByTag(t5Row, "button");
+  const t6Btns = collectByTag(t6Row, "button");
+  assert.strictEqual(t5Btns.find((b) => b.dataset.swarmAction === "task-cancel").disabled, true);
+  assert.strictEqual(t5Btns.find((b) => b.dataset.swarmAction === "override").disabled, false);
+  assert.strictEqual(t6Btns.find((b) => b.dataset.swarmAction === "task-cancel").disabled, true);
+  assert.strictEqual(t6Btns.find((b) => b.dataset.swarmAction === "override").disabled, false);
+  latestEventSource.emit("swarm", { data: JSON.stringify(currentSwarmState) });
+
   // 5) Role+task_id telemetry isolation: agy orchestrator vs agy worker(task 1) vs non-swarm agy
   const runningCouncilSnap = JSON.parse(JSON.stringify(leasedState));
   runningCouncilSnap.agents[0].is_running = true;
@@ -4154,6 +4206,47 @@ function assertCleanFeedback(expectedSubstring, expectedClass) {
   const startCall = fetchCalls.find((c) => c.url === "/api/swarm/start");
   assert.ok(startCall && startCall.body.goal === "Build next feature" && startCall.body.review_plan === true);
   assertCleanFeedback("RUNNING", "feedback-ok");
+
+  // 9) Disabled agents are excluded from #swarm-orchestrator-select, #swarm-verifier-select, and #swarm-inject-preferred;
+  //    zero enabled agents renders a disabled placeholder option (value === "").
+  const mixedAgentsSnap = JSON.parse(JSON.stringify(currentState));
+  mixedAgentsSnap.agents.unshift({
+    name: "claude",
+    adapter: "claude",
+    enabled: false,
+    status: "DISABLED",
+    turns: 0,
+    total_turns: 0,
+    cooldown_until: null,
+    last_error: null,
+    configured_model: "claude-sonnet",
+    configured_effort: null,
+    reported_model: null,
+    configurable: true,
+    effort_options: [],
+    is_running: false,
+    active_command: null,
+  });
+  latestEventSource.emit("snapshot", { data: JSON.stringify(mixedAgentsSnap) });
+  const orchOpts = elements["swarm-orchestrator-select"].children.map((o) => o.value);
+  const verOpts = elements["swarm-verifier-select"].children.map((o) => o.value);
+  const prefOpts = elements["swarm-inject-preferred"].children.map((o) => o.value);
+  assert.strictEqual(orchOpts.includes("claude"), false, "Disabled agent must be excluded from #swarm-orchestrator-select");
+  assert.strictEqual(verOpts.includes("claude"), false, "Disabled agent must be excluded from #swarm-verifier-select");
+  assert.strictEqual(prefOpts.includes("claude"), false, "Disabled agent must be excluded from #swarm-inject-preferred");
+  assert.strictEqual(elements["swarm-orchestrator-select"].value, "agy");
+
+  const allDisabledSnap = JSON.parse(JSON.stringify(mixedAgentsSnap));
+  for (const ag of allDisabledSnap.agents) {
+    ag.enabled = false;
+  }
+  latestEventSource.emit("snapshot", { data: JSON.stringify(allDisabledSnap) });
+  const emptyOrchChildren = elements["swarm-orchestrator-select"].children;
+  assert.strictEqual(emptyOrchChildren.length, 1);
+  assert.strictEqual(emptyOrchChildren[0].value, "");
+  assert.strictEqual(emptyOrchChildren[0].disabled, true);
+  assert.strictEqual(elements["swarm-orchestrator-select"].value, "");
+  assert.strictEqual(elements["swarm-verifier-select"].value, "");
 
   console.log("PASS");
 })().catch((err) => {

@@ -2399,10 +2399,12 @@ class Database(_ReadQueryMixin):
         conn: sqlite3.Connection,
         room_id: str,
         reap_fn: Callable[[int, int | None, float | None], bool],
+        *,
+        command_prefixes: tuple[str, ...] | None = None,
     ) -> tuple[list[int], bool]:
         """Reap `active_processes` rows, guarding against self-kill and PID reuse."""
         rows = conn.execute(
-            "SELECT pid, pgid, process_create_time FROM active_processes WHERE room_id = ?",
+            "SELECT pid, pgid, process_create_time, command FROM active_processes WHERE room_id = ?",
             (room_id,),
         ).fetchall()
         reaped_pids: list[int] = []
@@ -2410,6 +2412,13 @@ class Database(_ReadQueryMixin):
         current_pid = os.getpid()
 
         for row in rows:
+            if command_prefixes is not None:
+                cmd = str(row["command"] or "")
+                if not any(
+                    cmd == pref or (pref.endswith(":") and cmd.startswith(pref))
+                    for pref in command_prefixes
+                ):
+                    continue
             pid = int(row["pid"])
             pgid = row["pgid"]
             pct = row["process_create_time"]
@@ -2443,6 +2452,9 @@ class Database(_ReadQueryMixin):
         self,
         reap_fn: Callable[[int, int | None, float | None], bool],
         room_id: str = "default",
+        *,
+        swarm_only: bool = False,
+        command_filter: tuple[str, ...] | None = None,
     ) -> list[int]:
         """Reclaim dead leases, reap orphaned processes, and recover interrupted runs."""
         now = _utc_now()
@@ -2462,49 +2474,56 @@ class Database(_ReadQueryMixin):
                 conn.execute("DELETE FROM leases WHERE room_id = ?", (room_id,))
                 modified = True
 
-            reaped_pids, proc_modified = self._reap_unowned_processes(conn, room_id, reap_fn)
+            effective_filter = ("swarm", "swarm:") if (swarm_only and command_filter is None) else command_filter
+            reaped_pids, proc_modified = self._reap_unowned_processes(
+                conn,
+                room_id,
+                reap_fn,
+                command_prefixes=effective_filter,
+            )
             modified = modified or proc_modified
 
-            running_rounds = (
-                conn.execute(
-                    "SELECT id, round_no, attempt_no FROM rounds WHERE room_id = ? AND status = 'RUNNING'",
-                    (room_id,),
-                ).fetchall()
-                if _table_exists(conn, "rounds")
-                else []
-            )
-            has_round_deltas = _table_exists(conn, "round_deltas")
-            for rnd in running_rounds:
-                has_attempt1_delta = False
-                if int(rnd["attempt_no"]) > 1 and has_round_deltas:
-                    has_attempt1_delta = (
-                        conn.execute(
-                            """
-                            SELECT 1 FROM round_deltas
-                            WHERE room_id = ? AND round_no = ? AND attempt_no = 1
-                            """,
-                            (room_id, rnd["round_no"]),
-                        ).fetchone()
-                        is not None
+            if not swarm_only:
+                running_rounds = (
+                    conn.execute(
+                        "SELECT id, round_no, attempt_no FROM rounds WHERE room_id = ? AND status = 'RUNNING'",
+                        (room_id,),
+                    ).fetchall()
+                    if _table_exists(conn, "rounds")
+                    else []
+                )
+                has_round_deltas = _table_exists(conn, "round_deltas")
+                for rnd in running_rounds:
+                    has_attempt1_delta = False
+                    if int(rnd["attempt_no"]) > 1 and has_round_deltas:
+                        has_attempt1_delta = (
+                            conn.execute(
+                                """
+                                SELECT 1 FROM round_deltas
+                                WHERE room_id = ? AND round_no = ? AND attempt_no = 1
+                                """,
+                                (room_id, rnd["round_no"]),
+                            ).fetchone()
+                            is not None
+                        )
+                    new_status = "PARTIAL_OK" if has_attempt1_delta else "FAILED"
+                    conn.execute(
+                        """
+                        UPDATE rounds
+                        SET status = ?, finished_at = COALESCE(finished_at, ?)
+                        WHERE id = ?
+                        """,
+                        (new_status, now_str, rnd["id"]),
                     )
-                new_status = "PARTIAL_OK" if has_attempt1_delta else "FAILED"
-                conn.execute(
-                    """
-                    UPDATE rounds
-                    SET status = ?, finished_at = COALESCE(finished_at, ?)
-                    WHERE id = ?
-                    """,
-                    (new_status, now_str, rnd["id"]),
-                )
-                modified = True
-
-            if _table_exists(conn, "worktrees"):
-                wt_cur = conn.execute(
-                    "UPDATE worktrees SET status = 'ERROR' WHERE room_id = ? AND status = 'ACTIVE'",
-                    (room_id,),
-                )
-                if wt_cur.rowcount > 0:
                     modified = True
+
+                if _table_exists(conn, "worktrees"):
+                    wt_cur = conn.execute(
+                        "UPDATE worktrees SET status = 'ERROR' WHERE room_id = ? AND status = 'ACTIVE'",
+                        (room_id,),
+                    )
+                    if wt_cur.rowcount > 0:
+                        modified = True
 
             if _table_exists(conn, "swarm_runs"):
                 sr_cur = conn.execute(
@@ -2718,7 +2737,8 @@ class Database(_ReadQueryMixin):
 
             for task in new_tasks:
                 task_key = str(task["task_key"] if "task_key" in task else task["key"])
-                status = str(task.get("status", "QUEUED"))
+                raw_status = task.get("status")
+                status = str(raw_status) if raw_status is not None else "QUEUED"
                 if status not in _SWARM_TASK_STATUSES:
                     raise ValueError(f"Invalid swarm task status: {status!r}")
                 raw_paths = task.get("allowed_paths")
@@ -2727,6 +2747,10 @@ class Database(_ReadQueryMixin):
                 last_feedback: str | None = None
                 if raw_notes is not None:
                     last_feedback = (_redact_text(str(raw_notes)) or "")[:max_fb]
+                raw_priority = task.get("priority")
+                priority = int(raw_priority) if raw_priority is not None else 100
+                raw_desc = task.get("description")
+                description = str(raw_desc) if raw_desc is not None else ""
 
                 cur = conn.execute(
                     """
@@ -2739,9 +2763,9 @@ class Database(_ReadQueryMixin):
                     (
                         run_id,
                         task_key,
-                        int(task.get("priority", 100)),
+                        priority,
                         str(task["title"]),
-                        str(task.get("description", "")),
+                        description,
                         json.dumps([str(x) for x in (task.get("acceptance_criteria") or [])]),
                         json.dumps([str(x) for x in allowed_paths]),
                         json.dumps([str(x) for x in (task.get("depends_on") or [])]),
@@ -3183,11 +3207,13 @@ class Database(_ReadQueryMixin):
 
         with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
             run_row = conn.execute(
-                "SELECT id FROM swarm_runs WHERE id = ? AND room_id = ?",
+                "SELECT id, status FROM swarm_runs WHERE id = ? AND room_id = ?",
                 (run_id, room_id),
             ).fetchone()
             if run_row is None:
                 raise KeyError(f"Swarm run not found: {run_id}")
+            if status == "COMPLETED" and str(run_row["status"]) == "PAUSING":
+                return False
 
             pending = conn.execute(
                 "SELECT 1 FROM swarm_controls WHERE run_id = ? AND status = 'PENDING' LIMIT 1",
@@ -3205,3 +3231,90 @@ class Database(_ReadQueryMixin):
                 (status, redacted_reason, now_str, finished_at, run_id, room_id),
             )
             return True
+
+    def clear_self_swarm_lease(self, room_id: str = "default") -> bool:
+        """Clear a `'swarm'` lease owned by the current PID (e.g. shutdown timeout fallback)."""
+        with self._write_tx() as conn:
+            cur = conn.execute(
+                "DELETE FROM leases WHERE room_id = ? AND command = 'swarm' AND owner_pid = ?",
+                (room_id, os.getpid()),
+            )
+            return cur.rowcount > 0
+
+    def recover_aborted_swarm_run(
+        self,
+        run_id: str,
+        *,
+        status: Literal["INTERRUPTED", "FAILED"] = "INTERRUPTED",
+        stop_reason: str,
+        lease_token: str | None = None,
+        log_error: bool = False,
+        room_id: str = "default",
+    ) -> bool:
+        """Mark a non-terminal `RUNNING`/`PAUSING` run and active tasks/attempts aborted."""
+        if status not in ("INTERRUPTED", "FAILED"):
+            raise ValueError(f"Invalid recovery status: {status!r}")
+        now_str = _format_utc(_utc_now())
+        redacted_reason = _redact_text(stop_reason)
+        finished_at = now_str if status == "FAILED" else None
+
+        def _apply(conn: sqlite3.Connection) -> bool:
+            if not _table_exists(conn, "swarm_runs"):
+                return False
+            row = conn.execute(
+                "SELECT status FROM swarm_runs WHERE id = ? AND room_id = ?",
+                (run_id, room_id),
+            ).fetchone()
+            if row is None or str(row["status"]) not in ("RUNNING", "PAUSING"):
+                return False
+
+            if _table_exists(conn, "swarm_tasks"):
+                conn.execute(
+                    """
+                    UPDATE swarm_tasks
+                    SET status = 'INTERRUPTED', updated_at = ?
+                    WHERE run_id = ? AND status IN ('RUNNING', 'VERIFYING')
+                    """,
+                    (now_str, run_id),
+                )
+            if _table_exists(conn, "swarm_task_attempts"):
+                conn.execute(
+                    """
+                    UPDATE swarm_task_attempts
+                    SET outcome = 'INTERRUPTED', finished_at = COALESCE(finished_at, ?)
+                    WHERE run_id = ? AND outcome = 'RUNNING'
+                    """,
+                    (now_str, run_id),
+                )
+            conn.execute(
+                """
+                UPDATE swarm_runs
+                SET status = ?, stop_reason = ?, updated_at = ?, finished_at = COALESCE(?, finished_at)
+                WHERE id = ? AND room_id = ? AND status IN ('RUNNING', 'PAUSING')
+                """,
+                (status, redacted_reason, now_str, finished_at, run_id, room_id),
+            )
+            if log_error and _table_exists(conn, "events"):
+                room_row = conn.execute(
+                    "SELECT current_round FROM rooms WHERE id = ?",
+                    (room_id,),
+                ).fetchone()
+                cur_round = int(room_row["current_round"]) if room_row is not None else 0
+                conn.execute(
+                    """
+                    INSERT INTO events (
+                        room_id, round_no, author, type, summary_md, created_at
+                    ) VALUES (?, ?, 'rika', 'TURN_ERROR', ?, ?)
+                    """,
+                    (room_id, cur_round, redacted_reason, now_str),
+                )
+            return True
+
+        if lease_token is not None:
+            try:
+                with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+                    return _apply(conn)
+            except LeaseError:
+                pass
+        with self._write_tx(room_id=room_id) as conn:
+            return _apply(conn)
