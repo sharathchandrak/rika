@@ -133,6 +133,217 @@
     return /^#+\s*brief\s*:?$/i.test(cleaned);
   }
 
+  function truncateFeedbackText(text, maxLen) {
+    const limit = typeof maxLen === "number" && maxLen > 3 ? maxLen : 240;
+    const str = String(text || "")
+      .replace(/[\r\n\t]+/g, " ")
+      .trim();
+    if (str.length > limit) {
+      return str.slice(0, limit - 3) + "...";
+    }
+    return str;
+  }
+
+  function roundFeedbackKind(statusStr) {
+    if (statusStr === "COMPLETED") {
+      return "ok";
+    }
+    if (statusStr === "FAILED" || statusStr === "QUORUM_NOT_MET") {
+      return "err";
+    }
+    return "info";
+  }
+
+  function formatActionFeedback(endpoint, label, data) {
+    const safeLabel = label ? String(label).trim() : "Action";
+    if (!data || typeof data !== "object" || Array.isArray(data)) {
+      return {
+        text: truncateFeedbackText(safeLabel + " completed."),
+        kind: "ok",
+      };
+    }
+
+    if (
+      endpoint === "/api/council" ||
+      endpoint === "/api/critique" ||
+      endpoint === "/api/retry"
+    ) {
+      if (data.round_no === undefined || data.round_no === null) {
+        if (
+          data.status !== undefined &&
+          data.status !== null &&
+          String(data.status).trim()
+        ) {
+          const st = String(data.status).trim();
+          return {
+            text: truncateFeedbackText(safeLabel + " completed: " + st + "."),
+            kind: roundFeedbackKind(st),
+          };
+        }
+        return {
+          text: truncateFeedbackText(safeLabel + " completed."),
+          kind: "ok",
+        };
+      }
+      const attemptNo = Number(data.attempt_no || 1);
+      const attemptSuffix =
+        attemptNo > 1 ? " (attempt " + String(attemptNo) + ")" : "";
+      const status =
+        data.status !== undefined &&
+        data.status !== null &&
+        String(data.status).trim()
+          ? String(data.status).trim()
+          : "UNKNOWN";
+      const okCount = Array.isArray(data.succeeded_agents)
+        ? data.succeeded_agents.length
+        : 0;
+      const failCount = Array.isArray(data.failed_agents)
+        ? data.failed_agents.length
+        : 0;
+      const skipCount = Array.isArray(data.skipped_agents)
+        ? data.skipped_agents.length
+        : 0;
+      const parts = [String(okCount) + " ok"];
+      if (failCount > 0) {
+        parts.push(String(failCount) + " failed");
+      }
+      if (skipCount > 0) {
+        parts.push(String(skipCount) + " skipped");
+      }
+      return {
+        text: truncateFeedbackText(
+          safeLabel +
+            " R" +
+            String(data.round_no) +
+            attemptSuffix +
+            ": " +
+            status +
+            " \u2014 " +
+            parts.join(", ") +
+            "."
+        ),
+        kind: roundFeedbackKind(status),
+      };
+    }
+
+    if (endpoint === "/api/lock") {
+      if (data.decision_id !== undefined && data.decision_id !== null) {
+        const rev =
+          data.decisions_rev !== undefined && data.decisions_rev !== null
+            ? String(data.decisions_rev)
+            : "?";
+        const phase =
+          data.phase !== undefined &&
+          data.phase !== null &&
+          String(data.phase).trim()
+            ? String(data.phase).trim()
+            : "?";
+        return {
+          text: truncateFeedbackText(
+            "Locked Decision D-" +
+              String(data.decision_id) +
+              " (Rev " +
+              rev +
+              ", phase " +
+              phase +
+              ")."
+          ),
+          kind: "ok",
+        };
+      }
+      return {
+        text: truncateFeedbackText(safeLabel + " completed."),
+        kind: "ok",
+      };
+    }
+
+    if (endpoint === "/api/bakeoff") {
+      const results = Array.isArray(data.results) ? data.results : [];
+      if (results.length === 0) {
+        return {
+          text: "Bake-Off completed (0 agents ran).",
+          kind: "info",
+        };
+      }
+      let passed = 0;
+      const agentParts = [];
+      for (let i = 0; i < results.length; i += 1) {
+        const r = results[i];
+        if (r && r.status === "PASSED") {
+          passed += 1;
+        }
+        agentParts.push(
+          String((r && r.agent_name) || "agent") +
+            " " +
+            String((r && r.status) || "UNKNOWN")
+        );
+      }
+      const total = results.length;
+      const kind =
+        passed > 0 && passed === total ? "ok" : passed === 0 ? "err" : "info";
+      return {
+        text: truncateFeedbackText(
+          "Bake-Off " +
+            String(passed) +
+            "/" +
+            String(total) +
+            " passed (" +
+            agentParts.join(", ") +
+            ") \u2014 inspect diffs in Bake-Off tab."
+        ),
+        kind: kind,
+      };
+    }
+
+    if (endpoint === "/api/clean") {
+      if (
+        typeof data.removed_worktrees === "number" &&
+        Number.isFinite(data.removed_worktrees) &&
+        typeof data.removed_branches === "number" &&
+        Number.isFinite(data.removed_branches) &&
+        typeof data.pruned_logs === "number" &&
+        Number.isFinite(data.pruned_logs)
+      ) {
+        return {
+          text: truncateFeedbackText(
+            "Cleanup done: " +
+              String(data.removed_worktrees) +
+              " worktrees, " +
+              String(data.removed_branches) +
+              " branches, " +
+              String(data.pruned_logs) +
+              " logs removed."
+          ),
+          kind: "ok",
+        };
+      }
+      return {
+        text: truncateFeedbackText(safeLabel + " completed."),
+        kind: "ok",
+      };
+    }
+
+    return {
+      text: truncateFeedbackText(safeLabel + " completed."),
+      kind: "ok",
+    };
+  }
+
+  function resolveDisplayTurns(agent) {
+    if (
+      agent &&
+      agent.total_turns !== undefined &&
+      agent.total_turns !== null
+    ) {
+      const total = Number(agent.total_turns);
+      if (!Number.isNaN(total)) {
+        return total;
+      }
+    }
+    const raw = Number((agent && agent.turns) || 0);
+    return Number.isNaN(raw) ? 0 : raw;
+  }
+
   function setFeedback(text, kind) {
     const banner = byId("action-feedback");
     if (!banner) {
@@ -504,14 +715,7 @@
     if (configuredEffort) {
       parts.push("effort: " + configuredEffort);
     }
-    parts.push(
-      "turns: " +
-        String(
-          agent && agent.turns !== undefined && agent.turns !== null
-            ? agent.turns
-            : 0
-        )
-    );
+    parts.push("turns: " + String(resolveDisplayTurns(agent)));
     if (agent && agent.cooldown_until) {
       parts.push("cooldown_until: " + String(agent.cooldown_until));
     }
@@ -1608,7 +1812,7 @@
         model:
           (agent && (agent.reported_model || agent.configured_model)) ||
           "CLI default",
-        turns: Number((agent && agent.turns) || 0),
+        turns: resolveDisplayTurns(agent),
       });
     }
 
@@ -2538,7 +2742,8 @@
         return false;
       }
 
-      setFeedback(label + " completed: " + JSON.stringify(data), "ok");
+      const feedback = formatActionFeedback(endpoint, label, data);
+      setFeedback(feedback.text, feedback.kind);
       await fetchState();
       return true;
     } catch (err) {

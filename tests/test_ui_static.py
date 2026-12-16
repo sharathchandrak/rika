@@ -2235,3 +2235,356 @@ function findFirstByClass(root, cls) {
     _run_app_js_in_node(node_script)
 
 
+def test_app_js_action_feedback_formatting_and_cumulative_turns() -> None:
+    node_script = """
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const elements = {};
+for (const id of [
+  "action-feedback",
+  "sse-badge",
+  "room-name-badge",
+  "room-phase",
+  "room-status",
+  "room-round",
+  "room-decisions-rev",
+  "room-quorum",
+  "agent-list",
+  "decisions-list",
+  "decisions-md-view",
+  "rounds-list",
+  "brief-content",
+  "artifacts-list",
+  "worktrees-list",
+  "events-list",
+  "sse-stream-feed",
+  "heartbeat-meta",
+  "motion-toggle-btn",
+  "model-cache-badge",
+  "cyber-dojo-stage",
+  "sse-console-details",
+  "inspector-title",
+  "inspector-output",
+  "detect-models-btn",
+  "refresh-state-btn",
+  "toggle-decisions-view-btn",
+  "clear-stream-btn",
+  "inspector-clear-btn",
+  "council-form",
+  "council-task",
+  "council-allow-partial",
+  "critique-form",
+  "critique-fresh",
+  "critique-allow-partial",
+  "retry-form",
+  "retry-force",
+  "bakeoff-form",
+  "bakeoff-spec",
+  "bakeoff-allow-dirty",
+  "clean-form",
+  "clean-all",
+  "lock-form",
+  "lock-title",
+  "lock-body",
+  "lock-supersedes",
+]) {
+  elements[id] = makeElement();
+}
+elements["action-feedback"].className = "feedback-banner hidden";
+const tabElements = makeStudioTabsAndPanels(elements);
+
+const docListeners = {};
+const document = {
+  body: makeElement("body"),
+  getElementById(id) {
+    if (!elements[id]) elements[id] = makeElement();
+    return elements[id];
+  },
+  createElement(tag) {
+    return makeElement(tag);
+  },
+  createElementNS(ns, tag) {
+    return makeElement(tag);
+  },
+  querySelectorAll(selector) {
+    if (selector === '[role="tab"]') {
+      return tabElements;
+    }
+    return [];
+  },
+  addEventListener(type, fn) {
+    (docListeners[type] ||= []).push(fn);
+  },
+};
+
+function FakeEventSource() {}
+FakeEventSource.CLOSED = 2;
+FakeEventSource.prototype.addEventListener = function () {};
+FakeEventSource.prototype.close = function () {};
+
+let currentState = {
+  room: { name: "dojo", phase: "LOCKED", status: "IDLE", current_round: 2, decisions_rev: 1 },
+  quorum: { min_quorum: 2, effective_quorum: 2 },
+  lease_active: false,
+  brief_md: "# Brief\\n\\nImplement Task 3.",
+  decisions_md: "",
+  decisions: [],
+  agents: [
+    {
+      name: "agy",
+      adapter: "agy",
+      enabled: true,
+      status: "READY",
+      turns: 0,
+      total_turns: 3,
+      cooldown_until: null,
+      last_error: null,
+      configured_model: "gemini-4-neon",
+      configured_effort: null,
+      reported_model: null,
+      configurable: true,
+      effort_options: ["low", "medium", "high"],
+      is_running: false,
+      active_command: null,
+    },
+    {
+      name: "codex",
+      adapter: "codex",
+      enabled: true,
+      status: "READY",
+      turns: 1,
+      cooldown_until: null,
+      last_error: null,
+      configured_model: "gpt-5.3-codex",
+      configured_effort: null,
+      reported_model: null,
+      configurable: true,
+      effort_options: ["low", "medium", "high"],
+      is_running: false,
+      active_command: null,
+    },
+  ],
+  rounds: [],
+  events: [],
+  artifacts: [],
+  worktrees: [],
+};
+
+const actionResponses = Object.create(null);
+const fetch = (url) => {
+  if (url === "/api/state") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => JSON.parse(JSON.stringify(currentState)),
+    });
+  }
+  if (url === "/api/models/discover") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ cached: false, discovered_at: null, agents: null }),
+    });
+  }
+  if (Object.prototype.hasOwnProperty.call(actionResponses, url)) {
+    const payload = actionResponses[url];
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => payload,
+    });
+  }
+  return Promise.reject(new Error("Unexpected fetch: " + url));
+};
+
+const context = {
+  document,
+  window: { matchMedia: () => ({ matches: false, addEventListener() {} }), innerWidth: 1280 },
+  EventSource: FakeEventSource,
+  fetch,
+  Date,
+  JSON,
+  String,
+  Number,
+  Array,
+  Object,
+  Promise,
+  encodeURIComponent,
+};
+
+vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), context);
+
+function collectByClass(root, cls) {
+  const out = [];
+  if (root.classList && root.classList.contains(cls)) out.push(root);
+  for (const ch of root.childNodes || []) {
+    out.push(...collectByClass(ch, cls));
+  }
+  return out;
+}
+
+function assertFeedback(expectedText, expectedClass) {
+  const banner = elements["action-feedback"];
+  assert.strictEqual(banner.textContent, expectedText);
+  assert.ok(!banner.textContent.includes("{") && !banner.textContent.includes("}"), "Raw JSON leaked into #action-feedback: " + banner.textContent);
+  assert.strictEqual(banner.childNodes.length, 0, "Expected textContent-only banner with zero child nodes");
+  assert.strictEqual(banner.classList.contains(expectedClass), true, "Missing class " + expectedClass + ", got " + banner.className);
+  assert.strictEqual(banner.classList.contains("feedback-warn"), false, "Forbidden feedback-warn class");
+  for (const cls of ["feedback-ok", "feedback-err", "feedback-info"]) {
+    if (cls !== expectedClass) {
+      assert.strictEqual(banner.classList.contains(cls), false, "Unexpected class " + cls);
+    }
+  }
+}
+
+async function submitForm(formId, endpoint, responsePayload) {
+  actionResponses[endpoint] = responsePayload;
+  elements[formId].dispatchEvent("submit");
+  await new Promise((r) => setTimeout(r, 15));
+}
+
+(async () => {
+  for (const fn of docListeners["DOMContentLoaded"] || []) fn();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // 1) Council / Critique / Retry payloads
+  elements["council-task"].value = "Plan Task 3";
+  await submitForm("council-form", "/api/council", {
+    round_no: 1,
+    attempt_no: 1,
+    status: "COMPLETED",
+    succeeded_agents: ["agy", "codex"],
+    failed_agents: [],
+    skipped_agents: [],
+  });
+  assertFeedback("Council R1: COMPLETED \\u2014 2 ok.", "feedback-ok");
+
+  await submitForm("critique-form", "/api/critique", {
+    round_no: 2,
+    attempt_no: 2,
+    status: "PARTIAL_OK",
+    succeeded_agents: ["agy"],
+    failed_agents: ["codex"],
+    skipped_agents: ["claude"],
+  });
+  assertFeedback("Critique R2 (attempt 2): PARTIAL_OK \\u2014 1 ok, 1 failed, 1 skipped.", "feedback-info");
+
+  await submitForm("retry-form", "/api/retry", {
+    round_no: 2,
+    attempt_no: 3,
+    status: "QUORUM_NOT_MET",
+    succeeded_agents: [],
+    failed_agents: ["codex"],
+    skipped_agents: [],
+  });
+  assertFeedback("Retry R2 (attempt 3): QUORUM_NOT_MET \\u2014 0 ok, 1 failed.", "feedback-err");
+
+  // Sparse /api/council mocks (round_no == null)
+  await submitForm("council-form", "/api/council", { status: "COMPLETED" });
+  assertFeedback("Council completed: COMPLETED.", "feedback-ok");
+
+  await submitForm("council-form", "/api/council", { status: "FAILED" });
+  assertFeedback("Council completed: FAILED.", "feedback-err");
+
+  await submitForm("council-form", "/api/council", {});
+  assertFeedback("Council completed.", "feedback-ok");
+
+  // 2) /api/lock payloads
+  await submitForm("lock-form", "/api/lock", {
+    decision_id: 3,
+    decisions_rev: 2,
+    phase: "LOCKED",
+  });
+  assertFeedback("Locked Decision D-3 (Rev 2, phase LOCKED).", "feedback-ok");
+
+  await submitForm("lock-form", "/api/lock", {});
+  assertFeedback("Lock Decision completed.", "feedback-ok");
+
+  // 3) /api/bakeoff payloads
+  await submitForm("bakeoff-form", "/api/bakeoff", { results: [] });
+  assertFeedback("Bake-Off completed (0 agents ran).", "feedback-info");
+
+  await submitForm("bakeoff-form", "/api/bakeoff", {
+    results: [
+      { agent_name: "agy", status: "PASSED" },
+      { agent_name: "codex", status: "PASSED" },
+    ],
+  });
+  assertFeedback("Bake-Off 2/2 passed (agy PASSED, codex PASSED) \\u2014 inspect diffs in Bake-Off tab.", "feedback-ok");
+
+  await submitForm("bakeoff-form", "/api/bakeoff", {
+    results: [
+      { agent_name: "agy", status: "PASSED" },
+      { agent_name: "codex", status: "FAILED" },
+    ],
+  });
+  assertFeedback("Bake-Off 1/2 passed (agy PASSED, codex FAILED) \\u2014 inspect diffs in Bake-Off tab.", "feedback-info");
+
+  await submitForm("bakeoff-form", "/api/bakeoff", {
+    results: [
+      { agent_name: "agy", status: "FAILED" },
+      { agent_name: "codex", status: "ERROR" },
+    ],
+  });
+  assertFeedback("Bake-Off 0/2 passed (agy FAILED, codex ERROR) \\u2014 inspect diffs in Bake-Off tab.", "feedback-err");
+
+  const longResults = [];
+  for (let i = 1; i <= 15; i += 1) {
+    longResults.push({ agent_name: "very_long_agent_name_" + String(i), status: "PASSED" });
+  }
+  await submitForm("bakeoff-form", "/api/bakeoff", { results: longResults });
+  const truncated = elements["action-feedback"].textContent;
+  assert.strictEqual(truncated.length, 240);
+  assert.strictEqual(truncated.endsWith("..."), true);
+  assert.ok(!truncated.includes("{") && !truncated.includes("}"));
+  assert.strictEqual(elements["action-feedback"].classList.contains("feedback-ok"), true);
+
+  await submitForm("bakeoff-form", "/api/bakeoff", {
+    results: [{ agent_name: "<img src=x onerror=alert(1)>", status: "PASSED" }],
+  });
+  assertFeedback("Bake-Off 1/1 passed (<img src=x onerror=alert(1)> PASSED) \\u2014 inspect diffs in Bake-Off tab.", "feedback-ok");
+
+  await submitForm("bakeoff-form", "/api/bakeoff", []);
+  assertFeedback("Bakeoff completed.", "feedback-ok");
+
+  // 4) /api/clean payloads
+  await submitForm("clean-form", "/api/clean", {
+    removed_worktrees: 2,
+    removed_branches: 2,
+    pruned_logs: 4,
+  });
+  assertFeedback("Cleanup done: 2 worktrees, 2 branches, 4 logs removed.", "feedback-ok");
+
+  await submitForm("clean-form", "/api/clean", {});
+  assertFeedback("Clean completed.", "feedback-ok");
+
+  await submitForm("clean-form", "/api/clean", null);
+  assertFeedback("Clean completed.", "feedback-ok");
+
+  // 5) Cumulative turns (resolveDisplayTurns) in Agent Roster and Cyber-Dojo Stage
+  const agentItems = elements["agent-list"].children;
+  assert.strictEqual(agentItems.length, 2);
+  const agyMeta = collectByClass(agentItems[0], "list-item-meta")[0];
+  const codexMeta = collectByClass(agentItems[1], "list-item-meta")[0];
+  assert.ok(agyMeta.textContent.includes("turns: 3"), "Expected agy turns: 3, got " + agyMeta.textContent);
+  assert.ok(codexMeta.textContent.includes("turns: 1"), "Expected codex turns: 1, got " + codexMeta.textContent);
+
+  const stageCards = collectByClass(elements["cyber-dojo-stage"], "cyber-card");
+  const agyCard = stageCards.find((c) => c.dataset.agent === "agy");
+  const codexCard = stageCards.find((c) => c.dataset.agent === "codex");
+  const agyStageMeta = collectByClass(agyCard, "stage-model-meta")[0];
+  const codexStageMeta = collectByClass(codexCard, "stage-model-meta")[0];
+  assert.ok(agyStageMeta.textContent.includes("t:3"), "Expected agy t:3, got " + agyStageMeta.textContent);
+  assert.ok(codexStageMeta.textContent.includes("t:1"), "Expected codex t:1, got " + codexStageMeta.textContent);
+
+  console.log("PASS");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    _run_app_js_in_node(node_script)
+
+
