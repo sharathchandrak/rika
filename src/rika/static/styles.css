@@ -633,6 +633,44 @@ body {
   gap: 10px;
 }
 
+.stage-phase-banner {
+  padding: 6px 10px;
+  border-radius: 6px;
+  border: 1px solid var(--border-bright);
+  border-left: 3px solid var(--muted);
+  background: var(--bg);
+  color: var(--text);
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.stage-phase-banner.phase-init {
+  border-left-color: var(--muted);
+  color: var(--muted);
+}
+
+.stage-phase-banner.phase-council {
+  border-left-color: var(--cyan);
+  color: var(--cyan);
+}
+
+.stage-phase-banner.phase-critique {
+  border-left-color: var(--violet);
+  color: #ddd6fe;
+}
+
+.stage-phase-banner.phase-locked {
+  border-left-color: var(--warn);
+  color: #fef08a;
+}
+
+.stage-phase-banner.phase-bakeoff {
+  border-left-color: var(--ok);
+  color: #bbf7d0;
+}
+
 .cyber-dojo-stage {
   display: grid;
   grid-template-columns: minmax(170px, 215px) 26px minmax(0, 1fr) 26px minmax(170px, 215px);
@@ -703,6 +741,15 @@ body {
 
 .conduit-active .conduit-pulse {
   opacity: 1;
+}
+
+.conduit-packet {
+  fill: var(--cyan);
+  opacity: 0;
+}
+
+.conduit-active .conduit-packet {
+  opacity: 0.9;
 }
 
 .stage-cards-grid {
@@ -789,6 +836,148 @@ body {
 
 .orb-satellite {
   fill: var(--cyan);
+}
+
+.orb-scan-ring {
+  fill: none;
+  stroke: var(--cyan);
+  stroke-width: 1.5;
+  stroke-dasharray: 18 12;
+  opacity: 0;
+}
+
+.orb-churn-arcs {
+  opacity: 0;
+}
+
+.orb-churn-arc {
+  fill: none;
+  stroke-width: 2.2;
+  stroke-linecap: round;
+}
+
+.orb-churn-cyan {
+  stroke: var(--cyan);
+}
+
+.orb-churn-violet {
+  stroke: var(--violet);
+}
+
+.orb-critique-reticle {
+  fill: none;
+  stroke: var(--violet);
+  stroke-width: 1.5;
+  stroke-dasharray: 6 6;
+  opacity: 0;
+}
+
+.orb-loop-radar {
+  fill: none;
+  stroke: var(--cyan);
+  stroke-width: 1.4;
+  opacity: 0;
+}
+
+.orb-forge-aura {
+  fill: none;
+  stroke: var(--violet);
+  stroke-width: 3;
+  opacity: 0;
+}
+
+.orb-verify-ring {
+  fill: none;
+  stroke: var(--ok);
+  stroke-width: 1.8;
+  stroke-dasharray: 10 6;
+  opacity: 0;
+}
+
+.orb-fume {
+  fill: none;
+  stroke: var(--violet);
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  opacity: 0;
+}
+
+.orb-fume-1 {
+  --rika-delay: 0s;
+}
+
+.orb-fume-2 {
+  --rika-delay: 0.9s;
+}
+
+.orb-fume-3 {
+  --rika-delay: 1.8s;
+}
+
+.orb-smoke {
+  fill: none;
+  stroke: var(--warn);
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  opacity: 0;
+}
+
+.orb-smoke-1 {
+  --rika-delay: 0s;
+}
+
+.orb-smoke-2 {
+  --rika-delay: 1.0s;
+}
+
+.orb-smoke-3 {
+  --rika-delay: 2.0s;
+}
+
+.orb-spark {
+  fill: none;
+  stroke: var(--err);
+  stroke-width: 2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  opacity: 0;
+}
+
+.phase-council .cyber-card.card-active:not(.state-retrying) .orb-scan-ring {
+  opacity: 0.45;
+}
+
+.phase-critique .cyber-card.card-active:not(.state-retrying) .orb-churn-arcs {
+  opacity: 0.55;
+}
+
+.phase-critique .cyber-card.card-active:not(.state-retrying) .orb-critique-reticle {
+  opacity: 0.65;
+}
+
+.phase-critique .cyber-card.card-active:not(.state-retrying) .orb-loop-radar {
+  opacity: 0.45;
+}
+
+.phase-bakeoff .cyber-card.card-active:not(.state-retrying) .orb-forge-aura,
+.cyber-card.state-coding.card-active .orb-forge-aura,
+.cyber-card.state-testing.card-active .orb-forge-aura,
+.cyber-card.state-validating.card-active .orb-forge-aura {
+  opacity: 0.45;
+}
+
+.cyber-card.state-testing.card-active .orb-verify-ring,
+.cyber-card.state-validating.card-active .orb-verify-ring {
+  opacity: 0.6;
+}
+
+.cyber-card.card-fault-active .orb-spark {
+  opacity: 0.8;
+}
+
+.cyber-card.state-error:not(.card-fault-active) .orb-outer-ring {
+  stroke: var(--err);
+  opacity: 0.75;
 }
 
 .rika-anim {
@@ -1136,6 +1325,112 @@ body {
   }
 }
 
+@keyframes rika-conduit-packet {
+  0% {
+    transform: translateX(0px);
+    opacity: 0.25;
+  }
+  50% {
+    transform: translateX(16px);
+    opacity: 1;
+  }
+  100% {
+    transform: translateX(0px);
+    opacity: 0.25;
+  }
+}
+
+@keyframes rika-scan-sweep {
+  from {
+    transform: rotate(0deg) scale(0.98);
+    opacity: 0.35;
+  }
+  50% {
+    transform: rotate(180deg) scale(1.03);
+    opacity: 0.65;
+  }
+  to {
+    transform: rotate(360deg) scale(0.98);
+    opacity: 0.35;
+  }
+}
+
+@keyframes rika-churn-spin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes rika-radar-ripple {
+  0% {
+    transform: scale(0.92);
+    opacity: 0.7;
+  }
+  70% {
+    transform: scale(1.08);
+    opacity: 0.25;
+  }
+  100% {
+    transform: scale(1.12);
+    opacity: 0;
+  }
+}
+
+@keyframes rika-fume-rise {
+  0% {
+    transform: translateY(4px) scale(0.94);
+    opacity: 0;
+  }
+  30% {
+    opacity: 0.65;
+  }
+  100% {
+    transform: translateY(-7px) scale(1.04);
+    opacity: 0;
+  }
+}
+
+@keyframes rika-forge-glow {
+  0%,
+  100% {
+    transform: scale(0.98);
+    opacity: 0.35;
+  }
+  50% {
+    transform: scale(1.04);
+    opacity: 0.7;
+  }
+}
+
+@keyframes rika-smoke-curl {
+  0% {
+    transform: translateY(4px) translateX(-1px);
+    opacity: 0;
+  }
+  35% {
+    opacity: 0.7;
+  }
+  100% {
+    transform: translateY(-7px) translateX(2px);
+    opacity: 0;
+  }
+}
+
+@keyframes rika-spark-flicker {
+  0%,
+  100% {
+    transform: scale(0.95);
+    opacity: 0.3;
+  }
+  50% {
+    transform: scale(1.06);
+    opacity: 0.95;
+  }
+}
+
 @media (prefers-reduced-motion: no-preference) {
   .state-thinking .rika-anim-orbit,
   .state-reading .rika-anim-orbit,
@@ -1164,10 +1459,57 @@ body {
   .conduit-active .conduit-pulse {
     animation: rika-conduit-flow 1.8s ease-in-out infinite;
   }
+
+  .conduit-active .conduit-packet {
+    animation: rika-conduit-packet 1.4s ease-in-out infinite;
+  }
+
+  .phase-council .cyber-card.card-active:not(.state-retrying) .orb-scan-ring {
+    animation: rika-scan-sweep 3.8s linear infinite;
+  }
+
+  .phase-critique .cyber-card.card-active:not(.state-retrying) .orb-churn-arcs {
+    animation: rika-churn-spin 4.2s linear infinite;
+  }
+
+  .phase-critique .cyber-card.card-active:not(.state-retrying) .orb-critique-reticle {
+    animation: rika-ring-spin 3.4s linear infinite reverse;
+  }
+
+  .phase-critique .cyber-card.card-active:not(.state-retrying) .orb-loop-radar {
+    animation: rika-radar-ripple 2.6s ease-out infinite;
+  }
+
+  .phase-bakeoff .cyber-card.card-active:not(.state-retrying) .orb-forge-aura,
+  .cyber-card.state-coding.card-active .orb-forge-aura,
+  .cyber-card.state-testing.card-active .orb-forge-aura,
+  .cyber-card.state-validating.card-active .orb-forge-aura {
+    animation: rika-forge-glow 2.4s ease-in-out infinite;
+  }
+
+  .phase-bakeoff .cyber-card.card-active:not(.state-retrying) .orb-fume,
+  .cyber-card.state-coding.card-active .orb-fume,
+  .cyber-card.state-testing.card-active .orb-fume,
+  .cyber-card.state-validating.card-active .orb-fume {
+    animation: rika-fume-rise 2.8s ease-in-out var(--rika-delay, 0s) infinite;
+  }
+
+  .cyber-card.state-testing.card-active .orb-verify-ring,
+  .cyber-card.state-validating.card-active .orb-verify-ring {
+    animation: rika-radar-ripple 2.2s ease-out infinite;
+  }
+
+  .cyber-card.card-fault-active .orb-smoke {
+    animation: rika-smoke-curl 3.2s ease-in-out var(--rika-delay, 0s) infinite;
+  }
+
+  .cyber-card.card-fault-active .orb-spark {
+    animation: rika-spark-flicker 1.2s ease-in-out infinite;
+  }
 }
 
 body.motion-paused .rika-anim {
-  animation-play-state: paused;
+  animation-play-state: paused !important;
 }
 
 @media (max-width: 1120px) {

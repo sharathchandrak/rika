@@ -288,6 +288,7 @@ function makeElement(tag = "div") {
       const strVal = String(value);
       attributes[name] = strVal;
       if (name === "id") this.id = strVal;
+      if (name === "class") this.className = strVal;
       if (name.startsWith("data-")) {
         const key = name.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
         this.dataset[key] = strVal;
@@ -296,6 +297,7 @@ function makeElement(tag = "div") {
     removeAttribute(name) {
       delete attributes[name];
       if (name === "id") this.id = "";
+      if (name === "class") this.className = "";
       if (name.startsWith("data-")) {
         const key = name.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
         delete this.dataset[key];
@@ -2586,5 +2588,568 @@ async function submitForm(formId, endpoint, responsePayload) {
 });
 """
     _run_app_js_in_node(node_script)
+
+
+def _extract_braced_blocks(css: str, header_pattern: str) -> list[tuple[int, int, str, str]]:
+    """Extract (start, end, header, body) for each CSS block matching header_pattern."""
+    blocks: list[tuple[int, int, str, str]] = []
+    for match in re.finditer(header_pattern, css):
+        brace_open = css.find("{", match.start())
+        if brace_open == -1:
+            continue
+        depth = 0
+        pos = brace_open
+        while pos < len(css):
+            ch = css[pos]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    blocks.append(
+                        (
+                            match.start(),
+                            pos + 1,
+                            css[match.start() : brace_open].strip(),
+                            css[brace_open + 1 : pos],
+                        )
+                    )
+                    break
+            pos += 1
+        assert depth == 0, f"Unbalanced braces for {match.group(0)}"
+    return blocks
+
+
+def test_wave61_stage_phase_banner_and_motion_css_contracts() -> None:
+    html = (STATIC_DIR / "index.html").read_text(encoding="utf-8")
+    css = (STATIC_DIR / "styles.css").read_text(encoding="utf-8")
+
+    # Banner sits inside .stage-card-shell strictly before #cyber-dojo-stage, and never inside it.
+    shell_match = re.search(r'<section\b[^>]*class="[^"]*\bstage-card-shell\b[^"]*"[^>]*>', html)
+    assert shell_match is not None, "Missing .stage-card-shell in index.html"
+    banner_match = re.search(r'<div\b[^>]*id="stage-phase-banner"[^>]*>', html)
+    assert banner_match is not None, "Missing #stage-phase-banner in index.html"
+    stage_match = re.search(
+        r'<section\b[^>]*id="cyber-dojo-stage"[^>]*>.*?</section>',
+        html,
+        flags=re.DOTALL,
+    )
+    assert stage_match is not None, "Missing #cyber-dojo-stage in index.html"
+    assert shell_match.end() < banner_match.start() < stage_match.start(), (
+        "#stage-phase-banner must be inside .stage-card-shell strictly before #cyber-dojo-stage"
+    )
+    assert "stage-phase-banner" not in stage_match.group(0), (
+        "#stage-phase-banner must NOT be inside #cyber-dojo-stage"
+    )
+
+    hidden_match = re.search(r"\.hidden\s*\{\s*display\s*:\s*none\s*;\s*\}", css)
+    assert hidden_match is not None, "Missing .hidden { display: none; } rule"
+    leading_css = css[: hidden_match.start()]
+    assert not re.search(r"\bdisplay\s*:", css[hidden_match.end() :]), (
+        "Found display: declaration after .hidden rule in styles.css"
+    )
+
+    for selector in (
+        ".stage-phase-banner",
+        ".conduit-packet",
+        ".orb-scan-ring",
+        ".orb-churn-arcs",
+        ".orb-critique-reticle",
+        ".orb-loop-radar",
+        ".orb-forge-aura",
+        ".orb-verify-ring",
+        ".orb-fume-1",
+        ".orb-fume-2",
+        ".orb-fume-3",
+        ".orb-smoke-1",
+        ".orb-smoke-2",
+        ".orb-smoke-3",
+        ".orb-spark",
+    ):
+        assert selector in leading_css, f"Missing {selector} before .hidden in styles.css"
+
+    for cls, expected_delay in (
+        (".orb-fume-1", "0s"),
+        (".orb-fume-2", "0.9s"),
+        (".orb-fume-3", "1.8s"),
+        (".orb-smoke-1", "0s"),
+        (".orb-smoke-2", "1.0s"),
+        (".orb-smoke-3", "2.0s"),
+    ):
+        pattern = re.escape(cls) + r"\s*\{[^}]*--rika-delay\s*:\s*" + re.escape(expected_delay) + r"\s*;"
+        assert re.search(pattern, leading_css), (
+            f"Missing --rika-delay: {expected_delay} on {cls} in styles.css"
+        )
+    assert "var(--rika-delay, 0s)" in leading_css
+
+    paused_match = re.search(r"body\.motion-paused\s+\.rika-anim\s*\{([^}]*)\}", leading_css)
+    assert paused_match is not None, "Missing body.motion-paused .rika-anim block"
+    assert re.search(
+        r"animation-play-state\s*:\s*paused\s*!important\s*;",
+        paused_match.group(1),
+    ), "body.motion-paused .rika-anim must use animation-play-state: paused !important;"
+
+    # Preserve 5-column stage grid with 26px conduits and <=900px mobile collapse.
+    assert re.search(
+        r"\.cyber-dojo-stage\s*\{[^}]*grid-template-columns\s*:[^;]*\b26px\b[^;]*\b26px\b",
+        leading_css,
+    )
+    collapse_blocks = _extract_braced_blocks(
+        leading_css, r"@media\s*\(\s*max-width\s*:\s*900px\s*\)"
+    )
+    assert collapse_blocks, "Missing @media (max-width: 900px) block"
+    assert any(
+        ".cyber-dojo-stage" in body and ".stage-conduit" in body
+        for _, _, _, body in collapse_blocks
+    )
+
+    # Every @keyframes block may animate strictly compositor-only transform / opacity properties.
+    keyframe_blocks = _extract_braced_blocks(leading_css, r"@keyframes\s+[A-Za-z0-9_-]+")
+    assert len(keyframe_blocks) >= 8, "Expected atmospheric @keyframes blocks"
+    for _, _, header, body in keyframe_blocks:
+        stop_blocks = re.findall(r"\{([^}]*)\}", body)
+        assert stop_blocks, f"Empty keyframe stops in {header}"
+        for stop_body in stop_blocks:
+            decls = [d.strip() for d in stop_body.split(";") if d.strip()]
+            for decl in decls:
+                prop = decl.split(":", 1)[0].strip().lower()
+                assert prop in {"transform", "opacity"}, (
+                    f"Non-compositor property {prop!r} inside {header}"
+                )
+
+    # All `animation:` rules must be inside @media (prefers-reduced-motion: no-preference) and >= 0.5s (<= 2 Hz).
+    reduced_motion_blocks = _extract_braced_blocks(
+        css, r"@media\s*\(\s*prefers-reduced-motion\s*:\s*no-preference\s*\)"
+    )
+    assert reduced_motion_blocks, "Missing @media (prefers-reduced-motion: no-preference) block"
+    anim_matches = list(re.finditer(r"(?<![a-z-])animation\s*:\s*([^;]+);", css))
+    assert anim_matches, "Expected animation declarations in styles.css"
+    for anim_match in anim_matches:
+        start_pos = anim_match.start()
+        assert any(
+            blk_start < start_pos < blk_end
+            for blk_start, blk_end, _, _ in reduced_motion_blocks
+        ), f"Found animation outside prefers-reduced-motion: no-preference: {anim_match.group(0)}"
+        time_match = re.search(r"\b(\d+(?:\.\d+)?)(ms|s)\b", anim_match.group(1))
+        assert time_match is not None, f"Missing duration in animation: {anim_match.group(0)}"
+        val = float(time_match.group(1))
+        unit = time_match.group(2)
+        duration_sec = val / 1000.0 if unit == "ms" else val
+        assert duration_sec >= 0.5, (
+            f"Animation faster than 2 Hz ({duration_sec}s < 0.5s): {anim_match.group(0)}"
+        )
+
+    # Child churn paths must NOT declare opacity: 0.
+    for rule_match in re.finditer(r"([^{}]+)\{([^}]*)\}", leading_css):
+        selectors, decls = rule_match.group(1), rule_match.group(2)
+        if ".orb-churn-cyan" in selectors or ".orb-churn-violet" in selectors:
+            assert not re.search(r"\bopacity\s*:\s*0(?:\.0+)?\b", decls), (
+                f"Forbidden opacity: 0 on churn child selector {selectors.strip()}"
+            )
+
+
+def test_app_js_phase_aware_stage_banner_and_atmospheric_motion() -> None:
+    node_script = """
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const elements = {};
+for (const id of [
+  "action-feedback",
+  "sse-badge",
+  "room-name-badge",
+  "room-phase",
+  "room-status",
+  "room-round",
+  "room-decisions-rev",
+  "room-quorum",
+  "agent-list",
+  "decisions-list",
+  "decisions-md-view",
+  "rounds-list",
+  "brief-content",
+  "artifacts-list",
+  "worktrees-list",
+  "events-list",
+  "sse-stream-feed",
+  "heartbeat-meta",
+  "motion-toggle-btn",
+  "model-cache-badge",
+  "stage-phase-banner",
+  "cyber-dojo-stage",
+  "sse-console-details",
+  "inspector-title",
+  "inspector-output",
+  "detect-models-btn",
+  "refresh-state-btn",
+  "toggle-decisions-view-btn",
+  "clear-stream-btn",
+  "inspector-clear-btn",
+  "council-form",
+  "council-task",
+  "council-allow-partial",
+  "critique-form",
+  "retry-form",
+  "bakeoff-form",
+  "clean-form",
+  "lock-form",
+]) {
+  elements[id] = makeElement();
+}
+elements["action-feedback"].className = "feedback-banner hidden";
+elements["stage-phase-banner"].className = "stage-phase-banner phase-init";
+const tabElements = makeStudioTabsAndPanels(elements);
+
+const actionButtons = {};
+const actionButtonList = [];
+for (const action of ["council", "critique", "retry", "lock", "bakeoff", "clean"]) {
+  const btn = makeElement("button");
+  btn.dataset.action = action;
+  btn.setAttribute("data-action", action);
+  actionButtons[action] = btn;
+  actionButtonList.push(btn);
+}
+
+const docListeners = {};
+const document = {
+  body: makeElement("body"),
+  getElementById(id) {
+    if (!elements[id]) elements[id] = makeElement();
+    return elements[id];
+  },
+  createElement(tag) {
+    return makeElement(tag);
+  },
+  createElementNS(ns, tag) {
+    return makeElement(tag);
+  },
+  querySelectorAll(selector) {
+    if (selector === "button[data-action]") return actionButtonList;
+    if (selector === '[role="tab"]') return tabElements;
+    return [];
+  },
+  addEventListener(type, fn) {
+    (docListeners[type] ||= []).push(fn);
+  },
+};
+
+let latestEventSource = null;
+function FakeEventSource(url) {
+  this.url = url;
+  this.listeners = {};
+  this.readyState = 1;
+  latestEventSource = this;
+}
+FakeEventSource.CLOSED = 2;
+FakeEventSource.prototype.addEventListener = function (type, fn) {
+  (this.listeners[type] ||= []).push(fn);
+};
+FakeEventSource.prototype.emit = function (type, ev) {
+  for (const fn of this.listeners[type] || []) {
+    fn(ev);
+  }
+};
+FakeEventSource.prototype.close = function () {
+  this.readyState = 2;
+};
+
+let currentState = {
+  room: { name: "dojo", phase: "INIT", status: "IDLE", current_round: 0, decisions_rev: 0 },
+  quorum: { min_quorum: 2, effective_quorum: 2 },
+  lease_active: false,
+  brief_md: "# Brief\\n\\nAtmospheric test",
+  decisions_md: "",
+  decisions: [],
+  agents: [
+    {
+      name: "agy",
+      adapter: "agy",
+      enabled: true,
+      status: "READY",
+      turns: 1,
+      cooldown_until: null,
+      last_error: null,
+      configured_model: "gemini-4-neon",
+      configured_effort: null,
+      reported_model: null,
+      configurable: true,
+      effort_options: [],
+      is_running: false,
+      active_command: null,
+    },
+    {
+      name: "codex",
+      adapter: "codex",
+      enabled: true,
+      status: "READY",
+      turns: 1,
+      cooldown_until: null,
+      last_error: null,
+      configured_model: "gpt-5.3-codex",
+      configured_effort: null,
+      reported_model: null,
+      configurable: true,
+      effort_options: [],
+      is_running: false,
+      active_command: null,
+    },
+  ],
+  rounds: [],
+  events: [],
+  artifacts: [],
+  worktrees: [],
+};
+
+const fetch = (url) => {
+  if (url === "/api/state") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => JSON.parse(JSON.stringify(currentState)),
+    });
+  }
+  if (url === "/api/models/discover") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ cached: false, discovered_at: null, agents: null }),
+    });
+  }
+  return Promise.reject(new Error("Unexpected fetch: " + url));
+};
+
+const context = {
+  document,
+  window: { matchMedia: () => ({ matches: false, addEventListener() {} }), innerWidth: 1280 },
+  EventSource: FakeEventSource,
+  fetch,
+  Date,
+  JSON,
+  String,
+  Number,
+  Array,
+  Object,
+  Promise,
+  encodeURIComponent,
+};
+
+vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), context);
+
+function collectByClass(root, cls) {
+  const out = [];
+  if (root.classList && root.classList.contains(cls)) out.push(root);
+  for (const ch of root.childNodes || []) {
+    out.push(...collectByClass(ch, cls));
+  }
+  return out;
+}
+
+function findFirstByClass(root, cls) {
+  return collectByClass(root, cls)[0] || null;
+}
+
+const EXPECTED_BANNERS = {
+  INIT: "INIT: Domain ready \\u2014 enter a task brief to launch Council",
+  COUNCIL: "COUNCIL: Independent drafting",
+  CRITIQUE: "CRITIQUE: Cross-examining peer deltas & highlighting risks",
+  LOCKED: "LOCKED: Canonical decisions binding \\u2014 ready for Bake-Off",
+  BAKEOFF: "BAKEOFF: Forging isolated worktrees & running verification",
+};
+
+function assertPhaseClassesAndBanner(phase) {
+  const phaseLower = phase.toLowerCase();
+  const stageEl = elements["cyber-dojo-stage"];
+  const bannerEl = elements["stage-phase-banner"];
+  assert.strictEqual(stageEl.className, "cyber-dojo-stage phase-" + phaseLower);
+  assert.strictEqual(bannerEl.className, "stage-phase-banner phase-" + phaseLower);
+  assert.strictEqual(bannerEl.textContent, EXPECTED_BANNERS[phase]);
+  for (const other of Object.keys(EXPECTED_BANNERS)) {
+    if (other !== phase) {
+      assert.strictEqual(stageEl.classList.contains("phase-" + other.toLowerCase()), false);
+      assert.strictEqual(bannerEl.classList.contains("phase-" + other.toLowerCase()), false);
+    }
+  }
+}
+
+(async () => {
+  for (const fn of docListeners["DOMContentLoaded"] || []) fn();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // 1) Initial render in INIT phase + SVG conduit packet & atmospheric Mecha-Orb geometry
+  assertPhaseClassesAndBanner("INIT");
+
+  const conduits = collectByClass(elements["cyber-dojo-stage"], "stage-conduit");
+  assert.strictEqual(conduits.length, 2);
+  for (const conduit of conduits) {
+    const packet = findFirstByClass(conduit, "conduit-packet");
+    assert.ok(packet, "Missing .conduit-packet inside conduit");
+    assert.strictEqual(packet.tagName, "CIRCLE");
+    assert.strictEqual(packet.classList.contains("rika-anim"), true);
+  }
+
+  const stageCards = collectByClass(elements["cyber-dojo-stage"], "cyber-card");
+  assert.strictEqual(stageCards.length, 2);
+  for (const card of stageCards) {
+    const svg = findFirstByClass(card, "mecha-orb-svg");
+    assert.ok(svg, "Missing .mecha-orb-svg");
+    assert.strictEqual(svg.getAttribute("viewBox"), "0 0 120 120");
+    const outerRing = findFirstByClass(svg, "orb-outer-ring");
+    assert.ok(outerRing);
+    assert.strictEqual(outerRing.getAttribute("cy"), "64");
+    assert.strictEqual(outerRing.getAttribute("r"), "42");
+
+    const churnGroup = findFirstByClass(svg, "orb-churn-arcs");
+    assert.ok(churnGroup && churnGroup.classList.contains("rika-anim"));
+    assert.ok(findFirstByClass(churnGroup, "orb-churn-cyan"), "Missing .orb-churn-cyan child");
+    assert.ok(findFirstByClass(churnGroup, "orb-churn-violet"), "Missing .orb-churn-violet child");
+
+    for (const animCls of [
+      "orb-scan-ring",
+      "orb-churn-arcs",
+      "orb-critique-reticle",
+      "orb-loop-radar",
+      "orb-forge-aura",
+      "orb-verify-ring",
+      "orb-fume-1",
+      "orb-fume-2",
+      "orb-fume-3",
+      "orb-smoke-1",
+      "orb-smoke-2",
+      "orb-smoke-3",
+      "orb-spark",
+    ]) {
+      const node = findFirstByClass(svg, animCls);
+      assert.ok(node, "Missing SVG node ." + animCls);
+      assert.strictEqual(node.classList.contains("rika-anim"), true, "." + animCls + " must carry rika-anim");
+    }
+  }
+
+  // 2) In-place reconcile across all 5 phases + full rebuild across phases + unknown/prototype fallback
+  for (const phase of ["COUNCIL", "CRITIQUE", "LOCKED", "BAKEOFF", "INIT"]) {
+    const snap = JSON.parse(JSON.stringify(currentState));
+    snap.room.phase = phase;
+    latestEventSource.emit("snapshot", { data: JSON.stringify(snap) });
+    assertPhaseClassesAndBanner(phase);
+  }
+
+  // Force full stage rebuild (different agent list signature) in BAKEOFF, then back to 2 agents in CRITIQUE
+  const rebuildBakeoff = JSON.parse(JSON.stringify(currentState));
+  rebuildBakeoff.room.phase = "BAKEOFF";
+  rebuildBakeoff.agents.push(Object.assign({}, rebuildBakeoff.agents[0], { name: "claude", adapter: "claude" }));
+  latestEventSource.emit("snapshot", { data: JSON.stringify(rebuildBakeoff) });
+  assertPhaseClassesAndBanner("BAKEOFF");
+
+  const rebuildCritique = JSON.parse(JSON.stringify(currentState));
+  rebuildCritique.room.phase = "CRITIQUE";
+  latestEventSource.emit("snapshot", { data: JSON.stringify(rebuildCritique) });
+  assertPhaseClassesAndBanner("CRITIQUE");
+
+  // Unknown and prototype-key phases safely fall back to INIT
+  for (const badPhase of ["UNKNOWN", "toString"]) {
+    const snap = JSON.parse(JSON.stringify(currentState));
+    snap.room.phase = badPhase;
+    latestEventSource.emit("snapshot", { data: JSON.stringify(snap) });
+    assertPhaseClassesAndBanner("INIT");
+  }
+
+  // 3) Active vs settled card classes (card-active / card-fault-active)
+  const getAgyCard = () =>
+    collectByClass(elements["cyber-dojo-stage"], "cyber-card").find((c) => c.dataset.agent === "agy");
+
+  // Active coding -> state-coding, card-active, NOT card-fault-active
+  const runningBakeoff = JSON.parse(JSON.stringify(currentState));
+  runningBakeoff.room.phase = "BAKEOFF";
+  runningBakeoff.room.status = "RUNNING";
+  runningBakeoff.agents[0].is_running = true;
+  runningBakeoff.agents[0].active_command = "bakeoff";
+  latestEventSource.emit("snapshot", { data: JSON.stringify(runningBakeoff) });
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "agy",
+      kind: "tool",
+      text: "edit_file",
+      timestamp: "2026-12-16T00:00:01Z",
+      activity: "coding",
+      detail: "edit_file",
+      replay: false,
+    }),
+  });
+  let agyCard = getAgyCard();
+  assert.strictEqual(agyCard.classList.contains("state-coding"), true);
+  assert.strictEqual(agyCard.classList.contains("card-active"), true);
+  assert.strictEqual(agyCard.classList.contains("card-fault-active"), false);
+
+  // Settled done in BAKEOFF -> state-done, NOT card-active, NOT card-fault-active
+  const settledDone = JSON.parse(JSON.stringify(runningBakeoff));
+  settledDone.room.status = "IDLE";
+  settledDone.agents[0].is_running = false;
+  settledDone.agents[0].active_command = null;
+  latestEventSource.emit("snapshot", { data: JSON.stringify(settledDone) });
+  agyCard = getAgyCard();
+  assert.strictEqual(agyCard.classList.contains("state-done"), true);
+  assert.strictEqual(agyCard.classList.contains("card-active"), false);
+  assert.strictEqual(agyCard.classList.contains("card-fault-active"), false);
+
+  // Retrying -> state-retrying, card-active, card-fault-active
+  latestEventSource.emit("snapshot", { data: JSON.stringify(runningBakeoff) });
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "agy",
+      kind: "status",
+      text: "retrying",
+      timestamp: "2026-12-16T00:00:02Z",
+      activity: "retrying",
+      detail: "Retrying...",
+      replay: false,
+    }),
+  });
+  agyCard = getAgyCard();
+  assert.strictEqual(agyCard.classList.contains("state-retrying"), true);
+  assert.strictEqual(agyCard.classList.contains("card-active"), true);
+  assert.strictEqual(agyCard.classList.contains("card-fault-active"), true);
+
+  // Active error while room.status === "RUNNING" -> state-error, card-fault-active, NOT card-active
+  const activeError = JSON.parse(JSON.stringify(currentState));
+  activeError.room.phase = "COUNCIL";
+  activeError.room.status = "RUNNING";
+  activeError.agents[0].is_running = false;
+  activeError.agents[0].status = "ERROR";
+  activeError.agents[0].last_error = "Process exited 1";
+  latestEventSource.emit("snapshot", { data: JSON.stringify(activeError) });
+  agyCard = getAgyCard();
+  assert.strictEqual(agyCard.classList.contains("state-error"), true);
+  assert.strictEqual(agyCard.classList.contains("card-fault-active"), true);
+  assert.strictEqual(agyCard.classList.contains("card-active"), false);
+
+  // Settled error (is_running: false, room.status === "IDLE") -> state-error, NOT card-fault-active, NOT card-active
+  const settledError = JSON.parse(JSON.stringify(activeError));
+  settledError.room.status = "IDLE";
+  latestEventSource.emit("snapshot", { data: JSON.stringify(settledError) });
+  agyCard = getAgyCard();
+  assert.strictEqual(agyCard.classList.contains("state-error"), true);
+  assert.strictEqual(agyCard.classList.contains("card-fault-active"), false);
+  assert.strictEqual(agyCard.classList.contains("card-active"), false);
+
+  // Cooldown -> state-cooldown, card-fault-active, NOT card-active
+  const cooldownSnap = JSON.parse(JSON.stringify(currentState));
+  cooldownSnap.room.phase = "COUNCIL";
+  cooldownSnap.room.status = "IDLE";
+  cooldownSnap.agents[0].status = "RATE_LIMITED";
+  cooldownSnap.agents[0].cooldown_until = "2026-12-16T01:00:00Z";
+  latestEventSource.emit("snapshot", { data: JSON.stringify(cooldownSnap) });
+  agyCard = getAgyCard();
+  assert.strictEqual(agyCard.classList.contains("state-cooldown"), true);
+  assert.strictEqual(agyCard.classList.contains("card-fault-active"), true);
+  assert.strictEqual(agyCard.classList.contains("card-active"), false);
+
+  console.log("PASS");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    _run_app_js_in_node(node_script)
+
 
 

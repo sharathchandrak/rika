@@ -20,6 +20,20 @@
     validating: true,
     retrying: true,
   };
+  const PHASE_BANNER_COPY = {
+    INIT: "INIT: Domain ready \u2014 enter a task brief to launch Council",
+    COUNCIL: "COUNCIL: Independent drafting",
+    CRITIQUE: "CRITIQUE: Cross-examining peer deltas & highlighting risks",
+    LOCKED: "LOCKED: Canonical decisions binding \u2014 ready for Bake-Off",
+    BAKEOFF: "BAKEOFF: Forging isolated worktrees & running verification",
+  };
+
+  function normalizeStagePhase(rawPhase) {
+    const upper = String(rawPhase || "INIT").trim().toUpperCase();
+    return Object.prototype.hasOwnProperty.call(PHASE_BANNER_COPY, upper)
+      ? upper
+      : "INIT";
+  }
 
   let actionInFlight = false;
   let councilPrecheckInFlight = false;
@@ -1791,6 +1805,7 @@
       ? briefText.trim().split(/\r?\n/)[0].slice(0, 72)
       : "No brief loaded.";
 
+    const roomRunning = String(room.status || "").toUpperCase() === "RUNNING";
     const cards = [];
     let anyActive = false;
     for (let i = 0; i < agents.length; i += 1) {
@@ -1798,7 +1813,12 @@
       const name = String((agent && agent.name) || "unknown");
       const active = isAgentActive(agent, state);
       const resolved = resolveStageActivity(agent, state, activityMap);
-      if (active || Boolean(ANIMATED_WORK_STATES[resolved.activity])) {
+      const workActive = Boolean(ANIMATED_WORK_STATES[resolved.activity]);
+      const faultActive =
+        resolved.activity === "retrying" ||
+        resolved.activity === "cooldown" ||
+        (resolved.activity === "error" && (active || roomRunning));
+      if (active || workActive) {
         anyActive = true;
       }
       cards.push({
@@ -1806,6 +1826,8 @@
         adapter: String((agent && agent.adapter) || name),
         enabled: Boolean(agent && agent.enabled),
         active: active,
+        workActive: workActive,
+        faultActive: faultActive,
         activity: resolved.activity,
         detail: resolved.detail,
         subActivity: resolved.subActivity,
@@ -1857,24 +1879,108 @@
     const outerCircle = createSvgEl("circle");
     outerCircle.setAttribute("class", "orb-outer-ring");
     outerCircle.setAttribute("cx", "60");
-    outerCircle.setAttribute("cy", "60");
-    outerCircle.setAttribute("r", "50");
+    outerCircle.setAttribute("cy", "64");
+    outerCircle.setAttribute("r", "42");
     frameG.appendChild(outerCircle);
     svg.appendChild(frameG);
+
+    const scanRing = createSvgEl("circle");
+    scanRing.setAttribute("class", "rika-anim orb-scan-ring");
+    scanRing.setAttribute("cx", "60");
+    scanRing.setAttribute("cy", "64");
+    scanRing.setAttribute("r", "46");
+    svg.appendChild(scanRing);
+
+    const critiqueG = createSvgEl("g");
+    critiqueG.setAttribute("class", "orb-layer-critique");
+    const churnArcsG = createSvgEl("g");
+    churnArcsG.setAttribute("class", "rika-anim orb-churn-arcs");
+    const churnCyan = createSvgEl("path");
+    churnCyan.setAttribute("class", "orb-churn-arc orb-churn-cyan");
+    churnCyan.setAttribute("d", "M 30 64 A 30 30 0 0 1 60 34");
+    churnArcsG.appendChild(churnCyan);
+    const churnViolet = createSvgEl("path");
+    churnViolet.setAttribute("class", "orb-churn-arc orb-churn-violet");
+    churnViolet.setAttribute("d", "M 90 64 A 30 30 0 0 1 60 94");
+    churnArcsG.appendChild(churnViolet);
+    critiqueG.appendChild(churnArcsG);
+
+    const critiqueReticle = createSvgEl("circle");
+    critiqueReticle.setAttribute("class", "rika-anim orb-critique-reticle");
+    critiqueReticle.setAttribute("cx", "60");
+    critiqueReticle.setAttribute("cy", "64");
+    critiqueReticle.setAttribute("r", "32");
+    critiqueG.appendChild(critiqueReticle);
+
+    const loopRadar = createSvgEl("circle");
+    loopRadar.setAttribute("class", "rika-anim orb-loop-radar");
+    loopRadar.setAttribute("cx", "60");
+    loopRadar.setAttribute("cy", "64");
+    loopRadar.setAttribute("r", "34");
+    critiqueG.appendChild(loopRadar);
+    svg.appendChild(critiqueG);
+
+    const forgeG = createSvgEl("g");
+    forgeG.setAttribute("class", "orb-layer-forge");
+    const forgeAura = createSvgEl("circle");
+    forgeAura.setAttribute("class", "rika-anim orb-forge-aura");
+    forgeAura.setAttribute("cx", "60");
+    forgeAura.setAttribute("cy", "64");
+    forgeAura.setAttribute("r", "40");
+    forgeG.appendChild(forgeAura);
+
+    const verifyRing = createSvgEl("circle");
+    verifyRing.setAttribute("class", "rika-anim orb-verify-ring");
+    verifyRing.setAttribute("cx", "60");
+    verifyRing.setAttribute("cy", "64");
+    verifyRing.setAttribute("r", "45");
+    forgeG.appendChild(verifyRing);
+
+    const fumeSpecs = [
+      ["rika-anim orb-fume orb-fume-1", "M 44 30 Q 40 22 45 15 T 43 5"],
+      ["rika-anim orb-fume orb-fume-2", "M 60 28 Q 64 20 59 12 T 61 4"],
+      ["rika-anim orb-fume orb-fume-3", "M 76 31 Q 72 23 77 15 T 75 6"],
+    ];
+    for (let i = 0; i < fumeSpecs.length; i += 1) {
+      const fume = createSvgEl("path");
+      fume.setAttribute("class", fumeSpecs[i][0]);
+      fume.setAttribute("d", fumeSpecs[i][1]);
+      forgeG.appendChild(fume);
+    }
+    svg.appendChild(forgeG);
+
+    const faultG = createSvgEl("g");
+    faultG.setAttribute("class", "orb-layer-fault");
+    const smokeSpecs = [
+      ["rika-anim orb-smoke orb-smoke-1", "M 42 29 C 38 23 47 18 41 11 C 38 8 43 7 45 8"],
+      ["rika-anim orb-smoke orb-smoke-2", "M 60 27 C 64 21 56 15 62 9 C 64 7 59 7 58 8"],
+      ["rika-anim orb-smoke orb-smoke-3", "M 78 30 C 82 23 73 17 79 10 C 81 8 76 7 75 9"],
+    ];
+    for (let i = 0; i < smokeSpecs.length; i += 1) {
+      const smoke = createSvgEl("path");
+      smoke.setAttribute("class", smokeSpecs[i][0]);
+      smoke.setAttribute("d", smokeSpecs[i][1]);
+      faultG.appendChild(smoke);
+    }
+    const spark = createSvgEl("path");
+    spark.setAttribute("class", "rika-anim orb-spark");
+    spark.setAttribute("d", "M 88 32 L 94 26 L 91 34 L 98 29");
+    faultG.appendChild(spark);
+    svg.appendChild(faultG);
 
     const orbitG = createSvgEl("g");
     orbitG.setAttribute("class", "rika-anim rika-anim-orbit");
     const orbitArc = createSvgEl("circle");
     orbitArc.setAttribute("class", "orb-orbit-arc");
     orbitArc.setAttribute("cx", "60");
-    orbitArc.setAttribute("cy", "60");
-    orbitArc.setAttribute("r", "42");
+    orbitArc.setAttribute("cy", "64");
+    orbitArc.setAttribute("r", "36");
     orbitG.appendChild(orbitArc);
     const satDot = createSvgEl("circle");
     satDot.setAttribute("class", "orb-satellite");
     satDot.setAttribute("cx", "60");
-    satDot.setAttribute("cy", "18");
-    satDot.setAttribute("r", "4");
+    satDot.setAttribute("cy", "28");
+    satDot.setAttribute("r", "3.5");
     orbitG.appendChild(satDot);
     svg.appendChild(orbitG);
 
@@ -1883,8 +1989,8 @@
     const innerRing = createSvgEl("circle");
     innerRing.setAttribute("class", "orb-inner-ring");
     innerRing.setAttribute("cx", "60");
-    innerRing.setAttribute("cy", "60");
-    innerRing.setAttribute("r", "30");
+    innerRing.setAttribute("cy", "64");
+    innerRing.setAttribute("r", "26");
     ringG.appendChild(innerRing);
     svg.appendChild(ringG);
 
@@ -1893,14 +1999,14 @@
     const coreGlow = createSvgEl("circle");
     coreGlow.setAttribute("class", "orb-core-glow");
     coreGlow.setAttribute("cx", "60");
-    coreGlow.setAttribute("cy", "60");
-    coreGlow.setAttribute("r", "18");
+    coreGlow.setAttribute("cy", "64");
+    coreGlow.setAttribute("r", "16");
     pulseG.appendChild(coreGlow);
     const coreNode = createSvgEl("circle");
     coreNode.setAttribute("class", "orb-core-node");
     coreNode.setAttribute("cx", "60");
-    coreNode.setAttribute("cy", "60");
-    coreNode.setAttribute("r", "7");
+    coreNode.setAttribute("cy", "64");
+    coreNode.setAttribute("r", "6");
     pulseG.appendChild(coreNode);
     svg.appendChild(pulseG);
 
@@ -1932,13 +2038,24 @@
     pulse.setAttribute("y2", "12");
     svg.appendChild(pulse);
 
+    const packet = createSvgEl("circle");
+    packet.setAttribute("class", "rika-anim conduit-packet");
+    packet.setAttribute("cx", "6");
+    packet.setAttribute("cy", "12");
+    packet.setAttribute("r", "2.5");
+    svg.appendChild(packet);
+
     wrap.appendChild(svg);
     return wrap;
   }
 
   function buildStageCard(card) {
     const article = document.createElement("article");
-    article.className = "cyber-card state-" + card.activity;
+    article.className =
+      "cyber-card state-" +
+      card.activity +
+      (card.workActive ? " card-active" : "") +
+      (card.faultActive ? " card-fault-active" : "");
     article.dataset.agent = card.name;
     article.setAttribute("data-agent", card.name);
 
@@ -1990,7 +2107,11 @@
   }
 
   function updateStageCard(article, card) {
-    article.className = "cyber-card state-" + card.activity;
+    article.className =
+      "cyber-card state-" +
+      card.activity +
+      (card.workActive ? " card-active" : "") +
+      (card.faultActive ? " card-fault-active" : "");
     const refs = article._stageRefs;
     refs.statePill.textContent = card.activity.toUpperCase();
     refs.tickerEl.textContent = card.detail || card.activity;
@@ -2010,6 +2131,14 @@
       return;
     }
     const model = deriveStageModel(snapshot, liveActivity);
+    const phase = normalizeStagePhase(model.brief.phase);
+    const phaseClass = "phase-" + phase.toLowerCase();
+    stageEl.className = "cyber-dojo-stage " + phaseClass;
+    const phaseBanner = byId("stage-phase-banner");
+    if (phaseBanner) {
+      phaseBanner.className = "stage-phase-banner " + phaseClass;
+      phaseBanner.textContent = PHASE_BANNER_COPY[phase];
+    }
     const agentSignature = model.agents
       .map(function (c) {
         return c.name;
