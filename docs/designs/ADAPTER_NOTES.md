@@ -103,21 +103,22 @@ Verified via `C:\Python314\python.exe` `ctypes` spike spawning `cmd.exe /c pytho
   - `codex.exe` (`codex-cli 0.177.4`) exposes **no** `--strict-mcp-config` or `--no-mcp` flag (`mcp` is a top-level management subcommand).
   - `codex exec --help` and `codex exec resume --help` expose `--ignore-user-config` ("Do not load `$CODEX_HOME/config.toml`; auth still uses `CODEX_HOME`"), deprecated `-c, --config <key=value>`, and `--disable <FEATURE>`. Rika intentionally does **not** pass `--ignore-user-config` so user model/provider configuration in `config.toml` stays intact; instead, `RIKA_NESTED=1` triggers `rika mcp`'s empty-tool (`tools: []`) handshake, guaranteeing safe non-crashing child startup even when global MCP configs remain loaded.
 
-### `claude` (`2.1.346 (Claude Code)`, originally verified on `2.1.77`)
-- **Discovery & Windows Shim Resolution:** Native executable on `$env:PATH` at `C:\Users\admin\.local\bin\claude.exe` (as of Wave 5; earlier npm installs used `claude.cmd` / `claude.ps1` delegating via `"%_prog%" "%dp0%\node_modules\@anthropic-ai\claude-code\cli.js" %*`). Keep `.cmd`/`.ps1` -> `[node_exe, cli_js]` shim resolution in `config.py` for npm-based hosts so `create_subprocess_exec` bypasses `cmd.exe` completely.
+### `claude` (`2.1.348 (Claude Code)`, originally verified on `2.1.77` and `2.1.346`)
+- **Discovery & Windows Shim Resolution:** Native executable on `$env:PATH` at `C:\Users\admin\.local\bin\claude.EXE` (earlier npm installs used `claude.cmd` / `claude.ps1` delegating via `"%_prog%" "%dp0%\node_modules\@anthropic-ai\claude-code\cli.js" %*`). Keep `.cmd`/`.ps1` -> `[node_exe, cli_js]` shim resolution in `config.py` for npm-based hosts so `create_subprocess_exec` bypasses `cmd.exe` completely.
 - **Auth Check (0-token):** `claude auth status`
-  - **Verified Live (re-checked in Wave 5 on `2.1.346`):** Exit `1`, JSON stdout: `{"loggedIn": false, "authMethod": "none", "apiProvider": "firstParty", ...}`. **Claude Code remains unauthenticated on this machine (`NEEDS_USER_AUTH`, intentionally deferred).**
-- **Model & Effort Flags (Verified in Wave 5 via `claude.exe --help` on `2.1.346`):**
+  - **Verified Live (`2026-12-16` on `2.1.348 (Claude Code)`):** Exit `0`, JSON stdout: `{"loggedIn": true, "authMethod": "claude.ai", "apiProvider": "firstParty", "subscriptionType": "max", "planTier": "max_20x", ...}` (note: sandboxed environments that block credential store access return `loggedIn: false`).
+- **Model & Effort Flags (Verified Live `2026-12-16` on `2.1.348`):**
   - `--model <model>` — Model for the current session; accepts an alias (`'fable'`, `'opus'`, `'sonnet'`) or a model's full name.
   - `--effort <level>` — Effort level for the current session (`low`, `medium`, `high`, `xhigh`, `max`).
-  - *(Note: Parsing `model` from authenticated Claude Code `result`/`assistant` JSON remains unverified until live `claude auth login` succeeds; `reported_model` stays `None` for `ClaudeAdapter` in Wave 5.)*
-- **Headless Unauthenticated Behavior (Verified Live):**
-  - Invoking `claude -p --output-format json --permission-mode dontAsk --tools Read,Glob,Grep --disable-slash-commands --strict-mcp-config` with prompt on `stdin` exited `1` and emitted:
-    `{"type": "result", "subtype": "success", "is_error": true, "result": "Not logged in · Please run /login", "session_id": "<uuid>"}`.
-- **Verified `--help` Flags for Production Adapter (Live Turn 1/2 `OK` Pending User `claude auth login`):**
-  - `READ_ONLY` (Wave 1 verified envelope): `-p --output-format json --permission-mode dontAsk --tools Read,Glob,Grep --disable-slash-commands --strict-mcp-config [--session-id <uuid> | -r <uuid>]` (`--output-format json` emits the verified `{"type": "result", "is_error": ..., "result": ..., "session_id": ...}` envelope; live `stream-json` NDJSON delta schema requires `--verbose` and remains `NEEDS_USER_AUTH` until `claude auth login` is run).
-  - `WORKTREE_WRITE`: `-p --output-format json --permission-mode acceptEdits --allowedTools Bash,Edit,Write,Read,Glob,Grep --disable-slash-commands --strict-mcp-config` (upgradeable to `stream-json --verbose` once verified live post-login).
-  - **Remaining Limitation:** Live authenticated Turn 1 `OK` and Turn 2 `-r <uuid>` resume for `claude` are marked `NEEDS_USER_AUTH` until `claude auth login` is completed; contract tests cover JSON/stream-json parsing and unauthenticated error mapping.
+  - Passing `--model sonnet --effort low` succeeded cleanly (`EXIT=0`, `STDERR=""`, `modelUsage: {"claude-sonnet-5-5": ...}`). `reported_model` currently stays `None` for `ClaudeAdapter` because `_ClaudeTurnParser` reads top-level envelope fields without extracting `modelUsage` keys.
+- **Structured Output Envelope (`--output-format json`, Verified Live `2026-12-16` on `2.1.348`):**
+  - Single JSON result object containing `"type": "result"`, `"subtype": "success"`, `"is_error": false`, `"result": "..."`, `"session_id": "<uuid>"`, `"terminal_reason": "completed"`, `"num_turns": 1`, `"duration_ms": ...`, `"duration_api_ms": ...`, `"total_cost_usd": ...`, `"usage": {...}`, `"modelUsage": {"claude-sonnet-5-5": ...}`, `"permission_denials": []`.
+  - Unauthenticated invocations exit `1` and emit `{"type": "result", "subtype": "success", "is_error": true, "result": "Not logged in · Please run /login", "session_id": "<uuid>"}`.
+- **Headless Turns & Session Resume (Verified Live `2026-12-16` on `2.1.348` via `ClaudeAdapter`):**
+  - **Turn 1 (`READ_ONLY`):** `-p --output-format json --permission-mode dontAsk --tools Read,Glob,Grep --disable-slash-commands --strict-mcp-config --model sonnet --effort low` (`status="OK"`, `exit_code=0`, `duration_ms=4453`, `cli_session_id="a139d165-567f-402c-b652-c3c831844544"`, read `README.md` and wrote `CLAUDE_T1_OK`).
+  - **Turn 2 (`READ_ONLY` Resume via `-r <uuid>`):** Resumed `a139d165-567f-402c-b652-c3c831844544` (`status="OK"`, `exit_code=0`, `duration_ms=2816`, returned `CLAUDE_T2_RESUME_OK`).
+  - **Turn 3 (`WORKTREE_WRITE`):** `-p --output-format json --permission-mode acceptEdits --allowedTools Bash,Edit,Write,Read,Glob,Grep --disable-slash-commands --strict-mcp-config --model sonnet --effort low` (`status="OK"`, `exit_code=0`, `duration_ms=4101`, created `spike_claude.txt` with `CLAUDE_WRITE_OK` directly via Write tool without prompting or git commits).
+  - *(Note: `ClaudeAdapter` intentionally uses `--output-format json` rather than `stream-json --verbose`, so no `--verbose` NDJSON probe is required.)*
 
 ---
 
