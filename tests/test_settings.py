@@ -8,6 +8,7 @@ import os
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -584,4 +585,91 @@ def test_model_cache_ttl_staleness_and_merge_newer_timestamp(
     os.symlink(outside_cache, cache_file)
     with pytest.raises((SymlinkEscapeError, ForbiddenPathError)):
         settings_mod.update_agent_settings(repo, "agy", model="gemini-4-carbon", effort="low")
+
+
+def test_discover_domain_models_offloads_config_and_cache_writes_from_event_loop(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import threading
+    import time
+
+    import rika.adapters.base as adapter_base
+    import rika.queries as queries_mod
+    import rika.settings as settings_mod
+
+    repo = tmp_path / "repo"
+    init_blackboard(repo)
+    fake_bin = tmp_path / "agy_bin.py"
+    fake_bin.write_text("# v1\n", encoding="utf-8")
+    prefix = [sys.executable, str(fake_bin)]
+    monkeypatch.setattr(
+        adapter_base,
+        "resolve_binary",
+        lambda p: prefix if p.adapter == "agy" else None,
+    )
+
+    class _StubAgy:
+        async def discover_models(self) -> object:
+            return AgentDiscoveryResult(
+                agent_name="agy",
+                adapter="agy",
+                available=True,
+                default_model="gemini-4-neon",
+                models=[ModelOption(id="gemini-4-neon", label="Gemini 4 Neon")],
+            )
+
+    orig_get_adapter = settings_mod.get_adapter
+    monkeypatch.setattr(
+        settings_mod,
+        "get_adapter",
+        lambda n, p, default_cooldown_sec=300: (
+            _StubAgy()
+            if p.adapter == "agy"
+            else orig_get_adapter(n, p, default_cooldown_sec=default_cooldown_sec)
+        ),
+    )
+
+    orig_prepare = queries_mod.prepare_domain_config
+    orig_write = settings_mod._write_model_cache_entries
+    prepare_threads: list[int] = []
+    write_threads: list[int] = []
+
+    def _spy_prepare(repo_root: Path) -> Any:
+        prepare_threads.append(threading.get_ident())
+        return orig_prepare(repo_root)
+
+    def _slow_spy_write(entries: dict[str, dict[str, Any]]) -> None:
+        write_threads.append(threading.get_ident())
+        time.sleep(0.12)
+        orig_write(entries)
+
+    monkeypatch.setattr(queries_mod, "prepare_domain_config", _spy_prepare)
+    monkeypatch.setattr(settings_mod, "_write_model_cache_entries", _slow_spy_write)
+
+    async def _run_with_heartbeat() -> dict[str, Any]:
+        loop_thread = threading.get_ident()
+        ticks = 0
+        done = False
+
+        async def _heartbeat() -> None:
+            nonlocal ticks
+            while not done:
+                await asyncio.sleep(0.01)
+                ticks += 1
+
+        hb = asyncio.create_task(_heartbeat())
+        try:
+            _, payload = await settings_mod.discover_domain_models(repo)
+        finally:
+            done = True
+            await hb
+
+        assert prepare_threads and all(tid != loop_thread for tid in prepare_threads)
+        assert write_threads and all(tid != loop_thread for tid in write_threads)
+        assert ticks >= 3
+        return payload
+
+    payload = asyncio.run(_run_with_heartbeat())
+    assert payload["agents"]["agy"]["default_model"] == "gemini-4-neon"
+
 

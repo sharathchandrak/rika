@@ -2607,4 +2607,359 @@ def test_stream_endpoint_handles_symlinked_streams_dir_and_files_safely(
     assert "sk-outside-leak-9999" not in resp.text
 
 
+def test_read_new_stream_lines_and_stream_endpoint_handle_oserror_safely(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rika.ui_server as ui_server
+    from rika.ui_server import _read_new_stream_lines, create_ui_app, serve_ui
+
+    staging_root = tmp_path / "staging"
+    streams_dir = staging_root / "streams"
+    streams_dir.mkdir(parents=True)
+    good_file = streams_dir / "good.ndjson"
+    good_file.write_text(
+        json.dumps(
+            {
+                "agent_name": "agy",
+                "kind": "stdout",
+                "text": "healthy line",
+                "timestamp": "2026-12-16T00:00:00Z",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # 1) streams_dir.glob() raising OSError clears offsets/partials and returns [].
+    offsets: dict[Path, int] = {good_file: 7}
+    partials: dict[Path, bytes] = {good_file: b"partial"}
+    orig_glob = Path.glob
+
+    def _glob_raises(self: Path, pattern: str, *args: Any, **kwargs: Any) -> Any:
+        if self == streams_dir:
+            raise OSError("transient glob failure")
+        return orig_glob(self, pattern, *args, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "glob", _glob_raises)
+        assert (
+            _read_new_stream_lines(
+                streams_dir, offsets, partials, False, staging_root=staging_root
+            )
+            == []
+        )
+    assert offsets == {}
+    assert partials == {}
+
+    # Also verify OSError raised mid-iteration of the glob generator is caught safely.
+    def _glob_iter_raises(self: Path, pattern: str, *args: Any, **kwargs: Any) -> Any:
+        if self == streams_dir:
+            def _gen() -> Any:
+                yield good_file
+                raise OSError("directory vanished mid-glob")
+
+            return _gen()
+        return orig_glob(self, pattern, *args, **kwargs)
+
+    offsets = {good_file: 7}
+    partials = {good_file: b"partial"}
+    with monkeypatch.context() as mp:
+        mp.setattr(Path, "glob", _glob_iter_raises)
+        assert (
+            _read_new_stream_lines(
+                streams_dir, offsets, partials, False, staging_root=staging_root
+            )
+            == []
+        )
+    assert offsets == {}
+    assert partials == {}
+
+    # 2) is_link_or_junction(entry) raising OSError skips only that entry.
+    bad_entry = streams_dir / "bad.ndjson"
+    bad_entry.write_text('{"text":"skip"}\n', encoding="utf-8")
+    orig_is_link = ui_server.is_link_or_junction
+
+    def _entry_is_link_raises(path: Path) -> bool:
+        if path == bad_entry:
+            raise OSError("permission denied on entry")
+        return orig_is_link(path)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ui_server, "is_link_or_junction", _entry_is_link_raises)
+        lines = _read_new_stream_lines(
+            streams_dir, {}, {}, True, replay=True, staging_root=staging_root
+        )
+    assert [json.loads(line)["text"] for line in lines] == ["healthy line"]
+
+    # 3) stream_endpoint initial _read_new_stream_lines OSError emits `event: error` cleanly.
+    repo = tmp_path / "repo"
+    _init_council_room(repo)
+    app, _, bearer_token = create_ui_app(repo, bound_port=43226)
+    bearer_hdr = {"Authorization": f"Bearer {bearer_token}"}
+
+    def _initial_read_raises(*args: Any, **kwargs: Any) -> list[str]:
+        raise OSError("initial stream read failed")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ui_server, "_read_new_stream_lines", _initial_read_raises)
+        err_resp = _asgi_request(
+            app,
+            "GET",
+            "/api/stream?once=1",
+            base_url="http://127.0.0.1:43226",
+            headers=bearer_hdr,
+        )
+    assert err_resp.status_code == 200
+    assert "event: snapshot\n" in err_resp.text
+    assert "event: error\n" in err_resp.text
+    assert "initial stream read failed" in err_resp.text
+
+    # 4) stream_endpoint live poll OSError passes without killing the SSE connection.
+    monkeypatch.setattr(ui_server, "_STREAM_POLL_STEP_SEC", 0.05)
+    monkeypatch.setattr(ui_server, "_STREAM_POLL_STEPS", 1)
+
+    poll_calls = 0
+
+    def _flaky_live_read(*args: Any, **kwargs: Any) -> list[str]:
+        nonlocal poll_calls
+        poll_calls += 1
+        if poll_calls == 1:
+            return []
+        if poll_calls == 2:
+            raise OSError("transient live poll failure")
+        return [
+            json.dumps(
+                {
+                    "agent_name": "agy",
+                    "kind": "status",
+                    "text": "recovered live line",
+                    "timestamp": "2026-12-16T00:00:05Z",
+                    "replay": False,
+                }
+            )
+        ]
+
+    monkeypatch.setattr(ui_server, "_read_new_stream_lines", _flaky_live_read)
+
+    ready_event = threading.Event()
+    handles: list[ui_server.UiServerHandle] = []
+    server_errors: list[BaseException] = []
+
+    def _on_ready(handle: ui_server.UiServerHandle) -> None:
+        handles.append(handle)
+        ready_event.set()
+
+    def _run_server() -> None:
+        try:
+            serve_ui(repo, port=0, on_ready=_on_ready)
+        except BaseException as exc:
+            server_errors.append(exc)
+            ready_event.set()
+
+    server_thread = threading.Thread(target=_run_server, daemon=True)
+    server_thread.start()
+    assert ready_event.wait(timeout=10.0)
+    assert not server_errors
+    handle = handles[0]
+    try:
+        recovered_seen = threading.Event()
+        stream_events: list[dict[str, Any]] = []
+        reader_errors: list[BaseException] = []
+        live_url = f"http://127.0.0.1:{handle.port}"
+        live_hdr = {"Authorization": f"Bearer {handle.bearer_token}"}
+
+        def _read_live() -> None:
+            try:
+                with httpx.Client(base_url=live_url, timeout=5.0, trust_env=False) as client:
+                    with client.stream("GET", "/api/stream", headers=live_hdr) as resp:
+                        assert resp.status_code == 200
+                        cur_event: str | None = None
+                        for raw in resp.iter_lines():
+                            if raw.startswith("event: "):
+                                cur_event = raw.removeprefix("event: ")
+                            elif raw.startswith("data: ") and cur_event == "stream":
+                                payload = json.loads(raw.removeprefix("data: "))
+                                stream_events.append(payload)
+                                if payload.get("text") == "recovered live line":
+                                    recovered_seen.set()
+            except BaseException as exc:
+                reader_errors.append(exc)
+
+        reader = threading.Thread(target=_read_live, daemon=True)
+        reader.start()
+        assert recovered_seen.wait(timeout=4.0), f"Did not recover after poll OSError: {stream_events}"
+        handle.stop()
+        reader.join(timeout=3.0)
+        assert not reader.is_alive()
+        assert not reader_errors
+        assert poll_calls >= 3
+        assert stream_events[0]["text"] == "recovered live line"
+    finally:
+        handle.stop()
+        server_thread.join(timeout=5.0)
+
+
+def test_discover_models_cache_only_does_not_evict_concurrent_cross_fingerprint_refresh(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rika.adapters.base as adapter_base
+    import rika.settings as settings
+    from rika.adapters import AgentDiscoveryResult, ModelOption
+    from rika.config import load_config
+    from rika.ui_server import create_ui_app
+
+    repo = tmp_path / "repo"
+    init_blackboard(repo)
+    bin_v1 = tmp_path / "agy_v1.py"
+    bin_v1.write_text("# v1\n", encoding="utf-8")
+    bin_v2 = tmp_path / "agy_v2.py"
+    bin_v2.write_text("# v2\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        adapter_base,
+        "resolve_binary",
+        lambda p: (
+            [sys.executable, str(tmp_path / p.binary)]
+            if p.adapter == "agy" and p.binary
+            else ([sys.executable, str(bin_v1)] if p.adapter == "agy" else None)
+        ),
+    )
+
+    class _StubAgy:
+        def __init__(self, name: str, model_id: str) -> None:
+            self.name = name
+            self.model_id = model_id
+
+        async def discover_models(self) -> AgentDiscoveryResult:
+            return AgentDiscoveryResult(
+                agent_name=self.name,
+                adapter="agy",
+                available=True,
+                default_model=self.model_id,
+                models=[ModelOption(id=self.model_id, label=self.model_id)],
+                detail="ok",
+            )
+
+    orig_get_adapter = settings.get_adapter
+    monkeypatch.setattr(
+        settings,
+        "get_adapter",
+        lambda name, prof, default_cooldown_sec=300: (
+            _StubAgy(name, "model-v1" if not prof.binary else "model-v2")
+            if prof.adapter == "agy"
+            else orig_get_adapter(name, prof, default_cooldown_sec=default_cooldown_sec)
+        ),
+    )
+
+    base_url = "http://127.0.0.1:43227"
+    app_seed, _, bearer_seed = create_ui_app(repo, bound_port=43227)
+    seed_resp = _asgi_request(
+        app_seed,
+        "POST",
+        "/api/models/discover",
+        base_url=base_url,
+        headers={"Authorization": f"Bearer {bearer_seed}"},
+        json_body={"refresh": True},
+    )
+    assert seed_resp.status_code == 200
+    assert seed_resp.json()["agents"]["agy"]["default_model"] == "model-v1"
+
+    app, _, bearer = create_ui_app(repo, bound_port=43227)
+    hdr = {"Authorization": f"Bearer {bearer}"}
+    orig_read_cached = settings.read_cached_domain_models
+
+    async def _run_race() -> None:
+        entered_disk_read = threading.Event()
+        release_disk_read = threading.Event()
+        disk_read_calls = 0
+
+        def _slow_read_cached_v1(repo_root: Path) -> Any:
+            nonlocal disk_read_calls
+            disk_read_calls += 1
+            res = orig_read_cached(repo_root)
+            entered_disk_read.set()
+            assert release_disk_read.wait(timeout=3.0)
+            return res
+
+        async def _probe_v2_in_mem_only(repo_root: Path) -> tuple[Any, dict[str, Any]]:
+            cfg = load_config(repo_root / ".rika")
+            fp = settings.compute_discovery_fingerprint(cfg)
+            return fp, {
+                "discovered_at": "2026-12-16T01:00:00Z",
+                "agents": {
+                    "agy": {
+                        "agent_name": "agy",
+                        "adapter": "agy",
+                        "available": True,
+                        "default_model": "model-v2-live",
+                        "models": [{"id": "model-v2-live", "label": "Model V2 Live"}],
+                        "detail": "",
+                    }
+                },
+            }
+
+        monkeypatch.setattr(settings, "read_cached_domain_models", _slow_read_cached_v1)
+        monkeypatch.setattr(settings, "discover_domain_models", _probe_v2_in_mem_only)
+
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url=base_url,
+            headers=hdr,
+            trust_env=False,
+        ) as client:
+            cache_only_out: dict[str, Any] = {}
+
+            async def _do_cache_only() -> None:
+                resp = await client.post("/api/models/discover", json={"cache_only": True})
+                cache_only_out["status"] = resp.status_code
+                cache_only_out["body"] = resp.json()
+
+            async with anyio.create_task_group() as tg:
+                tg.start_soon(_do_cache_only)
+                while not entered_disk_read.is_set():
+                    await anyio.sleep(0.01)
+
+                # Mutate binary so refresh=True computes fp_new != fp_old and updates cached_discovery.
+                cfg_path = repo / ".rika" / "config.toml"
+                cfg_path.write_text(
+                    cfg_path.read_text(encoding="utf-8").replace(
+                        'binary = ""', f'binary = "{bin_v2.name}"', 1
+                    ),
+                    encoding="utf-8",
+                )
+                refresh_resp = await client.post(
+                    "/api/models/discover", json={"refresh": True}
+                )
+                assert refresh_resp.status_code == 200
+                assert (
+                    refresh_resp.json()["agents"]["agy"]["default_model"]
+                    == "model-v2-live"
+                )
+                release_disk_read.set()
+
+            assert cache_only_out["status"] == 200
+            assert cache_only_out["body"]["agents"]["agy"]["default_model"] == "model-v1"
+            assert disk_read_calls == 1
+
+            # Follow-up cache_only=True for fp_new must hit in-memory cache without touching disk.
+            def _counting_read_cached(repo_root: Path) -> Any:
+                nonlocal disk_read_calls
+                disk_read_calls += 1
+                return orig_read_cached(repo_root)
+
+            monkeypatch.setattr(settings, "read_cached_domain_models", _counting_read_cached)
+            follow_up = await client.post(
+                "/api/models/discover", json={"cache_only": True}
+            )
+            assert follow_up.status_code == 200
+            assert follow_up.json()["cached"] is True
+            assert follow_up.json()["stale"] is False
+            assert follow_up.json()["agents"]["agy"]["default_model"] == "model-v2-live"
+            assert disk_read_calls == 1
+
+    anyio.run(_run_race)
+
+
+
 

@@ -218,7 +218,7 @@ class _AgyTurnParser:
                     else:
                         tool_act = "thinking"
                         tool_detail = tool_name or step_type
-                        sub_act = tool_name[:32] if tool_name else None
+                        sub_act = tool_name or None
                     text = (
                         f"{step_type} {tool_name} {state}".strip()
                         if tool_name

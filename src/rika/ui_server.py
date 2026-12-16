@@ -496,16 +496,19 @@ def _redact_stream_line(raw_line: str, *, replay: bool = False) -> str:
 
 def _is_valid_streams_dir(streams_dir: Path, staging_root: Path | None) -> bool:
     """Return True if `streams_dir` is a real directory strictly inside `staging_root`."""
-    if is_link_or_junction(streams_dir):
+    try:
+        if is_link_or_junction(streams_dir):
+            return False
+        if staging_root is not None:
+            if is_link_or_junction(staging_root):
+                return False
+            real_staging = Path(os.path.normcase(os.path.realpath(staging_root)))
+            real_streams = Path(os.path.normcase(os.path.realpath(streams_dir)))
+            if real_streams == real_staging or not real_streams.is_relative_to(real_staging):
+                return False
+        return streams_dir.is_dir()
+    except OSError:
         return False
-    if staging_root is not None:
-        if is_link_or_junction(staging_root):
-            return False
-        real_staging = Path(os.path.normcase(os.path.realpath(staging_root)))
-        real_streams = Path(os.path.normcase(os.path.realpath(streams_dir)))
-        if real_streams == real_staging or not real_streams.is_relative_to(real_staging):
-            return False
-    return streams_dir.is_dir()
 
 
 def _read_new_stream_lines(
@@ -523,12 +526,19 @@ def _read_new_stream_lines(
         partials.clear()
         return []
 
-    real_streams_dir = Path(os.path.normcase(os.path.realpath(streams_dir)))
+    try:
+        real_streams_dir = Path(os.path.normcase(os.path.realpath(streams_dir)))
+        entries = list(streams_dir.glob("*.ndjson"))
+    except OSError:
+        offsets.clear()
+        partials.clear()
+        return []
+
     dated_files: list[tuple[float, str, Path]] = []
-    for entry in streams_dir.glob("*.ndjson"):
-        if is_link_or_junction(entry) or entry.is_symlink():
-            continue
+    for entry in entries:
         try:
+            if is_link_or_junction(entry):
+                continue
             if not entry.is_file():
                 continue
             real_entry = Path(os.path.normcase(os.path.realpath(entry)))
@@ -832,17 +842,21 @@ def create_ui_app(
             partials: dict[Path, bytes] = {}
             streams_dir = staging_root / "streams"
 
-            initial_lines = await anyio.to_thread.run_sync(
-                functools.partial(
-                    _read_new_stream_lines,
-                    streams_dir,
-                    offsets,
-                    partials,
-                    once_mode,
-                    replay=True,
-                    staging_root=staging_root,
+            try:
+                initial_lines = await anyio.to_thread.run_sync(
+                    functools.partial(
+                        _read_new_stream_lines,
+                        streams_dir,
+                        offsets,
+                        partials,
+                        once_mode,
+                        replay=True,
+                        staging_root=staging_root,
+                    )
                 )
-            )
+            except _SSE_POLL_ERRORS as exc:
+                yield f"event: error\ndata: {json.dumps({'error': _error_message_for_exception(exc)})}\n\n"
+                return
             for payload_json in initial_lines:
                 yield f"event: stream\ndata: {payload_json}\n\n"
 
@@ -864,21 +878,25 @@ def create_ui_app(
                         return
 
                 emitted = False
-                new_lines = await anyio.to_thread.run_sync(
-                    functools.partial(
-                        _read_new_stream_lines,
-                        streams_dir,
-                        offsets,
-                        partials,
-                        False,
-                        replay=False,
-                        staging_root=staging_root,
+                try:
+                    new_lines = await anyio.to_thread.run_sync(
+                        functools.partial(
+                            _read_new_stream_lines,
+                            streams_dir,
+                            offsets,
+                            partials,
+                            False,
+                            replay=False,
+                            staging_root=staging_root,
+                        )
                     )
-                )
-                for payload_json in new_lines:
-                    yield f"event: stream\ndata: {payload_json}\n\n"
-                    emitted = True
-                    last_emit = time.monotonic()
+                except _SSE_POLL_ERRORS:
+                    pass
+                else:
+                    for payload_json in new_lines:
+                        yield f"event: stream\ndata: {payload_json}\n\n"
+                        emitted = True
+                        last_emit = time.monotonic()
 
                 now = time.monotonic()
                 if now - last_state_check >= _STATE_POLL_INTERVAL_SEC:
@@ -999,7 +1017,7 @@ def create_ui_app(
         now_mono = time.monotonic()
         if only_if_stale_or_absent:
             latest = cached_discovery
-            if latest is not None and latest[0] == fp_disk and now_mono < latest[2]:
+            if latest is not None and now_mono < latest[2]:
                 return
         ttl = min(float(settings._MODEL_CACHE_TTL_SEC), rem_ttl)
         cached_discovery = (fp_disk, disk_payload, now_mono + ttl)

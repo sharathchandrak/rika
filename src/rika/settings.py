@@ -636,7 +636,7 @@ async def discover_domain_models(
     repo_root: Path,
 ) -> tuple[DiscoveryFingerprint, dict[str, Any]]:
     """Concurrently probe available/default models for configured agents and persist disk cache."""
-    _, _, _, _, cfg = queries.prepare_domain_config(repo_root)
+    _, _, _, _, cfg = await asyncio.to_thread(queries.prepare_domain_config, repo_root)
     fingerprint = compute_discovery_fingerprint(cfg)
 
     dedup_groups: dict[
@@ -729,7 +729,7 @@ async def discover_domain_models(
     }
 
     if entries_to_write:
-        _write_model_cache_entries(entries_to_write)
+        await asyncio.to_thread(_write_model_cache_entries, entries_to_write)
 
     payload: dict[str, Any] = {
         "discovered_at": discovered_at,

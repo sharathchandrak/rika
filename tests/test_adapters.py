@@ -1588,3 +1588,63 @@ def test_run_turn_legacy_two_tuple_parser_fallback_and_activity_preservation(
     assert tel_events[0].activity == "thinking"
     assert tel_events[0].detail == "Silent heartbeat"
 
+
+def test_long_fallback_tool_and_item_names_redact_before_truncation(
+    tmp_path: Path,
+) -> None:
+    from rika.adapters import StreamEvent
+    from rika.adapters.agy import _AgyTurnParser
+    from rika.adapters.codex import _CodexTurnParser
+
+    agy_tool = ("a" * 27) + " sk-secret1234"
+    ap = _AgyTurnParser()
+    agy_events = ap.on_stdout_events(
+        json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {"step_type": "tool", "tool_name": agy_tool},
+            }
+        ),
+        mode="READ_ONLY",
+    )
+    assert len(agy_events) == 1
+    kind, text, act, detail, sub_act = agy_events[0]
+    ev_agy = StreamEvent(
+        agent_name="agy",
+        kind=kind,
+        text=text,
+        timestamp="2026-12-16T00:00:00Z",
+        activity=act,
+        detail=detail,
+        sub_activity=sub_act,
+    )
+    assert ev_agy.detail == ("a" * 27) + " [REDACTED]"
+    assert ev_agy.sub_activity is not None
+    assert len(ev_agy.sub_activity) == 32
+    assert "sk-" not in ev_agy.sub_activity
+    assert ev_agy.sub_activity == ("a" * 27) + " [RED"
+
+    codex_item = "custom_tool_" + ("b" * 15) + " sk-codex9876"
+    cp = _CodexTurnParser(tmp_path / "codex_raw.md")
+    codex_events = cp.on_stdout_events(
+        json.dumps({"type": "item.completed", "item": {"type": codex_item}}),
+        mode="READ_ONLY",
+    )
+    assert len(codex_events) == 1
+    ckind, ctext, cact, cdetail, csub = codex_events[0]
+    ev_codex = StreamEvent(
+        agent_name="codex",
+        kind=ckind,
+        text=ctext,
+        timestamp="2026-12-16T00:00:00Z",
+        activity=cact,
+        detail=cdetail,
+        sub_activity=csub,
+    )
+    assert ev_codex.detail == "custom_tool_" + ("b" * 15) + " [REDACTED]"
+    assert ev_codex.sub_activity is not None
+    assert len(ev_codex.sub_activity) == 32
+    assert "sk-" not in ev_codex.sub_activity
+    assert ev_codex.sub_activity == "custom_tool_" + ("b" * 15) + " [RED"
+
+

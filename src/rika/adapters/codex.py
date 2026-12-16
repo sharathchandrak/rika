@@ -105,7 +105,7 @@ class _CodexTurnParser:
                     if any(tok in itype for tok in ("command", "tool", "file", "mcp"))
                     else "status"
                 )
-                return [(kind, f"{ev_type} {itype}", "reading", itype, itype[:32])]
+                return [(kind, f"{ev_type} {itype}", "reading", itype, itype)]
             return [("status", stripped, None, None, None)]
 
         if ev_type == "turn.completed":
