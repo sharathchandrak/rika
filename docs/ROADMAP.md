@@ -18,14 +18,14 @@ Delivered in Wave 5 (`62c5a7a`) and released as `v0.3.0`:
 
 ---
 
-## 3. Wave 6 (`v0.4.0`): Cyber-Dojo UI Studio, Structured Live Telemetry & Model Discovery Ergonomics *(Track A — Design Spec Drafted)*
-- **Design Doc:** [2026-12-16-wave6-cyber-dojo-ui-studio-design.md](superpowers/specs/2026-12-16-wave6-cyber-dojo-ui-studio-design.md)
-- **Scope:**
-  - `agy` model-family deduplication, per-model `supported_efforts` validation (preventing `--effort` conflicts/errors on orchestrator and bounded-effort models), and benign `stderr` progress cleanup.
+## 3. Wave 6 + Wave 6.1 (`v0.4.0`): Cyber-Dojo UI Studio, Atmospheric Motion & Timeout Fixes *(Completed in `v0.4.0`)*
+- **Design Docs:** [2026-12-16-wave6-cyber-dojo-ui-studio-design.md](superpowers/specs/2026-12-16-wave6-cyber-dojo-ui-studio-design.md) + [2026-12-16-wave6-1-ui-polish-and-timeout-fix-design.md](superpowers/specs/2026-12-16-wave6-1-ui-polish-and-timeout-fix-design.md)
+- **Scope Delivered:**
+  - `agy` model-family deduplication, per-model `supported_efforts` validation (preventing `--effort` conflicts/errors on orchestrator and bounded-effort models), benign `stderr` progress cleanup, and `finished_reason == "print_timeout"` `TIMEOUT` mapping.
   - Out-of-tree disk-persisted model cache (`model_cache.json`) for `0ms` startup model loading.
-  - Additive structured activity telemetry on `StreamEvent` (`activity`, `detail`, `sub_activity`) emitted across adapters, `orchestrator.py`, and `bakeoff.py`.
+  - Additive structured activity telemetry on `StreamEvent` (`activity`, `detail`, `sub_activity`) emitted across adapters, `orchestrator.py`, and concise single-line `detail` tickers in `bakeoff.py`, plus post-lock cumulative `total_turns` projection in `collect_room_state()`.
   - Placeholder `# Brief` guard preventing accidental empty Round 1 council execution.
-  - Zero-build **Option A / Style A (Cyber-Dojo / Domain Expansion) / Layout 1 (Stage-First Cockpit)** UI overhaul: anchored searchable Model Picker Popover + Effort Guard, above-the-fold Task Composer, responsive HTML+SVG Mecha-Orb Stage, collapsible Raw SSE Console, persistent shared Inspector beside Tabbed Workspace, and WCAG Pause Motion toggle.
+  - Zero-build **Option A / Style A (Cyber-Dojo / Domain Expansion) / Layout 1 (Stage-First Cockpit)** UI studio: anchored searchable Model Picker Popover + Effort Guard, above-the-fold Task Composer, phase-aware `#stage-phase-banner` + responsive HTML/SVG Mecha-Orb Stage with atmospheric motion & traveling conduit packets, human-readable `#action-feedback` banner, collapsible Raw SSE Console, persistent shared Inspector beside Tabbed Workspace, and WCAG Pause Motion toggle.
 
 ---
 
