@@ -2,11 +2,33 @@
 
 (function () {
   const MAX_STREAM_LINES = 250;
+  const SVG_NS = "http://www.w3.org/2000/svg";
+  const MODEL_GROUP_ORDER = [
+    "Default",
+    "Orchestrator",
+    "Claude",
+    "Gemini",
+    "Codex",
+    "Other",
+  ];
+  const DEFAULT_TAB_ID = "tab-artifacts";
+  const ANIMATED_WORK_STATES = {
+    thinking: true,
+    reading: true,
+    coding: true,
+    testing: true,
+    validating: true,
+    retrying: true,
+  };
 
   let actionInFlight = false;
+  let councilPrecheckInFlight = false;
   let discoverInFlight = false;
+  let swrInFlight = false;
+  let discoverySeq = 0;
   let hasLiveDiscovery = false;
   let showDecisionsMarkdown = false;
+  let motionPaused = false;
   let lastSnapshot = null;
   let eventSource = null;
   let inspectorSeq = 0;
@@ -15,17 +37,53 @@
   let openEditors = Object.create(null);
   let editorDrafts = Object.create(null);
   let savingAgents = Object.create(null);
-  let renderedDatalistKeys = Object.create(null);
+  let openPickers = Object.create(null);
+  let pickerQueries = Object.create(null);
+  let renderedPickerKeys = Object.create(null);
   let renderedEffortKeys = Object.create(null);
+  let liveActivity = Object.create(null);
 
   function byId(id) {
     return document.getElementById(id);
   }
 
   function clearChildren(el) {
-    while (el.firstChild) {
+    while (el && el.firstChild) {
       el.removeChild(el.firstChild);
     }
+  }
+
+  function createSvgEl(tag) {
+    if (typeof document.createElementNS === "function") {
+      return document.createElementNS(SVG_NS, tag);
+    }
+    return document.createElement(tag);
+  }
+
+  function focusEl(el) {
+    if (el && typeof el.focus === "function") {
+      el.focus();
+    }
+  }
+
+  function containsEl(parent, target) {
+    return Boolean(
+      parent &&
+        target &&
+        typeof parent.contains === "function" &&
+        parent.contains(target)
+    );
+  }
+
+  function getWinWidth() {
+    if (
+      typeof window !== "undefined" &&
+      window !== null &&
+      typeof window.innerWidth === "number"
+    ) {
+      return window.innerWidth;
+    }
+    return 1280;
   }
 
   function makeBadge(text, variant) {
@@ -64,6 +122,17 @@
     return "badge-neutral";
   }
 
+  function isPlaceholderBrief(text) {
+    if (typeof text !== "string") {
+      return true;
+    }
+    const cleaned = text.replace(/^\uFEFF/, "").trim();
+    if (!cleaned) {
+      return true;
+    }
+    return /^#+\s*brief\s*:?$/i.test(cleaned);
+  }
+
   function setFeedback(text, kind) {
     const banner = byId("action-feedback");
     if (!banner) {
@@ -83,6 +152,41 @@
       banner.classList.add("feedback-info");
     }
     banner.textContent = text;
+  }
+
+  function updateModelCacheBadge(data) {
+    const badge = byId("model-cache-badge");
+    if (!badge) {
+      return;
+    }
+    if (!data) {
+      badge.className = "badge badge-neutral";
+      badge.textContent = "Cache: idle";
+      badge.title = "";
+      return;
+    }
+    const ts =
+      typeof data.discovered_at === "string" && data.discovered_at.trim()
+        ? data.discovered_at.trim()
+        : "";
+    badge.title = ts ? "Discovered: " + ts : "";
+    if (data.cached === false && !data.agents) {
+      badge.className = "badge badge-neutral";
+      badge.textContent = "Cache: empty";
+      return;
+    }
+    if (data.stale === true) {
+      badge.className = "badge badge-warn";
+      badge.textContent = "Cache: stale";
+      return;
+    }
+    if (data.cached === true) {
+      badge.className = "badge badge-ok";
+      badge.textContent = "Cache: warm";
+      return;
+    }
+    badge.className = "badge badge-ok";
+    badge.textContent = "Cache: fresh";
   }
 
   function setActionButtonState(btn, enabled, disabledHint) {
@@ -269,29 +373,106 @@
     if (nameBadge) {
       nameBadge.textContent = room.name ? String(room.name) : "default";
     }
-    byId("room-phase").textContent = room.phase ? String(room.phase) : "-";
-    byId("room-status").textContent = room.status ? String(room.status) : "-";
-    byId("room-round").textContent = String(
-      room.current_round !== undefined && room.current_round !== null
-        ? room.current_round
-        : 0
-    );
-    byId("room-decisions-rev").textContent = String(
-      room.decisions_rev !== undefined && room.decisions_rev !== null
-        ? room.decisions_rev
-        : 0
-    );
-    const eff = quorum.effective_quorum !== undefined ? quorum.effective_quorum : 0;
-    const minQ = quorum.min_quorum !== undefined ? quorum.min_quorum : 0;
-    byId("room-quorum").textContent = String(eff) + " / " + String(minQ);
+    const phaseEl = byId("room-phase");
+    if (phaseEl) {
+      phaseEl.textContent = room.phase ? String(room.phase) : "-";
+    }
+    const statusEl = byId("room-status");
+    if (statusEl) {
+      statusEl.textContent = room.status ? String(room.status) : "-";
+    }
+    const roundEl = byId("room-round");
+    if (roundEl) {
+      roundEl.textContent = String(
+        room.current_round !== undefined && room.current_round !== null
+          ? room.current_round
+          : 0
+      );
+    }
+    const revEl = byId("room-decisions-rev");
+    if (revEl) {
+      revEl.textContent = String(
+        room.decisions_rev !== undefined && room.decisions_rev !== null
+          ? room.decisions_rev
+          : 0
+      );
+    }
+    const quorumEl = byId("room-quorum");
+    if (quorumEl) {
+      const eff = quorum.effective_quorum !== undefined ? quorum.effective_quorum : 0;
+      const minQ = quorum.min_quorum !== undefined ? quorum.min_quorum : 0;
+      quorumEl.textContent = String(eff) + " / " + String(minQ);
+    }
   }
 
-  function snapshotDraftForAgent(agent) {
+  function extractAgyEffortSuffix(modelId) {
+    const trimmed = String(modelId || "").trim();
+    const match = /^(.+)-(none|low|medium|high|xhigh|max)$/i.exec(trimmed);
+    if (!match) {
+      return null;
+    }
+    const baseId = match[1];
+    if (!baseId.replace(/-/g, "")) {
+      return null;
+    }
     return {
+      baseId: baseId,
+      tier: match[2].toLowerCase(),
+    };
+  }
+
+  function normalizeDraftForAgent(name, draft, agent) {
+    const out = {
+      enabled: Boolean(draft && draft.enabled),
+      model: draft && draft.model ? String(draft.model) : "",
+      effort: draft && draft.effort ? String(draft.effort) : "",
+    };
+    const adapter = String((agent && agent.adapter) || "").trim().toLowerCase();
+    if (adapter !== "agy" || !out.model) {
+      return out;
+    }
+    const discovery = discoveredModels[name] || null;
+    const models = discovery && Array.isArray(discovery.models) ? discovery.models : [];
+    if (models.length === 0) {
+      return out;
+    }
+    let hasExact = false;
+    for (let i = 0; i < models.length; i += 1) {
+      if (models[i] && models[i].id === out.model) {
+        hasExact = true;
+        break;
+      }
+    }
+    if (hasExact) {
+      return out;
+    }
+    const suffix = extractAgyEffortSuffix(out.model);
+    if (!suffix) {
+      return out;
+    }
+    let hasBase = false;
+    for (let i = 0; i < models.length; i += 1) {
+      if (models[i] && models[i].id === suffix.baseId) {
+        hasBase = true;
+        break;
+      }
+    }
+    if (hasBase) {
+      out.model = suffix.baseId;
+      if (!out.effort) {
+        out.effort = suffix.tier;
+      }
+    }
+    return out;
+  }
+
+  function snapshotDraftForAgent(name, agent) {
+    const raw = {
       enabled: Boolean(agent && agent.enabled),
       model: agent && agent.configured_model ? String(agent.configured_model) : "",
       effort: agent && agent.configured_effort ? String(agent.configured_effort) : "",
     };
+    return normalizeDraftForAgent(name, raw, agent);
   }
 
   function formatAgentMeta(name, agent) {
@@ -337,83 +518,388 @@
     return parts.join(" | ");
   }
 
-  function syncAgentDatalist(name, datalistEl) {
+  function classifyModelGroup(opt) {
+    if (!opt || opt.isCliDefault || opt.isDefaultOnly) {
+      return "Default";
+    }
+    const hay = (String(opt.id || "") + " " + String(opt.label || "")).toLowerCase();
+    if (hay.indexOf("orchestrator") !== -1) {
+      return "Orchestrator";
+    }
+    if (
+      hay.indexOf("claude") !== -1 ||
+      hay.indexOf("sonnet") !== -1 ||
+      hay.indexOf("opus") !== -1 ||
+      hay.indexOf("haiku") !== -1 ||
+      hay.indexOf("fable") !== -1
+    ) {
+      return "Claude";
+    }
+    if (hay.indexOf("gemini") !== -1) {
+      return "Gemini";
+    }
+    if (hay.indexOf("codex") !== -1 || hay.indexOf("gpt-") !== -1) {
+      return "Codex";
+    }
+    return "Other";
+  }
+
+  function buildModelCatalog(name, agent) {
     const discovery = discoveredModels[name] || null;
     const models =
       discovery && Array.isArray(discovery.models) ? discovery.models : [];
+    const defaultModel =
+      discovery && typeof discovery.default_model === "string"
+        ? discovery.default_model
+        : "";
+    const adapterEfforts =
+      agent && Array.isArray(agent.effort_options) ? agent.effort_options : [];
+
     const items = [];
     const seen = Object.create(null);
+
+    items.push({
+      id: "",
+      label: defaultModel ? "CLI default (" + defaultModel + ")" : "CLI default",
+      supported_efforts: null,
+      isCliDefault: true,
+      isDefaultOnly: false,
+      group: "Default",
+    });
+
+    if (defaultModel) {
+      let defaultInModels = false;
+      for (let i = 0; i < models.length; i += 1) {
+        if (models[i] && models[i].id === defaultModel) {
+          defaultInModels = true;
+          break;
+        }
+      }
+      if (!defaultInModels && !seen[defaultModel]) {
+        seen[defaultModel] = true;
+        items.push({
+          id: defaultModel,
+          label: defaultModel + " (CLI default)",
+          supported_efforts: null,
+          isCliDefault: false,
+          isDefaultOnly: true,
+          group: "Default",
+        });
+      }
+    }
+
     for (let i = 0; i < models.length; i += 1) {
       const m = models[i];
       if (m && typeof m.id === "string" && m.id && !seen[m.id]) {
         seen[m.id] = true;
-        items.push({
+        const opt = {
           id: m.id,
           label: typeof m.label === "string" && m.label ? m.label : m.id,
-        });
+          supported_efforts: Array.isArray(m.supported_efforts)
+            ? m.supported_efforts.slice()
+            : null,
+          isCliDefault: false,
+          isDefaultOnly: false,
+          group: "Other",
+        };
+        opt.group = classifyModelGroup(opt);
+        items.push(opt);
       }
     }
-    if (
-      discovery &&
-      typeof discovery.default_model === "string" &&
-      discovery.default_model &&
-      !seen[discovery.default_model]
-    ) {
-      seen[discovery.default_model] = true;
-      items.push({
-        id: discovery.default_model,
-        label: discovery.default_model + " (CLI default)",
-      });
-    }
-    const signature = JSON.stringify(items);
-    if (renderedDatalistKeys[name] === signature) {
-      return;
-    }
-    renderedDatalistKeys[name] = signature;
-    clearChildren(datalistEl);
+
     for (let i = 0; i < items.length; i += 1) {
-      const opt = document.createElement("option");
-      opt.value = items[i].id;
-      opt.textContent = items[i].label;
-      datalistEl.appendChild(opt);
+      const item = items[i];
+      if (Array.isArray(item.supported_efforts)) {
+        item.autoOnly = item.supported_efforts.length === 0;
+      } else {
+        item.autoOnly = adapterEfforts.length === 0;
+      }
+    }
+
+    return items;
+  }
+
+  function resolveEffortState(name, selectedModel, agent) {
+    const discovery = discoveredModels[name] || null;
+    const models =
+      discovery && Array.isArray(discovery.models) ? discovery.models : [];
+    let selectedOpt = null;
+    if (selectedModel) {
+      for (let i = 0; i < models.length; i += 1) {
+        if (models[i] && models[i].id === selectedModel) {
+          selectedOpt = models[i];
+          break;
+        }
+      }
+    }
+
+    if (selectedOpt && Array.isArray(selectedOpt.supported_efforts)) {
+      if (selectedOpt.supported_efforts.length === 0) {
+        return {
+          autoOnly: true,
+          options: [],
+          allowedSet: Object.create(null),
+        };
+      }
+      const allowedSet = Object.create(null);
+      const options = [];
+      for (let i = 0; i < selectedOpt.supported_efforts.length; i += 1) {
+        const tier = String(selectedOpt.supported_efforts[i] || "").trim().toLowerCase();
+        if (tier && !allowedSet[tier]) {
+          allowedSet[tier] = true;
+          options.push(tier);
+        }
+      }
+      return {
+        autoOnly: false,
+        options: options,
+        allowedSet: allowedSet,
+      };
+    }
+
+    const rawOptions =
+      agent && Array.isArray(agent.effort_options) ? agent.effort_options : [];
+    const options = [];
+    const allowedSet = Object.create(null);
+    for (let i = 0; i < rawOptions.length; i += 1) {
+      const val = String(rawOptions[i] || "");
+      if (val && !allowedSet[val]) {
+        allowedSet[val] = true;
+        options.push(val);
+      }
+    }
+    const configuredModel =
+      agent && agent.configured_model ? String(agent.configured_model) : "";
+    const configuredEffort =
+      agent && agent.configured_effort ? String(agent.configured_effort) : "";
+    if (
+      configuredEffort &&
+      selectedModel === configuredModel &&
+      !allowedSet[configuredEffort]
+    ) {
+      allowedSet[configuredEffort] = true;
+      options.push(configuredEffort);
+    }
+    return {
+      autoOnly: false,
+      options: options,
+      allowedSet: allowedSet,
+    };
+  }
+
+  function syncAgentEffortOptions(name, effortSelect, agent, selectedModel, draft) {
+    const effortState = resolveEffortState(name, selectedModel, agent);
+    const signature = JSON.stringify({
+      autoOnly: effortState.autoOnly,
+      options: effortState.options,
+    });
+    const rebuilt = renderedEffortKeys[name] !== signature;
+    if (rebuilt) {
+      renderedEffortKeys[name] = signature;
+      clearChildren(effortSelect);
+      const defaultOpt = document.createElement("option");
+      defaultOpt.value = "";
+      defaultOpt.textContent = effortState.autoOnly
+        ? "CLI auto only"
+        : "CLI default";
+      effortSelect.appendChild(defaultOpt);
+      if (!effortState.autoOnly) {
+        for (let i = 0; i < effortState.options.length; i += 1) {
+          const opt = document.createElement("option");
+          opt.value = effortState.options[i];
+          opt.textContent = effortState.options[i];
+          effortSelect.appendChild(opt);
+        }
+      }
+    }
+
+    effortSelect.disabled = effortState.autoOnly || Boolean(savingAgents[name]);
+
+    const currentVal = draft
+      ? String(draft.effort || "")
+      : String(effortSelect.value || "");
+    if (effortState.autoOnly) {
+      effortSelect.value = "";
+      if (draft) {
+        draft.effort = "";
+      }
+    } else if (currentVal && !effortState.allowedSet[currentVal]) {
+      effortSelect.value = "";
+      if (draft) {
+        draft.effort = "";
+      }
+    } else if (rebuilt) {
+      effortSelect.value = currentVal;
+    }
+
+    return rebuilt;
+  }
+
+  function updatePickerTriggerLabel(name, refs, selectedModel) {
+    const discovery = discoveredModels[name] || null;
+    const detectedDefault =
+      discovery && discovery.default_model ? String(discovery.default_model) : "";
+    if (selectedModel) {
+      refs.modelTriggerBtn.textContent = selectedModel;
+    } else if (detectedDefault) {
+      refs.modelTriggerBtn.textContent = "CLI default (" + detectedDefault + ")";
+    } else {
+      refs.modelTriggerBtn.textContent = "CLI default";
     }
   }
 
-  function syncAgentEffortOptions(name, effortSelect, agent) {
-    const rawOptions =
-      agent && Array.isArray(agent.effort_options) ? agent.effort_options : [];
-    const effortOptions = [];
-    const seen = Object.create(null);
-    for (let i = 0; i < rawOptions.length; i += 1) {
-      const val = String(rawOptions[i] || "");
-      if (val && !seen[val]) {
-        seen[val] = true;
-        effortOptions.push(val);
+  function selectAgentModel(name, li, refs, modelId) {
+    if (!editorDrafts[name]) {
+      editorDrafts[name] = snapshotDraftForAgent(name, li._rikaAgent);
+    }
+    editorDrafts[name].model = modelId;
+    delete openPickers[name];
+    delete pickerQueries[name];
+    updateAgentRow(li, li._rikaAgent, true);
+    focusEl(refs.modelTriggerBtn);
+  }
+
+  function syncModelPicker(name, li, agent, selectedModel) {
+    const refs = li._rikaRefs;
+    const isDropdownOpen = Boolean(openEditors[name]) && Boolean(openPickers[name]);
+    refs.pickerDropdown.classList.toggle("hidden", !isDropdownOpen);
+    refs.modelTriggerBtn.setAttribute("aria-expanded", isDropdownOpen ? "true" : "false");
+
+    const query = String(pickerQueries[name] || "");
+    if (refs.pickerSearch.value !== query) {
+      refs.pickerSearch.value = query;
+    }
+
+    updatePickerTriggerLabel(name, refs, selectedModel);
+
+    const catalog = buildModelCatalog(name, agent);
+    const trimmedQuery = query.trim();
+    const queryLower = trimmedQuery.toLowerCase();
+
+    const grouped = Object.create(null);
+    for (let i = 0; i < MODEL_GROUP_ORDER.length; i += 1) {
+      grouped[MODEL_GROUP_ORDER[i]] = [];
+    }
+
+    let hasExactMatch = false;
+    for (let i = 0; i < catalog.length; i += 1) {
+      const opt = catalog[i];
+      if (trimmedQuery && opt.id === trimmedQuery) {
+        hasExactMatch = true;
+      }
+      if (
+        !queryLower ||
+        opt.id.toLowerCase().indexOf(queryLower) !== -1 ||
+        opt.label.toLowerCase().indexOf(queryLower) !== -1
+      ) {
+        grouped[opt.group].push(opt);
       }
     }
-    const configuredEffort =
-      agent && agent.configured_effort ? String(agent.configured_effort) : "";
-    if (configuredEffort && !seen[configuredEffort]) {
-      seen[configuredEffort] = true;
-      effortOptions.push(configuredEffort);
+
+    const customModelId = trimmedQuery && !hasExactMatch ? trimmedQuery : "";
+    const signature = JSON.stringify({
+      selected: selectedModel,
+      query: trimmedQuery,
+      custom: customModelId,
+      groups: MODEL_GROUP_ORDER.map(function (groupName) {
+        return [
+          groupName,
+          grouped[groupName].map(function (o) {
+            return [o.id, o.label, o.autoOnly];
+          }),
+        ];
+      }),
+    });
+
+    if (renderedPickerKeys[name] === signature) {
+      return;
     }
-    const signature = JSON.stringify(effortOptions);
-    if (renderedEffortKeys[name] === signature) {
-      return false;
+    renderedPickerKeys[name] = signature;
+    clearChildren(refs.pickerOptions);
+
+    for (let g = 0; g < MODEL_GROUP_ORDER.length; g += 1) {
+      const groupName = MODEL_GROUP_ORDER[g];
+      const groupItems = grouped[groupName];
+      if (!groupItems || groupItems.length === 0) {
+        continue;
+      }
+      const groupEl = document.createElement("div");
+      groupEl.className = "model-picker-group";
+      const groupLabel = document.createElement("div");
+      groupLabel.className = "model-picker-group-label";
+      groupLabel.textContent = groupName;
+      groupEl.appendChild(groupLabel);
+
+      for (let j = 0; j < groupItems.length; j += 1) {
+        const opt = groupItems[j];
+        const optBtn = document.createElement("button");
+        optBtn.type = "button";
+        optBtn.className =
+          "model-picker-option" +
+          (opt.id === selectedModel ? " is-selected" : "");
+        optBtn.setAttribute("role", "option");
+        optBtn.setAttribute(
+          "aria-selected",
+          opt.id === selectedModel ? "true" : "false"
+        );
+        optBtn.dataset.modelId = opt.id;
+        optBtn.setAttribute("data-model-id", opt.id);
+
+        const labelSpan = document.createElement("span");
+        labelSpan.className = "model-picker-option-label";
+        labelSpan.textContent =
+          opt.isCliDefault || opt.label === opt.id
+            ? opt.label
+            : opt.label + " (" + opt.id + ")";
+        optBtn.appendChild(labelSpan);
+
+        const capBadge = makeBadge(
+          opt.autoOnly ? "auto only" : "effort ok",
+          (opt.autoOnly ? "badge-warn" : "badge-ok") + " model-cap-badge"
+        );
+        if (Array.isArray(opt.supported_efforts) && opt.supported_efforts.length > 0) {
+          optBtn.title = "Efforts: " + opt.supported_efforts.join(", ");
+        }
+        optBtn.appendChild(capBadge);
+
+        optBtn.addEventListener("click", function (event) {
+          if (event && typeof event.stopPropagation === "function") {
+            event.stopPropagation();
+          }
+          selectAgentModel(name, li, refs, opt.id);
+        });
+
+        groupEl.appendChild(optBtn);
+      }
+
+      refs.pickerOptions.appendChild(groupEl);
     }
-    renderedEffortKeys[name] = signature;
-    clearChildren(effortSelect);
-    const defaultOpt = document.createElement("option");
-    defaultOpt.value = "";
-    defaultOpt.textContent = "CLI default";
-    effortSelect.appendChild(defaultOpt);
-    for (let i = 0; i < effortOptions.length; i += 1) {
-      const opt = document.createElement("option");
-      opt.value = effortOptions[i];
-      opt.textContent = effortOptions[i];
-      effortSelect.appendChild(opt);
+
+    if (customModelId) {
+      const customBtn = document.createElement("button");
+      customBtn.type = "button";
+      customBtn.className = "model-picker-option model-picker-custom";
+      customBtn.setAttribute("role", "option");
+      customBtn.dataset.modelId = customModelId;
+      customBtn.setAttribute("data-model-id", customModelId);
+      customBtn.textContent = "Use custom model: " + customModelId;
+      customBtn.addEventListener("click", function (event) {
+        if (event && typeof event.stopPropagation === "function") {
+          event.stopPropagation();
+        }
+        selectAgentModel(name, li, refs, customModelId);
+      });
+      refs.pickerOptions.appendChild(customBtn);
     }
-    return true;
+  }
+
+  function applyPopoverAlignment(li, refs) {
+    if (typeof li.getBoundingClientRect === "function") {
+      const rect = li.getBoundingClientRect();
+      const vw = getWinWidth();
+      const alignEnd = Boolean(rect && Number(rect.left) + 340 > vw - 16);
+      refs.popoverEl.classList.toggle("popover-align-end", alignEnd);
+    }
   }
 
   function findLiveAgentRow(name) {
@@ -437,6 +923,8 @@
     refs.saveBtn.textContent = isSaving ? "Saving..." : "Save";
     refs.cancelBtn.disabled = isSaving;
     refs.configureBtn.disabled = isSaving;
+    refs.enabledInput.disabled = isSaving;
+    refs.modelTriggerBtn.disabled = isSaving;
   }
 
   async function saveAgentConfig(name, li) {
@@ -444,9 +932,12 @@
       return false;
     }
     const refs = li._rikaRefs;
+    const draft = editorDrafts[name] || snapshotDraftForAgent(name, li._rikaAgent);
     const enabled = Boolean(refs.enabledInput.checked);
-    const rawModel = String(refs.modelInput.value || "").trim();
-    const rawEffort = String(refs.effortSelect.value || "").trim();
+    const rawModel = String(draft.model || "").trim();
+    const rawEffort = refs.effortSelect.disabled
+      ? ""
+      : String(refs.effortSelect.value || "").trim();
     editorDrafts[name] = {
       enabled: enabled,
       model: rawModel,
@@ -454,7 +945,9 @@
     };
 
     savingAgents[name] = true;
+    delete openPickers[name];
     syncEditorButtons(refs, name);
+    syncAgentEffortOptions(name, refs.effortSelect, li._rikaAgent, rawModel, editorDrafts[name]);
     setFeedback("Saving configuration for " + name + "...", "info");
 
     try {
@@ -492,6 +985,8 @@
       delete savingAgents[name];
       delete openEditors[name];
       delete editorDrafts[name];
+      delete openPickers[name];
+      delete pickerQueries[name];
       const currentRow = findLiveAgentRow(name) || li;
       if (currentRow._rikaAgent) {
         currentRow._rikaAgent.enabled = Boolean(
@@ -579,44 +1074,59 @@
     if (!configurable) {
       delete openEditors[name];
       delete editorDrafts[name];
+      delete openPickers[name];
+      delete pickerQueries[name];
     }
     refs.configureBtn.classList.toggle("hidden", !configurable);
 
     const isOpen = configurable && Boolean(openEditors[name]);
     refs.configureBtn.textContent = isOpen ? "Close" : "Configure";
-    refs.editorEl.classList.toggle("hidden", !isOpen);
+    refs.configureBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
+    refs.popoverEl.classList.toggle("hidden", !isOpen);
 
-    const prevEffort = isOpen
-      ? String(
-          refs.effortSelect.value ||
-            (editorDrafts[name] ? editorDrafts[name].effort : "") ||
-            ""
-        )
-      : "";
-    syncAgentDatalist(name, refs.datalistEl);
-    const effortRebuilt = syncAgentEffortOptions(name, refs.effortSelect, agent);
+    if (isOpen) {
+      applyPopoverAlignment(li, refs);
+    }
+
+    const draft = isOpen
+      ? editorDrafts[name] || snapshotDraftForAgent(name, agent)
+      : snapshotDraftForAgent(name, agent);
+    if (isOpen && !editorDrafts[name]) {
+      editorDrafts[name] = draft;
+    }
+
+    const selectedModel = String(draft.model || "");
+    syncModelPicker(name, li, agent, selectedModel);
 
     if (!isOpen) {
-      const base = snapshotDraftForAgent(agent);
-      refs.enabledInput.checked = base.enabled;
-      refs.modelInput.value = base.model;
-      refs.effortSelect.value = base.effort;
+      refs.enabledInput.checked = draft.enabled;
+      syncAgentEffortOptions(name, refs.effortSelect, agent, selectedModel, null);
+      refs.effortSelect.value = refs.effortSelect.disabled ? "" : draft.effort;
     } else if (forceSyncInputs) {
-      const draft = editorDrafts[name] || snapshotDraftForAgent(agent);
       refs.enabledInput.checked = Boolean(draft.enabled);
-      refs.modelInput.value = String(draft.model || "");
-      refs.effortSelect.value = String(draft.effort || "");
-    } else if (effortRebuilt) {
-      refs.effortSelect.value = prevEffort;
+      syncAgentEffortOptions(name, refs.effortSelect, agent, selectedModel, draft);
+      refs.effortSelect.value = refs.effortSelect.disabled ? "" : String(draft.effort || "");
+    } else {
+      syncAgentEffortOptions(name, refs.effortSelect, agent, selectedModel, draft);
     }
 
     syncEditorButtons(refs, name);
   }
 
+  function closeAgentEditor(name, li) {
+    delete openEditors[name];
+    delete editorDrafts[name];
+    delete openPickers[name];
+    delete pickerQueries[name];
+    if (li && li._rikaAgent) {
+      updateAgentRow(li, li._rikaAgent, true);
+    }
+  }
+
   function buildAgentRow(name, agent) {
     const rowUid = ++agentRowSeq;
     const li = document.createElement("li");
-    li.className = "list-item";
+    li.className = "list-item agent-pill";
     li.dataset.agent = name;
 
     const row = document.createElement("div");
@@ -627,13 +1137,14 @@
     row.appendChild(titleEl);
 
     const badges = document.createElement("div");
-    badges.className = "list-item-row";
+    badges.className = "agent-pill-badges";
     const enabledBadge = makeBadge("ENABLED", "badge-neutral");
     const statusBadge = makeBadge("READY", "badge-ok");
     const configureBtn = document.createElement("button");
     configureBtn.type = "button";
     configureBtn.className = "btn btn-small btn-secondary";
     configureBtn.textContent = "Configure";
+    configureBtn.setAttribute("aria-expanded", "false");
     badges.appendChild(enabledBadge);
     badges.appendChild(statusBadge);
     badges.appendChild(configureBtn);
@@ -652,8 +1163,15 @@
     errEl.className = "list-item-error hidden";
     li.appendChild(errEl);
 
-    const editorEl = document.createElement("div");
-    editorEl.className = "agent-editor hidden";
+    const popoverEl = document.createElement("div");
+    popoverEl.className = "agent-popover hidden";
+    popoverEl.setAttribute("role", "dialog");
+    popoverEl.setAttribute("aria-label", "Configure " + name);
+
+    const popHeader = document.createElement("div");
+    popHeader.className = "agent-popover-header";
+    popHeader.textContent = "Configure " + name;
+    popoverEl.appendChild(popHeader);
 
     const grid = document.createElement("div");
     grid.className = "agent-editor-grid";
@@ -675,18 +1193,40 @@
     const modelLabel = document.createElement("label");
     modelLabel.className = "field-label";
     modelLabel.textContent = "Model";
-    const modelInput = document.createElement("input");
-    modelInput.type = "text";
-    modelInput.className = "input-text";
-    modelInput.id = "agent-model-" + String(rowUid);
-    modelInput.placeholder = "CLI default";
-    modelLabel.htmlFor = modelInput.id;
-    const datalistEl = document.createElement("datalist");
-    datalistEl.id = "agent-models-" + String(rowUid);
-    modelInput.setAttribute("list", datalistEl.id);
+
+    const pickerWrap = document.createElement("div");
+    pickerWrap.className = "model-picker";
+
+    const modelTriggerBtn = document.createElement("button");
+    modelTriggerBtn.type = "button";
+    modelTriggerBtn.className = "input-select model-picker-trigger";
+    modelTriggerBtn.id = "agent-model-trigger-" + String(rowUid);
+    modelTriggerBtn.setAttribute("aria-haspopup", "listbox");
+    modelTriggerBtn.setAttribute("aria-expanded", "false");
+    modelTriggerBtn.textContent = "CLI default";
+    modelLabel.htmlFor = modelTriggerBtn.id;
+
+    const pickerDropdown = document.createElement("div");
+    pickerDropdown.className = "model-picker-dropdown hidden";
+
+    const pickerSearch = document.createElement("input");
+    pickerSearch.type = "search";
+    pickerSearch.className = "input-text model-picker-search";
+    pickerSearch.id = "agent-model-search-" + String(rowUid);
+    pickerSearch.placeholder = "Filter or enter model ID...";
+    pickerSearch.setAttribute("aria-label", "Filter models for " + name);
+
+    const pickerOptions = document.createElement("div");
+    pickerOptions.className = "model-picker-options";
+    pickerOptions.setAttribute("role", "listbox");
+    pickerOptions.setAttribute("aria-label", "Model options for " + name);
+
+    pickerDropdown.appendChild(pickerSearch);
+    pickerDropdown.appendChild(pickerOptions);
+    pickerWrap.appendChild(modelTriggerBtn);
+    pickerWrap.appendChild(pickerDropdown);
     modelField.appendChild(modelLabel);
-    modelField.appendChild(modelInput);
-    modelField.appendChild(datalistEl);
+    modelField.appendChild(pickerWrap);
     grid.appendChild(modelField);
 
     const effortField = document.createElement("div");
@@ -702,7 +1242,7 @@
     effortField.appendChild(effortSelect);
     grid.appendChild(effortField);
 
-    editorEl.appendChild(grid);
+    popoverEl.appendChild(grid);
 
     const actionsRow = document.createElement("div");
     actionsRow.className = "agent-editor-actions";
@@ -716,9 +1256,9 @@
     cancelBtn.textContent = "Cancel";
     actionsRow.appendChild(saveBtn);
     actionsRow.appendChild(cancelBtn);
-    editorEl.appendChild(actionsRow);
+    popoverEl.appendChild(actionsRow);
 
-    li.appendChild(editorEl);
+    li.appendChild(popoverEl);
 
     li._rikaRefs = {
       titleEl: titleEl,
@@ -728,55 +1268,96 @@
       metaEl: metaEl,
       discoveryEl: discoveryEl,
       errEl: errEl,
-      editorEl: editorEl,
+      popoverEl: popoverEl,
       enabledInput: enabledInput,
-      modelInput: modelInput,
-      datalistEl: datalistEl,
+      pickerWrap: pickerWrap,
+      modelTriggerBtn: modelTriggerBtn,
+      pickerDropdown: pickerDropdown,
+      pickerSearch: pickerSearch,
+      pickerOptions: pickerOptions,
       effortSelect: effortSelect,
       saveBtn: saveBtn,
       cancelBtn: cancelBtn,
     };
     li._rikaAgent = agent;
 
-    configureBtn.addEventListener("click", function () {
+    configureBtn.addEventListener("click", function (event) {
+      if (event && typeof event.stopPropagation === "function") {
+        event.stopPropagation();
+      }
+      if (savingAgents[name]) {
+        return;
+      }
       if (openEditors[name]) {
-        delete openEditors[name];
-        delete editorDrafts[name];
-        updateAgentRow(li, li._rikaAgent, true);
+        closeAgentEditor(name, li);
       } else {
+        const openKeys = Object.keys(openEditors);
+        for (let i = 0; i < openKeys.length; i += 1) {
+          const other = openKeys[i];
+          if (other !== name && !savingAgents[other]) {
+            closeAgentEditor(other, findLiveAgentRow(other));
+          }
+        }
         openEditors[name] = true;
-        editorDrafts[name] = snapshotDraftForAgent(li._rikaAgent);
+        editorDrafts[name] = snapshotDraftForAgent(name, li._rikaAgent);
+        delete openPickers[name];
+        delete pickerQueries[name];
         updateAgentRow(li, li._rikaAgent, true);
       }
+    });
+
+    modelTriggerBtn.addEventListener("click", function (event) {
+      if (event && typeof event.stopPropagation === "function") {
+        event.stopPropagation();
+      }
+      if (savingAgents[name]) {
+        return;
+      }
+      if (!openEditors[name]) {
+        openEditors[name] = true;
+      }
+      if (!editorDrafts[name]) {
+        editorDrafts[name] = snapshotDraftForAgent(name, li._rikaAgent);
+      }
+      if (openPickers[name]) {
+        delete openPickers[name];
+        delete pickerQueries[name];
+        syncModelPicker(name, li, li._rikaAgent, String(editorDrafts[name].model || ""));
+      } else {
+        openPickers[name] = true;
+        syncModelPicker(name, li, li._rikaAgent, String(editorDrafts[name].model || ""));
+        focusEl(pickerSearch);
+      }
+    });
+
+    pickerSearch.addEventListener("input", function () {
+      if (!editorDrafts[name]) {
+        editorDrafts[name] = snapshotDraftForAgent(name, li._rikaAgent);
+      }
+      pickerQueries[name] = String(pickerSearch.value || "");
+      syncModelPicker(name, li, li._rikaAgent, String(editorDrafts[name].model || ""));
     });
 
     enabledInput.addEventListener("change", function () {
       if (!editorDrafts[name]) {
-        editorDrafts[name] = snapshotDraftForAgent(li._rikaAgent);
+        editorDrafts[name] = snapshotDraftForAgent(name, li._rikaAgent);
       }
       editorDrafts[name].enabled = Boolean(enabledInput.checked);
     });
 
-    const syncModelDraft = function () {
-      if (!editorDrafts[name]) {
-        editorDrafts[name] = snapshotDraftForAgent(li._rikaAgent);
-      }
-      editorDrafts[name].model = String(modelInput.value || "");
-    };
-    modelInput.addEventListener("input", syncModelDraft);
-    modelInput.addEventListener("change", syncModelDraft);
-
     effortSelect.addEventListener("change", function () {
       if (!editorDrafts[name]) {
-        editorDrafts[name] = snapshotDraftForAgent(li._rikaAgent);
+        editorDrafts[name] = snapshotDraftForAgent(name, li._rikaAgent);
       }
       editorDrafts[name].effort = String(effortSelect.value || "");
     });
 
-    cancelBtn.addEventListener("click", function () {
-      delete openEditors[name];
-      delete editorDrafts[name];
-      updateAgentRow(li, li._rikaAgent, true);
+    cancelBtn.addEventListener("click", function (event) {
+      if (event && typeof event.stopPropagation === "function") {
+        event.stopPropagation();
+      }
+      closeAgentEditor(name, li);
+      focusEl(configureBtn);
     });
 
     saveBtn.addEventListener("click", function () {
@@ -794,7 +1375,9 @@
     if (!Array.isArray(agents) || agents.length === 0) {
       openEditors = Object.create(null);
       editorDrafts = Object.create(null);
-      renderedDatalistKeys = Object.create(null);
+      openPickers = Object.create(null);
+      pickerQueries = Object.create(null);
+      renderedPickerKeys = Object.create(null);
       renderedEffortKeys = Object.create(null);
       clearChildren(list);
       const empty = document.createElement("li");
@@ -829,19 +1412,17 @@
     for (let i = 0; i < agents.length; i += 1) {
       activeNames[String((agents[i] && agents[i].name) || "unknown")] = true;
     }
-    const openKeys = Object.keys(openEditors);
-    for (let i = 0; i < openKeys.length; i += 1) {
-      if (!activeNames[openKeys[i]]) {
-        delete openEditors[openKeys[i]];
+    const mapsToPrune = [openEditors, editorDrafts, openPickers, pickerQueries];
+    for (let m = 0; m < mapsToPrune.length; m += 1) {
+      const mapObj = mapsToPrune[m];
+      const keys = Object.keys(mapObj);
+      for (let k = 0; k < keys.length; k += 1) {
+        if (!activeNames[keys[k]]) {
+          delete mapObj[keys[k]];
+        }
       }
     }
-    const draftKeys = Object.keys(editorDrafts);
-    for (let i = 0; i < draftKeys.length; i += 1) {
-      if (!activeNames[draftKeys[i]]) {
-        delete editorDrafts[draftKeys[i]];
-      }
-    }
-    renderedDatalistKeys = Object.create(null);
+    renderedPickerKeys = Object.create(null);
     renderedEffortKeys = Object.create(null);
 
     clearChildren(list);
@@ -854,13 +1435,497 @@
     }
   }
 
+  function isAgentActive(agent, state) {
+    if (agent && typeof agent.is_running === "boolean") {
+      return agent.is_running;
+    }
+    const roomStatus = String(
+      (state && state.room && state.room.status) || ""
+    ).toUpperCase();
+    return roomStatus === "RUNNING";
+  }
+
+  function settleAgentActivity(agent, rec) {
+    const status = String((agent && agent.status) || "READY").toUpperCase();
+    if (status === "RATE_LIMITED" || (agent && agent.cooldown_until)) {
+      return {
+        activity: "cooldown",
+        detail:
+          agent && agent.cooldown_until
+            ? "Cooldown until " + String(agent.cooldown_until)
+            : "Rate limited",
+        subActivity: "",
+        settled: true,
+      };
+    }
+    if (status === "ERROR" || status === "FAILED" || (agent && agent.last_error)) {
+      return {
+        activity: "error",
+        detail: agent && agent.last_error ? String(agent.last_error) : "Error",
+        subActivity: "",
+        settled: true,
+      };
+    }
+    if (agent && !agent.enabled) {
+      return {
+        activity: "idle",
+        detail: "Disabled",
+        subActivity: "",
+        settled: true,
+      };
+    }
+    if (rec && rec.activity === "error") {
+      return {
+        activity: "error",
+        detail: rec.detail || "Turn failed",
+        subActivity: "",
+        settled: true,
+      };
+    }
+    if (
+      rec &&
+      (rec.activity === "done" ||
+        rec.activity === "thinking" ||
+        rec.activity === "reading" ||
+        rec.activity === "coding" ||
+        rec.activity === "testing" ||
+        rec.activity === "validating")
+    ) {
+      return {
+        activity: "done",
+        detail: rec.activity === "done" && rec.detail ? rec.detail : "Turn complete",
+        subActivity: "",
+        settled: true,
+      };
+    }
+    return {
+      activity: "idle",
+      detail: "Idle",
+      subActivity: "",
+      settled: true,
+    };
+  }
+
+  function reconcileActivityWithSnapshot(state) {
+    const agents = Array.isArray(state && state.agents) ? state.agents : [];
+    const activeNames = Object.create(null);
+
+    for (let i = 0; i < agents.length; i += 1) {
+      const agent = agents[i];
+      const name = String((agent && agent.name) || "unknown");
+      activeNames[name] = true;
+      const active = isAgentActive(agent, state);
+      const rec = liveActivity[name] || null;
+
+      if (active) {
+        if (!rec || rec.settled) {
+          liveActivity[name] = {
+            activity: agent && agent.active_command === "bakeoff" ? "coding" : "thinking",
+            detail:
+              agent && agent.active_command
+                ? "Running " + String(agent.active_command)
+                : "Working...",
+            subActivity: "",
+            settled: false,
+          };
+        }
+      } else {
+        liveActivity[name] = settleAgentActivity(agent, rec);
+      }
+    }
+
+    const keys = Object.keys(liveActivity);
+    for (let i = 0; i < keys.length; i += 1) {
+      if (!activeNames[keys[i]]) {
+        delete liveActivity[keys[i]];
+      }
+    }
+  }
+
+  function resolveStageActivity(agent, state, activityMap) {
+    const name = String((agent && agent.name) || "unknown");
+    const active = isAgentActive(agent, state);
+    const rec = activityMap && activityMap[name] ? activityMap[name] : null;
+    if (active) {
+      if (rec && !rec.settled && rec.activity) {
+        return {
+          activity: rec.activity,
+          detail: rec.detail || rec.activity,
+          subActivity: rec.subActivity || "",
+        };
+      }
+      return {
+        activity: agent && agent.active_command === "bakeoff" ? "coding" : "thinking",
+        detail:
+          agent && agent.active_command
+            ? "Running " + String(agent.active_command)
+            : "Working...",
+        subActivity: "",
+      };
+    }
+    const settled = settleAgentActivity(agent, rec);
+    return {
+      activity: settled.activity,
+      detail: settled.detail,
+      subActivity: settled.subActivity,
+    };
+  }
+
+  function deriveStageModel(snapshot, activityMap) {
+    const state = snapshot && typeof snapshot === "object" ? snapshot : {};
+    const room = state.room || {};
+    const quorum = state.quorum || {};
+    const agents = Array.isArray(state.agents) ? state.agents : [];
+    const rounds = Array.isArray(state.rounds) ? state.rounds : [];
+    const decisions = Array.isArray(state.decisions) ? state.decisions : [];
+    const worktrees = Array.isArray(state.worktrees) ? state.worktrees : [];
+    const latestRound = rounds.length > 0 ? rounds[rounds.length - 1] : null;
+
+    const briefText = typeof state.brief_md === "string" ? state.brief_md : "";
+    const briefLoaded = !isPlaceholderBrief(briefText);
+    const briefPreview = briefLoaded
+      ? briefText.trim().split(/\r?\n/)[0].slice(0, 72)
+      : "No brief loaded.";
+
+    const cards = [];
+    let anyActive = false;
+    for (let i = 0; i < agents.length; i += 1) {
+      const agent = agents[i];
+      const name = String((agent && agent.name) || "unknown");
+      const active = isAgentActive(agent, state);
+      const resolved = resolveStageActivity(agent, state, activityMap);
+      if (active || Boolean(ANIMATED_WORK_STATES[resolved.activity])) {
+        anyActive = true;
+      }
+      cards.push({
+        name: name,
+        adapter: String((agent && agent.adapter) || name),
+        enabled: Boolean(agent && agent.enabled),
+        active: active,
+        activity: resolved.activity,
+        detail: resolved.detail,
+        subActivity: resolved.subActivity,
+        model:
+          (agent && (agent.reported_model || agent.configured_model)) ||
+          "CLI default",
+        turns: Number((agent && agent.turns) || 0),
+      });
+    }
+
+    let activeWorktrees = 0;
+    for (let i = 0; i < worktrees.length; i += 1) {
+      if (worktrees[i] && worktrees[i].status !== "CLEANED") {
+        activeWorktrees += 1;
+      }
+    }
+
+    return {
+      brief: {
+        loaded: briefLoaded,
+        preview: briefPreview,
+        phase: String(room.phase || "INIT"),
+        round: Number(room.current_round || 0),
+      },
+      agents: cards,
+      conduitActive: anyActive,
+      gate: {
+        phase: String(room.phase || "INIT"),
+        status: String(room.status || "IDLE"),
+        quorumText:
+          String(quorum.effective_quorum !== undefined ? quorum.effective_quorum : 0) +
+          " / " +
+          String(quorum.min_quorum !== undefined ? quorum.min_quorum : 0),
+        decisionsCount: decisions.length,
+        latestRoundStatus: latestRound ? String(latestRound.status || "-") : "NONE",
+        worktreesCount: activeWorktrees,
+      },
+    };
+  }
+
+  function buildMechaOrbSvg() {
+    const svg = createSvgEl("svg");
+    svg.setAttribute("class", "mecha-orb-svg");
+    svg.setAttribute("viewBox", "0 0 120 120");
+    svg.setAttribute("aria-hidden", "true");
+
+    const frameG = createSvgEl("g");
+    frameG.setAttribute("class", "orb-frame");
+    const outerCircle = createSvgEl("circle");
+    outerCircle.setAttribute("class", "orb-outer-ring");
+    outerCircle.setAttribute("cx", "60");
+    outerCircle.setAttribute("cy", "60");
+    outerCircle.setAttribute("r", "50");
+    frameG.appendChild(outerCircle);
+    svg.appendChild(frameG);
+
+    const orbitG = createSvgEl("g");
+    orbitG.setAttribute("class", "rika-anim rika-anim-orbit");
+    const orbitArc = createSvgEl("circle");
+    orbitArc.setAttribute("class", "orb-orbit-arc");
+    orbitArc.setAttribute("cx", "60");
+    orbitArc.setAttribute("cy", "60");
+    orbitArc.setAttribute("r", "42");
+    orbitG.appendChild(orbitArc);
+    const satDot = createSvgEl("circle");
+    satDot.setAttribute("class", "orb-satellite");
+    satDot.setAttribute("cx", "60");
+    satDot.setAttribute("cy", "18");
+    satDot.setAttribute("r", "4");
+    orbitG.appendChild(satDot);
+    svg.appendChild(orbitG);
+
+    const ringG = createSvgEl("g");
+    ringG.setAttribute("class", "rika-anim rika-anim-ring");
+    const innerRing = createSvgEl("circle");
+    innerRing.setAttribute("class", "orb-inner-ring");
+    innerRing.setAttribute("cx", "60");
+    innerRing.setAttribute("cy", "60");
+    innerRing.setAttribute("r", "30");
+    ringG.appendChild(innerRing);
+    svg.appendChild(ringG);
+
+    const pulseG = createSvgEl("g");
+    pulseG.setAttribute("class", "rika-anim rika-anim-pulse");
+    const coreGlow = createSvgEl("circle");
+    coreGlow.setAttribute("class", "orb-core-glow");
+    coreGlow.setAttribute("cx", "60");
+    coreGlow.setAttribute("cy", "60");
+    coreGlow.setAttribute("r", "18");
+    pulseG.appendChild(coreGlow);
+    const coreNode = createSvgEl("circle");
+    coreNode.setAttribute("class", "orb-core-node");
+    coreNode.setAttribute("cx", "60");
+    coreNode.setAttribute("cy", "60");
+    coreNode.setAttribute("r", "7");
+    pulseG.appendChild(coreNode);
+    svg.appendChild(pulseG);
+
+    return svg;
+  }
+
+  function buildConduitNode() {
+    const wrap = document.createElement("div");
+    wrap.className = "stage-conduit";
+    wrap.setAttribute("aria-hidden", "true");
+
+    const svg = createSvgEl("svg");
+    svg.setAttribute("class", "stage-conduit-svg");
+    svg.setAttribute("viewBox", "0 0 28 24");
+
+    const track = createSvgEl("line");
+    track.setAttribute("class", "conduit-track");
+    track.setAttribute("x1", "2");
+    track.setAttribute("y1", "12");
+    track.setAttribute("x2", "26");
+    track.setAttribute("y2", "12");
+    svg.appendChild(track);
+
+    const pulse = createSvgEl("line");
+    pulse.setAttribute("class", "rika-anim conduit-pulse");
+    pulse.setAttribute("x1", "4");
+    pulse.setAttribute("y1", "12");
+    pulse.setAttribute("x2", "24");
+    pulse.setAttribute("y2", "12");
+    svg.appendChild(pulse);
+
+    wrap.appendChild(svg);
+    return wrap;
+  }
+
+  function buildStageCard(card) {
+    const article = document.createElement("article");
+    article.className = "cyber-card state-" + card.activity;
+    article.dataset.agent = card.name;
+    article.setAttribute("data-agent", card.name);
+
+    const header = document.createElement("div");
+    header.className = "cyber-card-header";
+    const nameEl = document.createElement("span");
+    nameEl.className = "cyber-card-name";
+    nameEl.textContent = card.name;
+    header.appendChild(nameEl);
+
+    const statePill = document.createElement("span");
+    statePill.className = "cyber-card-state-pill";
+    statePill.textContent = card.activity.toUpperCase();
+    header.appendChild(statePill);
+    article.appendChild(header);
+
+    article.appendChild(buildMechaOrbSvg());
+
+    const tickerEl = document.createElement("div");
+    tickerEl.className = "stage-activity-ticker";
+    tickerEl.textContent = card.detail || card.activity;
+    article.appendChild(tickerEl);
+
+    const footer = document.createElement("div");
+    footer.className = "cyber-card-footer";
+    const modelMeta = document.createElement("span");
+    modelMeta.className = "stage-model-meta";
+    modelMeta.textContent = card.model + " | t:" + String(card.turns);
+    footer.appendChild(modelMeta);
+
+    const subBadge = document.createElement("span");
+    subBadge.className = "badge badge-neutral stage-sub-badge";
+    if (card.subActivity) {
+      subBadge.textContent = card.subActivity;
+    } else {
+      subBadge.classList.add("hidden");
+    }
+    footer.appendChild(subBadge);
+    article.appendChild(footer);
+
+    article._stageRefs = {
+      statePill: statePill,
+      tickerEl: tickerEl,
+      modelMeta: modelMeta,
+      subBadge: subBadge,
+    };
+
+    return article;
+  }
+
+  function updateStageCard(article, card) {
+    article.className = "cyber-card state-" + card.activity;
+    const refs = article._stageRefs;
+    refs.statePill.textContent = card.activity.toUpperCase();
+    refs.tickerEl.textContent = card.detail || card.activity;
+    refs.modelMeta.textContent = card.model + " | t:" + String(card.turns);
+    if (card.subActivity) {
+      refs.subBadge.textContent = card.subActivity;
+      refs.subBadge.classList.remove("hidden");
+    } else {
+      refs.subBadge.textContent = "";
+      refs.subBadge.classList.add("hidden");
+    }
+  }
+
+  function renderStage(snapshot) {
+    const stageEl = byId("cyber-dojo-stage");
+    if (!stageEl) {
+      return;
+    }
+    const model = deriveStageModel(snapshot, liveActivity);
+    const agentSignature = model.agents
+      .map(function (c) {
+        return c.name;
+      })
+      .join(",");
+
+    if (
+      stageEl._stageRefs &&
+      stageEl._stageSignature === agentSignature
+    ) {
+      const refs = stageEl._stageRefs;
+      refs.briefMeta.textContent =
+        model.brief.phase + " | r" + String(model.brief.round);
+      refs.briefSub.textContent = model.brief.preview;
+      refs.conduit1.classList.toggle("conduit-active", model.conduitActive);
+      refs.conduit2.classList.toggle("conduit-active", model.conduitActive);
+      for (let i = 0; i < model.agents.length; i += 1) {
+        updateStageCard(refs.cards[i], model.agents[i]);
+      }
+      refs.gateMeta.textContent =
+        model.gate.phase + " / " + model.gate.status;
+      refs.gateSub.textContent =
+        "Quorum " +
+        model.gate.quorumText +
+        " | D:" +
+        String(model.gate.decisionsCount) +
+        " | WT:" +
+        String(model.gate.worktreesCount);
+      return;
+    }
+
+    clearChildren(stageEl);
+    stageEl._stageSignature = agentSignature;
+
+    const briefNode = document.createElement("article");
+    briefNode.className = "stage-node stage-brief";
+    const briefTitle = document.createElement("h3");
+    briefTitle.className = "stage-node-title";
+    briefTitle.textContent = "Task Brief";
+    const briefMeta = document.createElement("div");
+    briefMeta.className = "stage-node-meta";
+    briefMeta.textContent =
+      model.brief.phase + " | r" + String(model.brief.round);
+    const briefSub = document.createElement("div");
+    briefSub.className = "stage-node-sub";
+    briefSub.textContent = model.brief.preview;
+    briefNode.appendChild(briefTitle);
+    briefNode.appendChild(briefMeta);
+    briefNode.appendChild(briefSub);
+
+    const conduit1 = buildConduitNode();
+    conduit1.classList.toggle("conduit-active", model.conduitActive);
+
+    const cardsGrid = document.createElement("div");
+    cardsGrid.className = "stage-cards-grid";
+    const cardEls = [];
+    if (model.agents.length === 0) {
+      const emptyCard = document.createElement("div");
+      emptyCard.className = "empty-note";
+      emptyCard.textContent = "No agents configured.";
+      cardsGrid.appendChild(emptyCard);
+    } else {
+      for (let i = 0; i < model.agents.length; i += 1) {
+        const cardEl = buildStageCard(model.agents[i]);
+        cardEls.push(cardEl);
+        cardsGrid.appendChild(cardEl);
+      }
+    }
+
+    const conduit2 = buildConduitNode();
+    conduit2.classList.toggle("conduit-active", model.conduitActive);
+
+    const gateNode = document.createElement("article");
+    gateNode.className = "stage-node stage-gate";
+    const gateTitle = document.createElement("h3");
+    gateTitle.className = "stage-node-title";
+    gateTitle.textContent = "Delta / Gate";
+    const gateMeta = document.createElement("div");
+    gateMeta.className = "stage-node-meta";
+    gateMeta.textContent = model.gate.phase + " / " + model.gate.status;
+    const gateSub = document.createElement("div");
+    gateSub.className = "stage-node-sub";
+    gateSub.textContent =
+      "Quorum " +
+      model.gate.quorumText +
+      " | D:" +
+      String(model.gate.decisionsCount) +
+      " | WT:" +
+      String(model.gate.worktreesCount);
+    gateNode.appendChild(gateTitle);
+    gateNode.appendChild(gateMeta);
+    gateNode.appendChild(gateSub);
+
+    stageEl.appendChild(briefNode);
+    stageEl.appendChild(conduit1);
+    stageEl.appendChild(cardsGrid);
+    stageEl.appendChild(conduit2);
+    stageEl.appendChild(gateNode);
+
+    stageEl._stageRefs = {
+      briefMeta: briefMeta,
+      briefSub: briefSub,
+      conduit1: conduit1,
+      conduit2: conduit2,
+      cards: cardEls,
+      gateMeta: gateMeta,
+      gateSub: gateSub,
+    };
+  }
+
   function renderBrief(briefMd) {
     const pre = byId("brief-content");
     if (!pre) {
       return;
     }
-    const text = typeof briefMd === "string" ? briefMd : "";
-    pre.textContent = text.trim() ? text : "No task brief yet.";
+    if (isPlaceholderBrief(briefMd)) {
+      pre.textContent = "No brief loaded.";
+      return;
+    }
+    pre.textContent = briefMd;
   }
 
   function renderDecisions(decisions, decisionsMd) {
@@ -1014,7 +2079,7 @@
 
       const meta = document.createElement("div");
       meta.className = "list-item-meta";
-      let parts = [];
+      const parts = [];
       if (ev.exit_code !== null && ev.exit_code !== undefined) {
         parts.push("exit=" + String(ev.exit_code));
       }
@@ -1126,7 +2191,11 @@
         summary.className = "list-item-meta";
         summary.textContent =
           "check(" +
-          String(wt.check_exit_code !== null && wt.check_exit_code !== undefined ? wt.check_exit_code : "-") +
+          String(
+            wt.check_exit_code !== null && wt.check_exit_code !== undefined
+              ? wt.check_exit_code
+              : "-"
+          ) +
           "): " +
           String(wt.check_summary);
         li.appendChild(summary);
@@ -1155,8 +2224,10 @@
       return;
     }
     lastSnapshot = state;
+    reconcileActivityWithSnapshot(state);
     renderRoomState(state);
     renderAgents(state.agents);
+    renderStage(state);
     renderBrief(state.brief_md);
     renderDecisions(state.decisions, state.decisions_md);
     renderRounds(state.rounds);
@@ -1164,6 +2235,45 @@
     renderArtifacts(state.artifacts);
     renderWorktrees(state.worktrees);
     updateActionAvailability(state);
+  }
+
+  function findAgentInSnapshot(name) {
+    if (!lastSnapshot || !Array.isArray(lastSnapshot.agents)) {
+      return null;
+    }
+    for (let i = 0; i < lastSnapshot.agents.length; i += 1) {
+      if (lastSnapshot.agents[i] && lastSnapshot.agents[i].name === name) {
+        return lastSnapshot.agents[i];
+      }
+    }
+    return null;
+  }
+
+  function handleStreamTelemetry(entry) {
+    if (!entry || typeof entry !== "object") {
+      return;
+    }
+    const name = entry.agent_name ? String(entry.agent_name) : "";
+    if (!name) {
+      return;
+    }
+    const agent = findAgentInSnapshot(name);
+    const active = isAgentActive(agent, lastSnapshot);
+    if (entry.replay === true && !active) {
+      return;
+    }
+    if (typeof entry.activity === "string" && entry.activity.trim()) {
+      liveActivity[name] = {
+        activity: entry.activity.trim(),
+        detail: typeof entry.detail === "string" ? entry.detail : "",
+        subActivity:
+          typeof entry.sub_activity === "string" ? entry.sub_activity : "",
+        settled: false,
+      };
+      if (lastSnapshot) {
+        renderStage(lastSnapshot);
+      }
+    }
   }
 
   function appendStreamLine(entry) {
@@ -1181,7 +2291,8 @@
       const ts = entry.timestamp ? "[" + String(entry.timestamp) + "] " : "";
       const who = entry.agent_name ? String(entry.agent_name) : "stream";
       const kind = entry.kind ? " (" + String(entry.kind) + ")" : "";
-      const body = entry.text !== undefined ? String(entry.text) : JSON.stringify(entry);
+      const body =
+        entry.text !== undefined ? String(entry.text) : JSON.stringify(entry);
       line.textContent = ts + who + kind + ": " + body;
     } else {
       line.textContent = String(entry || "");
@@ -1236,7 +2347,13 @@
     const safeId = encodeURIComponent(String(worktreeId));
     fetchInspectorText(
       "/api/worktrees/" + safeId + "/diff",
-      "Diff: #" + String(worktreeId) + " " + String(agentName || "") + " (" + String(runId || "") + ")"
+      "Diff: #" +
+        String(worktreeId) +
+        " " +
+        String(agentName || "") +
+        " (" +
+        String(runId || "") +
+        ")"
     );
   }
 
@@ -1254,11 +2371,19 @@
     const refresh = Boolean(opts.refresh);
     const cacheOnly = Boolean(opts.cacheOnly);
     const silent = Boolean(opts.silent);
+    const background = Boolean(opts.background);
 
-    if (!cacheOnly && discoverInFlight) {
+    if (background && (swrInFlight || discoverInFlight)) {
       return false;
     }
-    if (!cacheOnly) {
+    if (!cacheOnly && !background && discoverInFlight) {
+      return false;
+    }
+
+    const seq = ++discoverySeq;
+    if (background) {
+      swrInFlight = true;
+    } else if (!cacheOnly) {
       discoverInFlight = true;
       updateDiscoverButtonState();
     }
@@ -1298,9 +2423,11 @@
       }
 
       if (cacheOnly) {
+        if (seq !== discoverySeq || hasLiveDiscovery || discoverInFlight) {
+          return true;
+        }
+        updateModelCacheBadge(data);
         if (
-          !hasLiveDiscovery &&
-          !discoverInFlight &&
           data &&
           data.cached &&
           data.agents &&
@@ -1309,8 +2436,21 @@
           discoveredModels = data.agents;
           if (lastSnapshot && Array.isArray(lastSnapshot.agents)) {
             renderAgents(lastSnapshot.agents);
+            renderStage(lastSnapshot);
+          }
+          if (data.stale === true && !swrInFlight && !discoverInFlight) {
+            discoverModels({
+              refresh: false,
+              cacheOnly: false,
+              silent: true,
+              background: true,
+            });
           }
         }
+        return true;
+      }
+
+      if (seq !== discoverySeq) {
         return true;
       }
 
@@ -1318,10 +2458,12 @@
       if (data && data.agents && typeof data.agents === "object") {
         discoveredModels = data.agents;
       } else {
-        discoveredModels = {};
+        discoveredModels = Object.create(null);
       }
+      updateModelCacheBadge(data);
       if (lastSnapshot && Array.isArray(lastSnapshot.agents)) {
         renderAgents(lastSnapshot.agents);
+        renderStage(lastSnapshot);
       }
       if (!silent) {
         setFeedback("Model discovery completed.", "ok");
@@ -1333,7 +2475,9 @@
       }
       return false;
     } finally {
-      if (!cacheOnly) {
+      if (background) {
+        swrInFlight = false;
+      } else if (!cacheOnly) {
         discoverInFlight = false;
         updateDiscoverButtonState();
       }
@@ -1352,11 +2496,13 @@
           "State refresh failed: " + String((data && data.error) || resp.status),
           "err"
         );
-        return;
+        return false;
       }
       applySnapshot(data);
+      return true;
     } catch (err) {
       setFeedback("State refresh error: " + String(err), "err");
+      return false;
     }
   }
 
@@ -1392,10 +2538,7 @@
         return false;
       }
 
-      setFeedback(
-        label + " completed: " + JSON.stringify(data),
-        "ok"
-      );
+      setFeedback(label + " completed: " + JSON.stringify(data), "ok");
       await fetchState();
       return true;
     } catch (err) {
@@ -1435,6 +2578,7 @@
       try {
         const parsed = JSON.parse(event.data);
         appendStreamLine(parsed);
+        handleStreamTelemetry(parsed);
       } catch (err) {
         appendStreamLine({ kind: "stdout", text: event.data });
       }
@@ -1467,7 +2611,188 @@
     });
   }
 
+  function getStudioTabs() {
+    const queried = document.querySelectorAll('[role="tab"]');
+    if (queried && queried.length > 0) {
+      return Array.prototype.slice.call(queried);
+    }
+    const fallbackIds = [
+      "tab-artifacts",
+      "tab-bakeoff",
+      "tab-decisions",
+      "tab-history",
+      "tab-brief",
+    ];
+    const out = [];
+    for (let i = 0; i < fallbackIds.length; i += 1) {
+      const el = byId(fallbackIds[i]);
+      if (el) {
+        out.push(el);
+      }
+    }
+    return out;
+  }
+
+  function activateTab(tabId, moveFocus) {
+    const tabs = getStudioTabs();
+    if (tabs.length === 0) {
+      return;
+    }
+    let targetTab = null;
+    for (let i = 0; i < tabs.length; i += 1) {
+      const tab = tabs[i];
+      const selected = tab.id === tabId;
+      tab.setAttribute("aria-selected", selected ? "true" : "false");
+      tab.setAttribute("tabindex", selected ? "0" : "-1");
+      tab.tabIndex = selected ? 0 : -1;
+      const panelId =
+        (typeof tab.getAttribute === "function" && tab.getAttribute("aria-controls")) ||
+        String(tab.id || "").replace(/^tab-/, "panel-");
+      const panel = panelId ? byId(panelId) : null;
+      if (panel) {
+        panel.classList.toggle("hidden", !selected);
+        if (selected) {
+          panel.setAttribute("tabindex", "0");
+        } else if (typeof panel.removeAttribute === "function") {
+          panel.removeAttribute("tabindex");
+        }
+      }
+      if (selected) {
+        targetTab = tab;
+      }
+    }
+    if (targetTab) {
+      if (typeof targetTab.scrollIntoView === "function") {
+        targetTab.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+      if (moveFocus) {
+        focusEl(targetTab);
+      }
+    }
+  }
+
+  function bindTabs() {
+    const tabs = getStudioTabs();
+    for (let i = 0; i < tabs.length; i += 1) {
+      (function (tab, idx) {
+        tab.addEventListener("click", function () {
+          activateTab(tab.id, false);
+        });
+        tab.addEventListener("keydown", function (event) {
+          if (!event || !event.key) {
+            return;
+          }
+          let nextIdx = -1;
+          if (event.key === "ArrowRight") {
+            nextIdx = (idx + 1) % tabs.length;
+          } else if (event.key === "ArrowLeft") {
+            nextIdx = (idx - 1 + tabs.length) % tabs.length;
+          } else if (event.key === "Home") {
+            nextIdx = 0;
+          } else if (event.key === "End") {
+            nextIdx = tabs.length - 1;
+          }
+          if (nextIdx >= 0) {
+            if (typeof event.preventDefault === "function") {
+              event.preventDefault();
+            }
+            activateTab(tabs[nextIdx].id, true);
+          }
+        });
+      })(tabs[i], i);
+    }
+  }
+
+  function bindGlobalPopoverDismissal() {
+    document.addEventListener("click", function (event) {
+      const target = event ? event.target : null;
+      const openNames = Object.keys(openEditors);
+      for (let i = 0; i < openNames.length; i += 1) {
+        const name = openNames[i];
+        if (savingAgents[name]) {
+          continue;
+        }
+        const li = findLiveAgentRow(name);
+        if (!li || !li._rikaRefs) {
+          delete openEditors[name];
+          delete editorDrafts[name];
+          delete openPickers[name];
+          delete pickerQueries[name];
+          continue;
+        }
+        const refs = li._rikaRefs;
+        const insidePopover = containsEl(refs.popoverEl, target);
+        const onConfigure = containsEl(refs.configureBtn, target);
+        if (!insidePopover && !onConfigure) {
+          closeAgentEditor(name, li);
+        } else if (
+          insidePopover &&
+          openPickers[name] &&
+          !containsEl(refs.pickerWrap, target)
+        ) {
+          delete openPickers[name];
+          delete pickerQueries[name];
+          const draft = editorDrafts[name] || snapshotDraftForAgent(name, li._rikaAgent);
+          syncModelPicker(name, li, li._rikaAgent, String(draft.model || ""));
+        }
+      }
+    });
+
+    document.addEventListener("keydown", function (event) {
+      if (!event || event.key !== "Escape") {
+        return;
+      }
+      const openNames = Object.keys(openEditors);
+      for (let i = 0; i < openNames.length; i += 1) {
+        const name = openNames[i];
+        const li = findLiveAgentRow(name);
+        if (openPickers[name]) {
+          delete openPickers[name];
+          delete pickerQueries[name];
+          if (li && li._rikaAgent) {
+            updateAgentRow(li, li._rikaAgent, true);
+          }
+          if (li && li._rikaRefs) {
+            focusEl(li._rikaRefs.modelTriggerBtn);
+          }
+          if (typeof event.preventDefault === "function") {
+            event.preventDefault();
+          }
+          return;
+        }
+        if (!savingAgents[name]) {
+          closeAgentEditor(name, li);
+          if (li && li._rikaRefs) {
+            focusEl(li._rikaRefs.configureBtn);
+          }
+          if (typeof event.preventDefault === "function") {
+            event.preventDefault();
+          }
+          return;
+        }
+      }
+    });
+  }
+
+  function syncMotionButton() {
+    const btn = byId("motion-toggle-btn");
+    if (document.body && document.body.classList) {
+      document.body.classList.toggle("motion-paused", motionPaused);
+    }
+    if (btn) {
+      btn.textContent = motionPaused ? "Play Motion" : "Pause Motion";
+    }
+  }
+
   function bindUiHandlers() {
+    const motionBtn = byId("motion-toggle-btn");
+    if (motionBtn) {
+      motionBtn.addEventListener("click", function () {
+        motionPaused = !motionPaused;
+        syncMotionButton();
+      });
+    }
+
     const detectBtn = byId("detect-models-btn");
     if (detectBtn) {
       detectBtn.addEventListener("click", function () {
@@ -1500,10 +2825,32 @@
         "Select an artifact or worktree diff to inspect.";
     });
 
-    byId("council-form").addEventListener("submit", function (event) {
+    byId("council-form").addEventListener("submit", async function (event) {
       event.preventDefault();
-      const rawTask = byId("council-task").value.trim();
-      const allowPartial = byId("council-allow-partial").checked;
+      if (actionInFlight || councilPrecheckInFlight) {
+        return;
+      }
+      const taskInput = byId("council-task");
+      const rawTask = String(taskInput.value || "").trim();
+      const allowPartial = Boolean(byId("council-allow-partial").checked);
+
+      if (!rawTask && (!lastSnapshot || isPlaceholderBrief(lastSnapshot.brief_md))) {
+        councilPrecheckInFlight = true;
+        try {
+          await fetchState();
+        } finally {
+          councilPrecheckInFlight = false;
+        }
+        if (!lastSnapshot || isPlaceholderBrief(lastSnapshot.brief_md)) {
+          setFeedback(
+            "Task prompt is required while .rika/BRIEF.md is still a placeholder.",
+            "err"
+          );
+          focusEl(taskInput);
+          return;
+        }
+      }
+
       postAction("/api/council", "Council", {
         task: rawTask ? rawTask : null,
         allow_partial: allowPartial,
@@ -1557,10 +2904,16 @@
         byId("lock-supersedes").value = "";
       }
     });
+
+    bindTabs();
+    bindGlobalPopoverDismissal();
   }
 
   document.addEventListener("DOMContentLoaded", function () {
     updateActionAvailability(null);
+    updateModelCacheBadge(null);
+    syncMotionButton();
+    activateTab(DEFAULT_TAB_ID, false);
     bindUiHandlers();
     fetchState();
     discoverModels({ cacheOnly: true, silent: true });

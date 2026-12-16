@@ -45,8 +45,87 @@ def test_static_ui_assets_exist_follow_csp_and_forbid_unsafe_dom() -> None:
         "setAttribute('style'",
         "document.write",
         "javascript:",
+        ".style.",
     ):
         assert forbidden not in js, f"Forbidden DOM/CSP pattern found in app.js: {forbidden}"
+
+    preserved_ids = (
+        "action-feedback",
+        "sse-badge",
+        "room-name-badge",
+        "room-phase",
+        "room-status",
+        "room-round",
+        "room-decisions-rev",
+        "room-quorum",
+        "agent-list",
+        "decisions-list",
+        "decisions-md-view",
+        "rounds-list",
+        "brief-content",
+        "artifacts-list",
+        "worktrees-list",
+        "events-list",
+        "sse-stream-feed",
+        "heartbeat-meta",
+        "inspector-title",
+        "inspector-output",
+        "detect-models-btn",
+        "refresh-state-btn",
+        "toggle-decisions-view-btn",
+        "clear-stream-btn",
+        "inspector-clear-btn",
+        "council-form",
+        "council-task",
+        "council-allow-partial",
+        "critique-form",
+        "critique-fresh",
+        "critique-allow-partial",
+        "retry-form",
+        "retry-force",
+        "bakeoff-form",
+        "bakeoff-spec",
+        "bakeoff-allow-dirty",
+        "clean-form",
+        "clean-all",
+        "lock-form",
+        "lock-title",
+        "lock-body",
+        "lock-supersedes",
+        "lock-submit-btn",
+    )
+    for dom_id in preserved_ids:
+        assert f'id="{dom_id}"' in html, f"Missing preserved DOM ID in index.html: {dom_id}"
+
+    for studio_id in (
+        "motion-toggle-btn",
+        "model-cache-badge",
+        "cyber-dojo-stage",
+        "sse-console-details",
+        "tab-artifacts",
+        "tab-bakeoff",
+        "tab-decisions",
+        "tab-history",
+        "tab-brief",
+        "panel-artifacts",
+        "panel-bakeoff",
+        "panel-decisions",
+        "panel-history",
+        "panel-brief",
+    ):
+        assert f'id="{studio_id}"' in html, f"Missing Wave 6 DOM ID in index.html: {studio_id}"
+
+    motion_match = re.search(r'<button\b[^>]*id="motion-toggle-btn"[^>]*>', html)
+    assert motion_match is not None
+    assert "aria-pressed" not in motion_match.group(0)
+
+    details_match = re.search(r'<details\b[^>]*id="sse-console-details"[^>]*>', html)
+    assert details_match is not None
+    assert not re.search(r"\bopen\b", details_match.group(0))
+
+    assert 'role="tablist"' in html
+    assert html.count('role="tab"') == 5
+    assert html.count('role="tabpanel"') == 5
 
     assert "EventSource" in js and "textContent" in js and "/api/stream" in js
     assert len(css.strip()) > 0
@@ -83,7 +162,14 @@ def test_hidden_utility_rule_follows_all_display_declarations() -> None:
     assert not re.search(r"\bdisplay\s*:", trailing_css), (
         "Found `display:` declaration after `.hidden` rule in styles.css"
     )
-    assert ".stack-list" in css[: hidden_match.start()]
+    leading_css = css[: hidden_match.start()]
+    for required_cls in (".stack-list", ".agent-popover", ".tab-panel", ".decisions-md-view"):
+        assert required_cls in leading_css, f"Missing {required_cls} before .hidden in styles.css"
+    assert not re.search(r"#decisions-md-view\b", css), (
+        "Must not style #decisions-md-view by ID selector"
+    )
+    assert "@media (prefers-reduced-motion: no-preference)" in css
+    assert "body.motion-paused .rika-anim" in css
 
 
 def test_static_ui_served_over_authenticated_asgi(
@@ -129,19 +215,41 @@ def test_static_ui_served_over_authenticated_asgi(
 
 
 _NODE_MAKE_ELEMENT_JS = """
+function _nodeMatchesSelector(el, sel) {
+  if (!el || !sel) return false;
+  const s = String(sel).trim();
+  if (!s) return false;
+  if (s.startsWith(".")) {
+    return Boolean(el.classList && el.classList.contains(s.slice(1)));
+  }
+  if (s.startsWith("#")) {
+    return el.id === s.slice(1);
+  }
+  const attrMatch = s.match(/^\\[([A-Za-z0-9_-]+)(?:=["']?([^"'\\]]+)["']?)?\\]$/);
+  if (attrMatch) {
+    const val = typeof el.getAttribute === "function" ? el.getAttribute(attrMatch[1]) : null;
+    if (attrMatch[2] !== undefined) return val === attrMatch[2];
+    return val !== null;
+  }
+  return el.tagName === s.toUpperCase();
+}
+
 function makeElement(tag = "div") {
   const classes = new Set();
   const attributes = {};
+  let ownText = "";
   const el = {
     tagName: tag.toUpperCase(),
     id: "",
     type: "",
     title: "",
     htmlFor: "",
-    textContent: "",
+    placeholder: "",
     value: "",
     checked: false,
     disabled: false,
+    tabIndex: 0,
+    parentNode: null,
     dataset: {},
     childNodes: [],
     listeners: {},
@@ -177,8 +285,21 @@ function makeElement(tag = "div") {
       },
     },
     setAttribute(name, value) {
-      attributes[name] = String(value);
-      if (name === "id") this.id = String(value);
+      const strVal = String(value);
+      attributes[name] = strVal;
+      if (name === "id") this.id = strVal;
+      if (name.startsWith("data-")) {
+        const key = name.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        this.dataset[key] = strVal;
+      }
+    },
+    removeAttribute(name) {
+      delete attributes[name];
+      if (name === "id") this.id = "";
+      if (name.startsWith("data-")) {
+        const key = name.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
+        delete this.dataset[key];
+      }
     },
     getAttribute(name) {
       return Object.prototype.hasOwnProperty.call(attributes, name)
@@ -186,23 +307,90 @@ function makeElement(tag = "div") {
         : null;
     },
     appendChild(child) {
+      if (child && child.parentNode && typeof child.parentNode.removeChild === "function") {
+        child.parentNode.removeChild(child);
+      }
+      if (child) {
+        child.parentNode = this;
+      }
       this.childNodes.push(child);
       return child;
     },
     removeChild(child) {
       const idx = this.childNodes.indexOf(child);
-      if (idx >= 0) this.childNodes.splice(idx, 1);
+      if (idx >= 0) {
+        this.childNodes.splice(idx, 1);
+        if (child) child.parentNode = null;
+      }
       return child;
+    },
+    focus() {},
+    getBoundingClientRect() {
+      return { left: 0, right: 200, top: 0, bottom: 32, width: 200, height: 32 };
+    },
+    closest(sel) {
+      const parts = String(sel || "").split(",");
+      let cur = this;
+      while (cur) {
+        for (const part of parts) {
+          if (_nodeMatchesSelector(cur, part)) return cur;
+        }
+        cur = cur.parentNode || null;
+      }
+      return null;
+    },
+    contains(target) {
+      let cur = target || null;
+      while (cur) {
+        if (cur === this) return true;
+        cur = cur.parentNode || null;
+      }
+      return false;
     },
     addEventListener(type, fn) {
       (this.listeners[type] ||= []).push(fn);
     },
     dispatchEvent(type, ev = {}) {
-      for (const fn of this.listeners[type] || []) {
-        fn({ preventDefault() {}, ...ev });
+      let stopped = false;
+      const eventObj = {
+        preventDefault() {},
+        stopPropagation() {
+          stopped = true;
+        },
+        target: el,
+        ...ev,
+      };
+      let cur = el;
+      while (cur && !stopped) {
+        eventObj.currentTarget = cur;
+        const handlers = (cur.listeners[type] || []).slice();
+        for (const fn of handlers) {
+          fn(eventObj);
+        }
+        cur = stopped ? null : (cur.parentNode || null);
       }
+      if (!stopped && typeof docListeners !== "undefined") {
+        eventObj.currentTarget = null;
+        for (const fn of (docListeners[type] || []).slice()) {
+          fn(eventObj);
+        }
+      }
+      return eventObj;
     },
   };
+  Object.defineProperty(el, "textContent", {
+    get() {
+      if (this.childNodes.length === 0) return ownText;
+      return ownText + this.childNodes.map((ch) => (ch && ch.textContent) || "").join("");
+    },
+    set(val) {
+      ownText = val === null || val === undefined ? "" : String(val);
+      while (this.childNodes.length > 0) {
+        this.removeChild(this.childNodes[0]);
+      }
+    },
+    enumerable: true,
+  });
   Object.defineProperty(el, "className", {
     get() {
       return Array.from(classes).join(" ");
@@ -226,6 +414,38 @@ function makeElement(tag = "div") {
     },
   });
   return el;
+}
+
+function makeStudioTabsAndPanels(elements) {
+  const tabSpecs = [
+    ["artifacts", true],
+    ["bakeoff", false],
+    ["decisions", false],
+    ["history", false],
+    ["brief", false],
+  ];
+  const tabElements = [];
+  for (const [slug, isSelected] of tabSpecs) {
+    const tabId = "tab-" + slug;
+    const panelId = "panel-" + slug;
+    const tab = makeElement("button");
+    tab.id = tabId;
+    tab.setAttribute("role", "tab");
+    tab.setAttribute("aria-selected", isSelected ? "true" : "false");
+    tab.setAttribute("aria-controls", panelId);
+    tab.setAttribute("tabindex", isSelected ? "0" : "-1");
+    tab.tabIndex = isSelected ? 0 : -1;
+    elements[tabId] = tab;
+    tabElements.push(tab);
+
+    const panel = makeElement("div");
+    panel.id = panelId;
+    panel.setAttribute("role", "tabpanel");
+    panel.setAttribute("aria-labelledby", tabId);
+    panel.className = isSelected ? "tab-panel" : "tab-panel hidden";
+    elements[panelId] = panel;
+  }
+  return tabElements;
 }
 """
 
@@ -274,6 +494,10 @@ for (const id of [
   "manifest-view",
   "sse-stream-feed",
   "heartbeat-meta",
+  "motion-toggle-btn",
+  "model-cache-badge",
+  "cyber-dojo-stage",
+  "sse-console-details",
   "inspector-title",
   "inspector-output",
   "detect-models-btn",
@@ -290,9 +514,11 @@ for (const id of [
 ]) {
   elements[id] = makeElement();
 }
+const tabElements = makeStudioTabsAndPanels(elements);
 
 const docListeners = {};
 const document = {
+  body: makeElement("body"),
   getElementById(id) {
     if (!elements[id]) elements[id] = makeElement();
     return elements[id];
@@ -300,7 +526,13 @@ const document = {
   createElement(tag) {
     return makeElement(tag);
   },
-  querySelectorAll() {
+  createElementNS(ns, tag) {
+    return makeElement(tag);
+  },
+  querySelectorAll(selector) {
+    if (selector === '[role="tab"]') {
+      return tabElements;
+    }
     return [];
   },
   addEventListener(type, fn) {
@@ -353,6 +585,7 @@ const fetch = (url, opts) => {
 
 const context = {
   document,
+  window: { matchMedia: () => ({ matches: false, addEventListener() {} }), innerWidth: 1280 },
   EventSource: FakeEventSource,
   fetch,
   Date,
@@ -460,6 +693,10 @@ for (const id of [
   "events-list",
   "sse-stream-feed",
   "heartbeat-meta",
+  "motion-toggle-btn",
+  "model-cache-badge",
+  "cyber-dojo-stage",
+  "sse-console-details",
   "inspector-title",
   "inspector-output",
   "detect-models-btn",
@@ -477,6 +714,7 @@ for (const id of [
   elements[id] = makeElement();
 }
 elements["action-feedback"].className = "feedback-banner hidden";
+const tabElements = makeStudioTabsAndPanels(elements);
 
 const actionButtons = {};
 const actionButtonList = [];
@@ -490,6 +728,7 @@ for (const action of ["council", "critique", "retry", "lock", "bakeoff", "clean"
 
 const docListeners = {};
 const document = {
+  body: makeElement("body"),
   getElementById(id) {
     if (!elements[id]) elements[id] = makeElement();
     return elements[id];
@@ -497,9 +736,15 @@ const document = {
   createElement(tag) {
     return makeElement(tag);
   },
+  createElementNS(ns, tag) {
+    return makeElement(tag);
+  },
   querySelectorAll(selector) {
     if (selector === "button[data-action]") {
       return actionButtonList;
+    }
+    if (selector === '[role="tab"]') {
+      return tabElements;
     }
     return [];
   },
@@ -655,6 +900,7 @@ const fetch = (url, opts = {}) => {
 
 const context = {
   document,
+  window: { matchMedia: () => ({ matches: false, addEventListener() {} }), innerWidth: 1280 },
   EventSource: FakeEventSource,
   fetch,
   Date,
@@ -760,26 +1006,42 @@ function findFirstByClass(root, cls) {
   agyConfigureBtn.dispatchEvent("click");
   assert.strictEqual(agyConfigureBtn.textContent, "Close");
 
-  const agyEditor = findFirstByClass(agyLi, "agent-editor");
-  assert.strictEqual(agyEditor.classList.contains("hidden"), false);
+  const agyPopover = findFirstByClass(agyLi, "agent-popover");
+  assert.ok(agyPopover && agyPopover.classList.contains("hidden") === false);
 
-  const agyInputs = collectByTag(agyEditor, "input");
+  const agyInputs = collectByTag(agyPopover, "input");
   const enabledInput = agyInputs.find((i) => i.type === "checkbox");
-  const modelInput = agyInputs.find((i) => i.type === "text");
-  const effortSelect = collectByTag(agyEditor, "select")[0];
-  const datalistEl = collectByTag(agyEditor, "datalist")[0];
-  assert.ok(enabledInput && modelInput && effortSelect && datalistEl);
-  assert.strictEqual(modelInput.getAttribute("list"), datalistEl.id);
-  assert.strictEqual(datalistEl.children.length, 3);
+  const pickerTrigger = findFirstByClass(agyPopover, "model-picker-trigger");
+  const pickerDropdown = findFirstByClass(agyPopover, "model-picker-dropdown");
+  const pickerSearch = findFirstByClass(agyPopover, "model-picker-search");
+  const pickerOptions = findFirstByClass(agyPopover, "model-picker-options");
+  const effortSelect = collectByTag(agyPopover, "select")[0];
+  assert.ok(enabledInput && pickerTrigger && pickerDropdown && pickerSearch && pickerOptions && effortSelect);
+  assert.strictEqual(pickerDropdown.classList.contains("hidden"), true);
+  pickerTrigger.dispatchEvent("click");
+  assert.strictEqual(pickerDropdown.classList.contains("hidden"), false);
+
+  const optionBtns = collectByTag(pickerOptions, "button");
+  assert.deepStrictEqual(
+    optionBtns.map((b) => b.dataset.modelId),
+    ["", "gemini-2.5-pro", "gemini-3-pro", "gemini-2.5-flash"]
+  );
   assert.strictEqual(effortSelect.children.length, 7); // "" CLI default + 6 options
 
-  const datalistOpt0Before = datalistEl.children[0];
+  const gemini3Opt = optionBtns.find((b) => b.dataset.modelId === "gemini-3-pro");
+  assert.ok(gemini3Opt);
+  // Clicking option must call stopPropagation() before clearing/closing dropdown so outer popover stays open.
+  gemini3Opt.dispatchEvent("click");
+  assert.strictEqual(agyPopover.classList.contains("hidden"), false, "Option click closed outer popover");
+  assert.strictEqual(pickerDropdown.classList.contains("hidden"), true);
+
+  // Re-open dropdown and verify in-place option preservation across 1 Hz SSE snapshot.
+  pickerTrigger.dispatchEvent("click");
+  const pickerOpt0Before = collectByTag(pickerOptions, "button")[0];
   const effortOpt0Before = effortSelect.children[0];
 
   enabledInput.checked = false;
   enabledInput.dispatchEvent("change");
-  modelInput.value = "gemini-3-pro";
-  modelInput.dispatchEvent("input");
   effortSelect.value = "high";
   effortSelect.dispatchEvent("change");
 
@@ -789,34 +1051,40 @@ function findFirstByClass(root, cls) {
   latestEventSource.emit("snapshot", { data: JSON.stringify(sseState1) });
 
   assert.strictEqual(elements["agent-list"].children[0], agyLi, "1 Hz SSE rebuilt <li> instead of reconciling in place");
-  assert.strictEqual(agyEditor.classList.contains("hidden"), false, "Editor closed during SSE tick");
+  assert.strictEqual(agyPopover.classList.contains("hidden"), false, "Popover closed during SSE tick");
+  assert.strictEqual(pickerDropdown.classList.contains("hidden"), false, "Picker dropdown closed during SSE tick");
   assert.strictEqual(enabledInput.checked, false, "Enabled draft lost during SSE tick");
-  assert.strictEqual(modelInput.value, "gemini-3-pro", "Model draft lost during SSE tick");
+  assert.ok(pickerTrigger.textContent.includes("gemini-3-pro"), "Model draft lost during SSE tick");
   assert.strictEqual(effortSelect.value, "high", "Effort draft lost during SSE tick");
-  assert.strictEqual(datalistEl.children[0], datalistOpt0Before, "<datalist> options rebuilt despite unchanged key");
+  assert.strictEqual(collectByTag(pickerOptions, "button")[0], pickerOpt0Before, "Model picker options rebuilt despite unchanged key");
   assert.strictEqual(effortSelect.children[0], effortOpt0Before, "<select> options rebuilt despite unchanged key");
 
   assert.strictEqual(agyMeta.textContent, "model: CLI default (reported: gemini-2.5-pro) | turns: 1");
   const codexMeta = findFirstByClass(codexLi, "list-item-meta");
   assert.strictEqual(codexMeta.textContent, "model: gpt-5.3-codex (reported: gpt-5.2) | effort: medium | turns: 0");
 
-  // 3) Cancel clears draft and resets inputs; Save failure preserves draft; Save success closes editor.
-  const editorBtns = collectByTag(agyEditor, "button");
+  // 3) Cancel clears draft and resets inputs; Save failure preserves draft; Save success closes popover.
+  const editorBtns = collectByTag(agyPopover, "button");
   const saveBtn = editorBtns.find((b) => b.textContent === "Save");
   const cancelBtn = editorBtns.find((b) => b.textContent === "Cancel");
   assert.ok(saveBtn && cancelBtn);
 
   cancelBtn.dispatchEvent("click");
-  assert.strictEqual(agyEditor.classList.contains("hidden"), true);
+  assert.strictEqual(agyPopover.classList.contains("hidden"), true);
   assert.strictEqual(agyConfigureBtn.textContent, "Configure");
   assert.strictEqual(enabledInput.checked, true);
-  assert.strictEqual(modelInput.value, "");
+  assert.ok(pickerTrigger.textContent.includes("CLI default"));
   assert.strictEqual(effortSelect.value, "");
 
-  // Re-open, edit invalid draft, fail Save -> keep editor & draft open.
+  // Re-open, enter custom model via search + custom option, fail Save -> keep popover & draft open.
   agyConfigureBtn.dispatchEvent("click");
-  modelInput.value = "../bad";
-  modelInput.dispatchEvent("input");
+  pickerTrigger.dispatchEvent("click");
+  pickerSearch.value = "../bad";
+  pickerSearch.dispatchEvent("input");
+  const customBadOpt = collectByTag(pickerOptions, "button").find((b) => b.dataset.modelId === "../bad");
+  assert.ok(customBadOpt && customBadOpt.textContent.includes("Use custom model: ../bad"));
+  customBadOpt.dispatchEvent("click");
+
   nextAgentSaveResponse = {
     ok: false,
     status: 400,
@@ -825,13 +1093,17 @@ function findFirstByClass(root, cls) {
   saveBtn.dispatchEvent("click");
   await new Promise((r) => setTimeout(r, 10));
 
-  assert.strictEqual(agyEditor.classList.contains("hidden"), false, "Failed save must keep editor open");
-  assert.strictEqual(modelInput.value, "../bad", "Failed save must preserve draft");
+  assert.strictEqual(agyPopover.classList.contains("hidden"), false, "Failed save must keep popover open");
+  assert.ok(pickerTrigger.textContent.includes("../bad"), "Failed save must preserve draft");
   assert.ok(elements["action-feedback"].textContent.includes("Invalid model identifier"));
 
-  // Fix draft, succeed Save -> POST /api/agents/agy, close editor, refresh state.
-  modelInput.value = "gemini-3-pro";
-  modelInput.dispatchEvent("input");
+  // Fix draft, succeed Save -> POST /api/agents/agy, close popover, refresh state.
+  pickerTrigger.dispatchEvent("click");
+  pickerSearch.value = "";
+  pickerSearch.dispatchEvent("input");
+  const fixGeminiOpt = collectByTag(pickerOptions, "button").find((b) => b.dataset.modelId === "gemini-3-pro");
+  assert.ok(fixGeminiOpt);
+  fixGeminiOpt.dispatchEvent("click");
   effortSelect.value = "high";
   effortSelect.dispatchEvent("change");
   enabledInput.checked = true;
@@ -859,7 +1131,7 @@ function findFirstByClass(root, cls) {
   const saveCall = fetchCalls.find((c) => c.url === "/api/agents/agy" && c.body && c.body.model === "gemini-3-pro");
   assert.ok(saveCall);
   assert.deepStrictEqual(saveCall.body, { enabled: true, model: "gemini-3-pro", effort: "high" });
-  assert.strictEqual(agyEditor.classList.contains("hidden"), true);
+  assert.strictEqual(agyPopover.classList.contains("hidden"), true);
   assert.strictEqual(agyMeta.textContent, "model: gemini-3-pro | effort: high | turns: 1");
 
   // Phase/lease/quorum availability matrix via SSE snapshots.
@@ -987,6 +1259,10 @@ for (const id of [
   "events-list",
   "sse-stream-feed",
   "heartbeat-meta",
+  "motion-toggle-btn",
+  "model-cache-badge",
+  "cyber-dojo-stage",
+  "sse-console-details",
   "inspector-title",
   "inspector-output",
   "detect-models-btn",
@@ -1004,9 +1280,11 @@ for (const id of [
   elements[id] = makeElement();
 }
 elements["action-feedback"].className = "feedback-banner hidden";
+const tabElements = makeStudioTabsAndPanels(elements);
 
 const docListeners = {};
 const document = {
+  body: makeElement("body"),
   getElementById(id) {
     if (!elements[id]) elements[id] = makeElement();
     return elements[id];
@@ -1014,7 +1292,13 @@ const document = {
   createElement(tag) {
     return makeElement(tag);
   },
-  querySelectorAll() {
+  createElementNS(ns, tag) {
+    return makeElement(tag);
+  },
+  querySelectorAll(selector) {
+    if (selector === '[role="tab"]') {
+      return tabElements;
+    }
     return [];
   },
   addEventListener(type, fn) {
@@ -1123,6 +1407,7 @@ const fetch = (url, opts = {}) => {
 
 const context = {
   document,
+  window: { matchMedia: () => ({ matches: false, addEventListener() {} }), innerWidth: 1280 },
   EventSource: FakeEventSource,
   fetch,
   Date,
@@ -1188,42 +1473,46 @@ function findFirstByClass(root, cls) {
 
   assert.strictEqual(elements["action-feedback"].classList.contains("hidden"), true);
   assert.strictEqual(agyMeta.textContent, "model: CLI default (detected: gemini-2.5-pro) | turns: 1");
-  const datalistEl = collectByTag(agyLi, "datalist")[0];
-  assert.deepStrictEqual(
-    datalistEl.children.map((o) => o.value),
-    ["gemini-3-pro", "toString", "gemini-2.5-pro"]
-  );
 
-  // 2) Clicking Close clears openEditors and editorDrafts.
+  // 2) Clicking Close clears openEditors, editorDrafts, openPickers, and pickerQueries.
   const agyConfigureBtn = collectByTag(agyLi, "button")[0];
-  const agyEditor = findFirstByClass(agyLi, "agent-editor");
-  const agyInputs = collectByTag(agyEditor, "input");
+  const agyPopover = findFirstByClass(agyLi, "agent-popover");
+  const agyInputs = collectByTag(agyPopover, "input");
   const enabledInput = agyInputs.find((i) => i.type === "checkbox");
-  const modelInput = agyInputs.find((i) => i.type === "text");
-  const effortSelect = collectByTag(agyEditor, "select")[0];
+  const pickerTrigger = findFirstByClass(agyPopover, "model-picker-trigger");
+  const pickerDropdown = findFirstByClass(agyPopover, "model-picker-dropdown");
+  const pickerSearch = findFirstByClass(agyPopover, "model-picker-search");
+  const pickerOptions = findFirstByClass(agyPopover, "model-picker-options");
+  const effortSelect = collectByTag(agyPopover, "select")[0];
 
   agyConfigureBtn.dispatchEvent("click");
   assert.strictEqual(agyConfigureBtn.textContent, "Close");
-  assert.strictEqual(agyEditor.classList.contains("hidden"), false);
+  assert.strictEqual(agyPopover.classList.contains("hidden"), false);
+
+  pickerTrigger.dispatchEvent("click");
+  assert.strictEqual(pickerDropdown.classList.contains("hidden"), false);
+  assert.deepStrictEqual(
+    collectByTag(pickerOptions, "button").map((o) => o.dataset.modelId),
+    ["", "gemini-2.5-pro", "gemini-3-pro", "toString"]
+  );
 
   enabledInput.checked = false;
   enabledInput.dispatchEvent("change");
-  modelInput.value = "gemini-3-pro";
-  modelInput.dispatchEvent("input");
+  collectByTag(pickerOptions, "button").find((o) => o.dataset.modelId === "gemini-3-pro").dispatchEvent("click");
   effortSelect.value = "high";
   effortSelect.dispatchEvent("change");
 
   agyConfigureBtn.dispatchEvent("click"); // Click Close
   assert.strictEqual(agyConfigureBtn.textContent, "Configure");
-  assert.strictEqual(agyEditor.classList.contains("hidden"), true);
+  assert.strictEqual(agyPopover.classList.contains("hidden"), true);
   assert.strictEqual(enabledInput.checked, true);
-  assert.strictEqual(modelInput.value, "");
+  assert.ok(pickerTrigger.textContent.includes("CLI default"));
   assert.strictEqual(effortSelect.value, "");
 
   // Re-open to verify draft was cleared, not persisted.
   agyConfigureBtn.dispatchEvent("click");
   assert.strictEqual(enabledInput.checked, true);
-  assert.strictEqual(modelInput.value, "");
+  assert.ok(pickerTrigger.textContent.includes("CLI default"));
   assert.strictEqual(effortSelect.value, "");
 
   // 3) effortRebuilt === true mid-edit effort preservation (simulate browser <select> clearing .value when options are removed).
@@ -1243,8 +1532,10 @@ function findFirstByClass(root, cls) {
   assert.strictEqual(effortSelect.value, "high", "effortRebuilt lost mid-edit effort selection");
 
   // 4) Empty roster clears openEditors and editorDrafts so restoring agents starts closed with clean inputs.
-  modelInput.value = "stale-draft-model";
-  modelInput.dispatchEvent("input");
+  pickerTrigger.dispatchEvent("click");
+  pickerSearch.value = "stale-draft-model";
+  pickerSearch.dispatchEvent("input");
+  collectByTag(pickerOptions, "button").find((o) => o.dataset.modelId === "stale-draft-model").dispatchEvent("click");
   const emptyState = JSON.parse(JSON.stringify(currentState));
   emptyState.agents = [];
   latestEventSource.emit("snapshot", { data: JSON.stringify(emptyState) });
@@ -1253,20 +1544,21 @@ function findFirstByClass(root, cls) {
 
   latestEventSource.emit("snapshot", { data: JSON.stringify(currentState) });
   agyLi = elements["agent-list"].children[0];
-  const rebuiltEditor = findFirstByClass(agyLi, "agent-editor");
-  const rebuiltModelInput = collectByTag(rebuiltEditor, "input").find((i) => i.type === "text");
-  assert.strictEqual(rebuiltEditor.classList.contains("hidden"), true);
-  assert.strictEqual(rebuiltModelInput.value, "");
+  const rebuiltPopover = findFirstByClass(agyLi, "agent-popover");
+  const rebuiltTrigger = findFirstByClass(rebuiltPopover, "model-picker-trigger");
+  assert.strictEqual(rebuiltPopover.classList.contains("hidden"), true);
+  assert.ok(rebuiltTrigger.textContent.includes("CLI default"));
 
   // 5) savingAgents clears BEFORE fetchState() roster rebuild on save success so the rebuilt row stays interactive.
   const oldAgyLi = agyLi;
   const oldConfigureBtn = collectByTag(oldAgyLi, "button")[0];
-  const oldEditorBtns = collectByTag(rebuiltEditor, "button");
-  const oldSaveBtn = oldEditorBtns.find((b) => b.textContent === "Save");
+  const oldPopoverBtns = collectByTag(rebuiltPopover, "button");
+  const oldSaveBtn = oldPopoverBtns.find((b) => b.textContent === "Save");
 
   oldConfigureBtn.dispatchEvent("click");
-  rebuiltModelInput.value = "gemini-3-pro";
-  rebuiltModelInput.dispatchEvent("input");
+  rebuiltTrigger.dispatchEvent("click");
+  const rebuiltOptions = findFirstByClass(rebuiltPopover, "model-picker-options");
+  collectByTag(rebuiltOptions, "button").find((o) => o.dataset.modelId === "gemini-3-pro").dispatchEvent("click");
 
   agentPostHandler = async () => {
     // Mutate currentState to 3 agents so fetchState() forces full roster rebuild (canReconcile = false).
@@ -1293,11 +1585,11 @@ function findFirstByClass(root, cls) {
   const newAgyLi = elements["agent-list"].children[0];
   assert.notStrictEqual(newAgyLi, oldAgyLi);
   const newConfigureBtn = collectByTag(newAgyLi, "button")[0];
-  const newEditor = findFirstByClass(newAgyLi, "agent-editor");
-  const newEditorBtns = collectByTag(newEditor, "button");
-  const newSaveBtn = newEditorBtns.find((b) => b.textContent === "Save");
-  const newCancelBtn = newEditorBtns.find((b) => b.textContent === "Cancel");
-  assert.strictEqual(newEditor.classList.contains("hidden"), true);
+  const newPopover = findFirstByClass(newAgyLi, "agent-popover");
+  const newPopoverBtns = collectByTag(newPopover, "button");
+  const newSaveBtn = newPopoverBtns.find((b) => b.textContent === "Save");
+  const newCancelBtn = newPopoverBtns.find((b) => b.textContent === "Cancel");
+  assert.strictEqual(newPopover.classList.contains("hidden"), true);
   assert.strictEqual(newConfigureBtn.disabled, false);
   assert.strictEqual(newSaveBtn.disabled, false);
   assert.strictEqual(newSaveBtn.textContent, "Save");
@@ -1305,9 +1597,13 @@ function findFirstByClass(root, cls) {
 
   // 6) Concurrent SSE roster rebuild while Save is in-flight, followed by failed save -> finally re-syncs the LIVE row.
   newConfigureBtn.dispatchEvent("click");
-  const newModelInput = collectByTag(newEditor, "input").find((i) => i.type === "text");
-  newModelInput.value = "bad-concurrent-draft";
-  newModelInput.dispatchEvent("input");
+  const newTrigger = findFirstByClass(newPopover, "model-picker-trigger");
+  const newSearch = findFirstByClass(newPopover, "model-picker-search");
+  const newOptions = findFirstByClass(newPopover, "model-picker-options");
+  newTrigger.dispatchEvent("click");
+  newSearch.value = "bad-concurrent-draft";
+  newSearch.dispatchEvent("input");
+  collectByTag(newOptions, "button").find((o) => o.dataset.modelId === "bad-concurrent-draft").dispatchEvent("click");
 
   let resolveFailedSave;
   agentPostHandler = () =>
@@ -1328,13 +1624,13 @@ function findFirstByClass(root, cls) {
   const liveAgyLi = elements["agent-list"].children[0];
   assert.notStrictEqual(liveAgyLi, newAgyLi);
   const liveConfigureBtn = collectByTag(liveAgyLi, "button")[0];
-  const liveEditor = findFirstByClass(liveAgyLi, "agent-editor");
-  const liveEditorBtns = collectByTag(liveEditor, "button");
-  const liveSaveBtn = liveEditorBtns.find((b) => b.textContent === "Saving..." || b.textContent === "Save");
-  const liveCancelBtn = liveEditorBtns.find((b) => b.textContent === "Cancel");
-  const liveModelInput = collectByTag(liveEditor, "input").find((i) => i.type === "text");
-  assert.strictEqual(liveEditor.classList.contains("hidden"), false);
-  assert.strictEqual(liveModelInput.value, "bad-concurrent-draft");
+  const livePopover = findFirstByClass(liveAgyLi, "agent-popover");
+  const livePopoverBtns = collectByTag(livePopover, "button");
+  const liveSaveBtn = livePopoverBtns.find((b) => b.textContent === "Saving..." || b.textContent === "Save");
+  const liveCancelBtn = livePopoverBtns.find((b) => b.textContent === "Cancel");
+  const liveTrigger = findFirstByClass(livePopover, "model-picker-trigger");
+  assert.strictEqual(livePopover.classList.contains("hidden"), false);
+  assert.ok(liveTrigger.textContent.includes("bad-concurrent-draft"));
   assert.strictEqual(liveSaveBtn.disabled, true);
 
   resolveFailedSave({
@@ -1344,8 +1640,8 @@ function findFirstByClass(root, cls) {
   });
   await new Promise((r) => setTimeout(r, 15));
 
-  assert.strictEqual(liveEditor.classList.contains("hidden"), false);
-  assert.strictEqual(liveModelInput.value, "bad-concurrent-draft");
+  assert.strictEqual(livePopover.classList.contains("hidden"), false);
+  assert.ok(liveTrigger.textContent.includes("bad-concurrent-draft"));
   assert.strictEqual(liveConfigureBtn.disabled, false);
   assert.strictEqual(liveSaveBtn.disabled, false);
   assert.strictEqual(liveSaveBtn.textContent, "Save");
@@ -1358,4 +1654,584 @@ function findFirstByClass(root, cls) {
 });
 """
     _run_app_js_in_node(node_script)
+
+
+def test_app_js_cyber_dojo_popover_effort_guard_swr_and_stage_reconciliation() -> None:
+    node_script = """
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const elements = {};
+for (const id of [
+  "action-feedback",
+  "sse-badge",
+  "room-name-badge",
+  "room-phase",
+  "room-status",
+  "room-round",
+  "room-decisions-rev",
+  "room-quorum",
+  "agent-list",
+  "decisions-list",
+  "decisions-md-view",
+  "rounds-list",
+  "brief-content",
+  "artifacts-list",
+  "worktrees-list",
+  "events-list",
+  "sse-stream-feed",
+  "heartbeat-meta",
+  "motion-toggle-btn",
+  "model-cache-badge",
+  "cyber-dojo-stage",
+  "sse-console-details",
+  "inspector-title",
+  "inspector-output",
+  "detect-models-btn",
+  "refresh-state-btn",
+  "toggle-decisions-view-btn",
+  "clear-stream-btn",
+  "inspector-clear-btn",
+  "council-form",
+  "council-task",
+  "council-allow-partial",
+  "critique-form",
+  "retry-form",
+  "bakeoff-form",
+  "clean-form",
+  "lock-form",
+]) {
+  elements[id] = makeElement();
+}
+elements["action-feedback"].className = "feedback-banner hidden";
+elements["motion-toggle-btn"].textContent = "Pause Motion";
+const tabElements = makeStudioTabsAndPanels(elements);
+
+const actionButtons = {};
+const actionButtonList = [];
+for (const action of ["council", "critique", "retry", "lock", "bakeoff", "clean"]) {
+  const btn = makeElement("button");
+  btn.dataset.action = action;
+  btn.setAttribute("data-action", action);
+  actionButtons[action] = btn;
+  actionButtonList.push(btn);
+}
+
+const bodyEl = makeElement("body");
+const docListeners = {};
+const document = {
+  body: bodyEl,
+  getElementById(id) {
+    if (!elements[id]) elements[id] = makeElement();
+    return elements[id];
+  },
+  createElement(tag) {
+    return makeElement(tag);
+  },
+  createElementNS(ns, tag) {
+    return makeElement(tag);
+  },
+  querySelectorAll(selector) {
+    if (selector === "button[data-action]") {
+      return actionButtonList;
+    }
+    if (selector === '[role="tab"]') {
+      return tabElements;
+    }
+    return [];
+  },
+  addEventListener(type, fn) {
+    (docListeners[type] ||= []).push(fn);
+  },
+};
+
+let latestEventSource = null;
+function FakeEventSource(url) {
+  this.url = url;
+  this.listeners = {};
+  this.readyState = 1;
+  latestEventSource = this;
+}
+FakeEventSource.CLOSED = 2;
+FakeEventSource.prototype.addEventListener = function (type, fn) {
+  (this.listeners[type] ||= []).push(fn);
+};
+FakeEventSource.prototype.emit = function (type, ev) {
+  for (const fn of this.listeners[type] || []) {
+    fn(ev);
+  }
+};
+FakeEventSource.prototype.close = function () {
+  this.readyState = 2;
+};
+
+let currentState = {
+  room: { name: "dojo", phase: "INIT", status: "IDLE", current_round: 0, decisions_rev: 0 },
+  quorum: { min_quorum: 2, effective_quorum: 2 },
+  lease_active: false,
+  brief_md: "# Brief\\n\\n",
+  decisions_md: "",
+  decisions: [],
+  agents: [
+    {
+      name: "agy",
+      adapter: "agy",
+      enabled: true,
+      status: "READY",
+      turns: 0,
+      cooldown_until: null,
+      last_error: null,
+      configured_model: "gemini-4-neon-high",
+      configured_effort: null,
+      reported_model: null,
+      configurable: true,
+      effort_options: ["none", "low", "medium", "high", "xhigh", "max"],
+      is_running: false,
+      active_command: null,
+    },
+    {
+      name: "codex",
+      adapter: "codex",
+      enabled: true,
+      status: "READY",
+      turns: 0,
+      cooldown_until: null,
+      last_error: null,
+      configured_model: null,
+      configured_effort: null,
+      reported_model: null,
+      configurable: true,
+      effort_options: ["none", "minimal", "low", "medium", "high", "xhigh", "max"],
+      is_running: false,
+      active_command: null,
+    },
+  ],
+  rounds: [],
+  events: [],
+  artifacts: [],
+  worktrees: [],
+};
+
+const fetchCalls = [];
+let resolveSwr = null;
+let resolveManualRefresh = null;
+let resolveSaveAgent = null;
+const fetch = (url, opts = {}) => {
+  const body = opts.body ? JSON.parse(opts.body) : null;
+  fetchCalls.push({ url, method: opts.method || "GET", body });
+  if (url === "/api/state") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => JSON.parse(JSON.stringify(currentState)),
+    });
+  }
+  if (url === "/api/models/discover") {
+    if (body && body.cache_only) {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          cached: true,
+          stale: true,
+          discovered_at: null,
+          agents: {
+            agy: {
+              agent_name: "agy",
+              adapter: "agy",
+              available: true,
+              default_model: "gemini-4-neon",
+              models: [
+                { id: "gemini-4-neon", label: "Gemini 4 Neon", supported_efforts: ["low", "medium", "high", "xhigh"] },
+                { id: "gemini-4-carbon", label: "Gemini 4 Carbon", supported_efforts: ["low", "medium", "high"] },
+                { id: "gemini-pro-orchestrator", label: "Gemini Pro Orchestrator", supported_efforts: [] },
+                { id: "claude-sonnet-4", label: "Claude Sonnet 4", supported_efforts: ["low", "medium", "high"] },
+                { id: "gpt-5.3-codex", label: "GPT 5.3 Codex", supported_efforts: ["low", "medium", "high"] },
+                { id: "custom-open", label: "Custom Open", supported_efforts: null },
+              ],
+              detail: "",
+            },
+          },
+        }),
+      });
+    }
+    if (body && body.refresh === false) {
+      return new Promise((resolve) => {
+        resolveSwr = resolve;
+      });
+    }
+    if (body && body.refresh === true) {
+      return new Promise((resolve) => {
+        resolveManualRefresh = resolve;
+      });
+    }
+  }
+  if (url === "/api/council") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ status: "COMPLETED" }),
+    });
+  }
+  if (url.startsWith("/api/agents/")) {
+    return new Promise((resolve) => {
+      resolveSaveAgent = resolve;
+    });
+  }
+  return Promise.reject(new Error("Unexpected fetch: " + url));
+};
+
+const context = {
+  document,
+  window: { matchMedia: () => ({ matches: false, addEventListener() {} }), innerWidth: 1280 },
+  EventSource: FakeEventSource,
+  fetch,
+  Date,
+  JSON,
+  String,
+  Array,
+  Object,
+  Promise,
+  encodeURIComponent,
+};
+
+vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), context);
+
+function collectByTag(root, tag) {
+  const out = [];
+  if (root.tagName === tag.toUpperCase()) out.push(root);
+  for (const ch of root.childNodes || []) {
+    out.push(...collectByTag(ch, tag));
+  }
+  return out;
+}
+
+function collectByClass(root, cls) {
+  const out = [];
+  if (root.classList && root.classList.contains(cls)) out.push(root);
+  for (const ch of root.childNodes || []) {
+    out.push(...collectByClass(ch, cls));
+  }
+  return out;
+}
+
+function findFirstByClass(root, cls) {
+  return collectByClass(root, cls)[0] || null;
+}
+
+(async () => {
+  for (const fn of docListeners["DOMContentLoaded"] || []) fn();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // 1) Stale cache_only with discovered_at=null fires non-blocking SWR {refresh:false} while #detect-models-btn stays enabled.
+  assert.strictEqual(elements["brief-content"].textContent, "No brief loaded.");
+  assert.ok(elements["model-cache-badge"].textContent.toLowerCase().includes("stale"));
+  assert.strictEqual(elements["detect-models-btn"].disabled, false);
+  const swrCalls = fetchCalls.filter((c) => c.url === "/api/models/discover" && c.body && c.body.refresh === false);
+  assert.strictEqual(swrCalls.length, 1);
+
+  // Manual refresh during active SWR wins via monotonic discoverySeq even if SWR resolves afterwards!
+  elements["detect-models-btn"].dispatchEvent("click");
+  assert.strictEqual(elements["detect-models-btn"].disabled, true);
+  assert.ok(resolveManualRefresh && resolveSwr);
+
+  resolveManualRefresh({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      cached: false,
+      stale: false,
+      discovered_at: "2026-12-16T01:00:00Z",
+      agents: {
+        agy: {
+          agent_name: "agy",
+          adapter: "agy",
+          available: true,
+          default_model: "gemini-4-neon",
+          models: [
+            { id: "gemini-4-neon", label: "Gemini 4 Neon", supported_efforts: ["low", "medium", "high", "xhigh"] },
+            { id: "gemini-4-carbon", label: "Gemini 4 Carbon", supported_efforts: ["low", "medium", "high"] },
+            { id: "gemini-pro-orchestrator", label: "Gemini Pro Orchestrator", supported_efforts: [] },
+            { id: "claude-sonnet-4", label: "Claude Sonnet 4", supported_efforts: ["low", "medium", "high"] },
+            { id: "gpt-5.3-codex", label: "GPT 5.3 Codex", supported_efforts: ["low", "medium", "high"] },
+            { id: "custom-open", label: "Custom Open", supported_efforts: null },
+          ],
+          detail: "",
+        },
+      },
+    }),
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(elements["detect-models-btn"].disabled, false);
+
+  resolveSwr({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      cached: true,
+      stale: false,
+      discovered_at: "2026-12-15T00:00:00Z",
+      agents: {
+        agy: {
+          agent_name: "agy",
+          adapter: "agy",
+          available: true,
+          default_model: "stale-swr-model",
+          models: [{ id: "stale-swr-model", label: "Stale SWR" }],
+          detail: "",
+        },
+      },
+    }),
+  });
+  await new Promise((r) => setTimeout(r, 15));
+
+  // Verify live discovery result was NOT overwritten by late SWR!
+  let agyLi = elements["agent-list"].children[0];
+  let agyPopover = findFirstByClass(agyLi, "agent-popover");
+  let pickerOptions = findFirstByClass(agyPopover, "model-picker-options");
+  const optionIds = collectByTag(pickerOptions, "button").map((b) => b.dataset.modelId);
+  assert.ok(optionIds.includes("gemini-4-neon") && !optionIds.includes("stale-swr-model"));
+
+  // 2) Legacy suffixed agy normalization + Searchable Grouped Picker ordering + Per-model Effort Guard.
+  const agyConfigureBtn = collectByTag(agyLi, "button")[0];
+  let triggerFocused = 0;
+  let configureFocused = 0;
+  agyConfigureBtn.focus = () => { configureFocused += 1; };
+  // Simulate near right viewport edge to verify .popover-align-end toggling.
+  agyLi.getBoundingClientRect = () => ({ left: 1080, right: 1260, top: 0, bottom: 32, width: 180, height: 32 });
+  agyConfigureBtn.dispatchEvent("click");
+  assert.strictEqual(agyPopover.classList.contains("hidden"), false);
+  assert.strictEqual(agyPopover.classList.contains("popover-align-end"), true);
+
+  const pickerTrigger = findFirstByClass(agyPopover, "model-picker-trigger");
+  pickerTrigger.focus = () => { triggerFocused += 1; };
+  const pickerDropdown = findFirstByClass(agyPopover, "model-picker-dropdown");
+  const pickerSearch = findFirstByClass(agyPopover, "model-picker-search");
+  const effortSelect = collectByTag(agyPopover, "select")[0];
+
+  // Legacy "gemini-4-neon-high" normalized to ("gemini-4-neon", "high")!
+  assert.ok(pickerTrigger.textContent.includes("gemini-4-neon"));
+  assert.strictEqual(effortSelect.value, "high");
+  assert.strictEqual(effortSelect.disabled, false);
+
+  // Verify grouped ordering: Default > Orchestrator > Claude > Gemini > Codex > Other (and gemini-pro-orchestrator under Orchestrator!)
+  pickerTrigger.dispatchEvent("click");
+  const groupLabels = collectByClass(pickerOptions, "model-picker-group-label").map((el) => el.textContent);
+  assert.deepStrictEqual(groupLabels, ["Default", "Orchestrator", "Claude", "Gemini", "Codex", "Other"]);
+  const orchGroup = collectByClass(pickerOptions, "model-picker-group").find(
+    (g) => findFirstByClass(g, "model-picker-group-label").textContent === "Orchestrator"
+  );
+  const orchBtns = collectByTag(orchGroup, "button");
+  assert.deepStrictEqual(orchBtns.map((b) => b.dataset.modelId), ["gemini-pro-orchestrator"]);
+  assert.ok(orchBtns[0].textContent.includes("auto only"));
+  const geminiGroup = collectByClass(pickerOptions, "model-picker-group").find(
+    (g) => findFirstByClass(g, "model-picker-group-label").textContent === "Gemini"
+  );
+  const geminiBtns = collectByTag(geminiGroup, "button");
+  assert.ok(!geminiBtns.some((b) => b.dataset.modelId === "gemini-pro-orchestrator"));
+  assert.ok(geminiBtns.find((b) => b.dataset.modelId === "gemini-4-carbon").textContent.includes("effort ok"));
+
+  // Switch to xhigh on gemini-4-neon, then choose gemini-4-carbon (lacks xhigh) -> clears effortSelect.value while keeping enabled!
+  effortSelect.value = "xhigh";
+  effortSelect.dispatchEvent("change");
+  collectByTag(pickerOptions, "button").find((b) => b.dataset.modelId === "gemini-4-carbon").dispatchEvent("click");
+  assert.strictEqual(agyPopover.classList.contains("hidden"), false, "Option selection closed outer popover");
+  assert.strictEqual(effortSelect.value, "");
+  assert.strictEqual(effortSelect.disabled, false);
+
+  // Choose gemini-pro-orchestrator (supported_efforts: []) -> clears effort and disables select with "CLI auto only"!
+  effortSelect.value = "high";
+  effortSelect.dispatchEvent("change");
+  pickerTrigger.dispatchEvent("click");
+  collectByTag(pickerOptions, "button").find((b) => b.dataset.modelId === "gemini-pro-orchestrator").dispatchEvent("click");
+  assert.strictEqual(effortSelect.value, "");
+  assert.strictEqual(effortSelect.disabled, true);
+  assert.strictEqual(effortSelect.children[0].textContent, "CLI auto only");
+
+  // 3) Escape layered dismissal + focus restore + outside-click guard during savingAgents[name].
+  pickerTrigger.dispatchEvent("click");
+  assert.strictEqual(pickerDropdown.classList.contains("hidden"), false);
+  pickerSearch.value = "my-custom-model";
+  pickerSearch.dispatchEvent("input");
+  const customOption = collectByTag(pickerOptions, "button").find((b) => b.dataset.modelId === "my-custom-model");
+  assert.ok(customOption && customOption.textContent.includes("Use custom model: my-custom-model"));
+  const beforeEscTriggerFocus = triggerFocused;
+  for (const fn of docListeners["keydown"] || []) fn({ key: "Escape", preventDefault() {} });
+  assert.strictEqual(pickerDropdown.classList.contains("hidden"), true);
+  assert.strictEqual(agyPopover.classList.contains("hidden"), false);
+  assert.strictEqual(triggerFocused, beforeEscTriggerFocus + 1);
+
+  const beforeEscConfigureFocus = configureFocused;
+  for (const fn of docListeners["keydown"] || []) fn({ key: "Escape", preventDefault() {} });
+  assert.strictEqual(agyPopover.classList.contains("hidden"), true);
+  assert.strictEqual(configureFocused, beforeEscConfigureFocus + 1);
+
+  // Re-open, click Save (in-flight), outside-click must be ignored while savingAgents.agy === true!
+  agyConfigureBtn.dispatchEvent("click");
+  const saveBtn = collectByTag(agyPopover, "button").find((b) => b.textContent === "Save");
+  saveBtn.dispatchEvent("click");
+  elements["room-phase"].dispatchEvent("click");
+  assert.strictEqual(agyPopover.classList.contains("hidden"), false, "Outside click closed popover while saving");
+  resolveSaveAgent({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      agent_name: "agy",
+      adapter: "agy",
+      enabled: true,
+      configured_model: "gemini-4-neon",
+      configured_effort: "high",
+      session_archived: false,
+    }),
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(agyPopover.classList.contains("hidden"), true);
+
+  // Re-open and outside-click while NOT saving closes popover cleanly.
+  agyConfigureBtn.dispatchEvent("click");
+  assert.strictEqual(agyPopover.classList.contains("hidden"), false);
+  elements["room-phase"].dispatchEvent("click");
+  assert.strictEqual(agyPopover.classList.contains("hidden"), true);
+
+  // 4) Placeholder BRIEF.md guard awaits fetchState() re-check and blocks empty submit until non-placeholder.
+  elements["council-task"].value = "";
+  elements["council-form"].dispatchEvent("submit");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(fetchCalls.filter((c) => c.url === "/api/council").length, 0);
+  assert.strictEqual(elements["action-feedback"].classList.contains("hidden"), false);
+
+  currentState = JSON.parse(JSON.stringify(currentState));
+  currentState.brief_md = "# Task\\n\\nImplement Cyber-Dojo studio.";
+  elements["council-form"].dispatchEvent("submit");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(fetchCalls.filter((c) => c.url === "/api/council").length, 1);
+
+  // 5) Replay-safe SSE stage telemetry + is_running-aware 1 Hz snapshot settling.
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "agy",
+      kind: "tool",
+      text: "write_file",
+      timestamp: "2026-12-16T00:00:00Z",
+      activity: "coding",
+      detail: "old replay line",
+      sub_activity: "edit",
+      replay: true,
+    }),
+  });
+  let agyStageCard = collectByClass(elements["cyber-dojo-stage"], "cyber-card").find((c) => c.dataset.agent === "agy");
+  assert.ok(agyStageCard);
+  assert.strictEqual(agyStageCard.classList.contains("state-idle"), true, "Replay line animated idle stage card");
+
+  // Start running + live stream -> coding; 1 Hz snapshot while is_running=true preserves coding.
+  const runningSnap = JSON.parse(JSON.stringify(currentState));
+  runningSnap.agents[0].is_running = true;
+  runningSnap.room.status = "RUNNING";
+  latestEventSource.emit("snapshot", { data: JSON.stringify(runningSnap) });
+
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "agy",
+      kind: "tool",
+      text: "write_file",
+      timestamp: "2026-12-16T00:00:02Z",
+      activity: "coding",
+      detail: "write_file",
+      sub_activity: "edit",
+      replay: false,
+    }),
+  });
+  agyStageCard = collectByClass(elements["cyber-dojo-stage"], "cyber-card").find((c) => c.dataset.agent === "agy");
+  assert.strictEqual(agyStageCard.classList.contains("state-coding"), true);
+  assert.strictEqual(findFirstByClass(agyStageCard, "stage-activity-ticker").textContent, "write_file");
+  assert.strictEqual(findFirstByClass(agyStageCard, "stage-sub-badge").textContent, "edit");
+
+  latestEventSource.emit("snapshot", { data: JSON.stringify(runningSnap) });
+  assert.strictEqual(agyStageCard.classList.contains("state-coding"), true, "1 Hz snapshot downgraded active coding");
+
+  // Emit retrying while running, then stop -> settles deterministically to idle (no lingering retrying!).
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "agy",
+      kind: "status",
+      text: "retry",
+      timestamp: "2026-12-16T00:00:03Z",
+      activity: "retrying",
+      detail: "Retrying...",
+      replay: false,
+    }),
+  });
+  const stoppedSnap = JSON.parse(JSON.stringify(currentState));
+  stoppedSnap.agents[0].is_running = false;
+  stoppedSnap.room.status = "IDLE";
+  latestEventSource.emit("snapshot", { data: JSON.stringify(stoppedSnap) });
+  agyStageCard = collectByClass(elements["cyber-dojo-stage"], "cyber-card").find((c) => c.dataset.agent === "agy");
+  assert.strictEqual(agyStageCard.classList.contains("state-idle"), true);
+
+  // RATE_LIMITED settles to cooldown, ERROR settles to error, completed coding settles to done.
+  const cooldownSnap = JSON.parse(JSON.stringify(stoppedSnap));
+  cooldownSnap.agents[0].status = "RATE_LIMITED";
+  latestEventSource.emit("snapshot", { data: JSON.stringify(cooldownSnap) });
+  assert.strictEqual(agyStageCard.classList.contains("state-cooldown"), true);
+
+  const errorSnap = JSON.parse(JSON.stringify(stoppedSnap));
+  errorSnap.agents[0].status = "ERROR";
+  errorSnap.agents[0].last_error = "Auth failed";
+  latestEventSource.emit("snapshot", { data: JSON.stringify(errorSnap) });
+  assert.strictEqual(agyStageCard.classList.contains("state-error"), true);
+
+  latestEventSource.emit("snapshot", { data: JSON.stringify(runningSnap) });
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "agy",
+      kind: "tool",
+      text: "write_file",
+      timestamp: "2026-12-16T00:00:05Z",
+      activity: "coding",
+      detail: "write_file",
+      replay: false,
+    }),
+  });
+  latestEventSource.emit("snapshot", { data: JSON.stringify(stoppedSnap) });
+  assert.strictEqual(agyStageCard.classList.contains("state-done"), true);
+
+  // 6) Motion toggle button (no aria-pressed) + ARIA tabs preserving Inspector.
+  const motionBtn = elements["motion-toggle-btn"];
+  assert.strictEqual(motionBtn.getAttribute("aria-pressed"), null);
+  motionBtn.dispatchEvent("click");
+  assert.strictEqual(bodyEl.classList.contains("motion-paused"), true);
+  assert.strictEqual(motionBtn.textContent, "Play Motion");
+  assert.strictEqual(motionBtn.getAttribute("aria-pressed"), null);
+  motionBtn.dispatchEvent("click");
+  assert.strictEqual(bodyEl.classList.contains("motion-paused"), false);
+  assert.strictEqual(motionBtn.textContent, "Pause Motion");
+
+  elements["inspector-title"].textContent = "Artifact: r1_agy.md";
+  elements["inspector-output"].textContent = "Persistent inspector text";
+  elements["tab-decisions"].dispatchEvent("click");
+  assert.strictEqual(elements["tab-decisions"].getAttribute("aria-selected"), "true");
+  assert.strictEqual(elements["panel-decisions"].classList.contains("hidden"), false);
+  assert.strictEqual(elements["panel-artifacts"].classList.contains("hidden"), true);
+  assert.strictEqual(elements["inspector-title"].textContent, "Artifact: r1_agy.md");
+  assert.strictEqual(elements["inspector-output"].textContent, "Persistent inspector text");
+
+  elements["tab-decisions"].dispatchEvent("keydown", { key: "ArrowRight" });
+  assert.strictEqual(elements["tab-history"].getAttribute("aria-selected"), "true");
+  assert.strictEqual(elements["panel-history"].classList.contains("hidden"), false);
+  elements["tab-history"].dispatchEvent("keydown", { key: "Home" });
+  assert.strictEqual(elements["tab-artifacts"].getAttribute("aria-selected"), "true");
+  elements["tab-artifacts"].dispatchEvent("keydown", { key: "End" });
+  assert.strictEqual(elements["tab-brief"].getAttribute("aria-selected"), "true");
+  assert.strictEqual(elements["panel-brief"].classList.contains("hidden"), false);
+  assert.strictEqual(elements["inspector-output"].textContent, "Persistent inspector text");
+
+  console.log("PASS");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    _run_app_js_in_node(node_script)
+
 

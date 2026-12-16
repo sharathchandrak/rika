@@ -13,9 +13,39 @@
         <h1 class="topbar-title">Rika Domain</h1>
         <span id="room-name-badge" class="badge badge-neutral">default</span>
       </div>
+
+      <section class="domain-strip" aria-label="Domain State">
+        <h2 class="domain-strip-title">Domain State</h2>
+        <dl class="domain-kv">
+          <div class="domain-kv-item">
+            <dt>Phase</dt>
+            <dd id="room-phase">-</dd>
+          </div>
+          <div class="domain-kv-item">
+            <dt>Status</dt>
+            <dd id="room-status">-</dd>
+          </div>
+          <div class="domain-kv-item">
+            <dt>Round</dt>
+            <dd id="room-round">0</dd>
+          </div>
+          <div class="domain-kv-item">
+            <dt>Rev</dt>
+            <dd id="room-decisions-rev">0</dd>
+          </div>
+          <div class="domain-kv-item">
+            <dt>Quorum</dt>
+            <dd id="room-quorum">0 / 0</dd>
+          </div>
+        </dl>
+      </section>
+
       <div class="topbar-meta">
         <span id="sse-badge" class="badge badge-warn">SSE: Connecting</span>
         <span id="heartbeat-meta" class="meta-text">No heartbeat yet</span>
+        <button id="motion-toggle-btn" type="button" class="btn btn-secondary">
+          Pause Motion
+        </button>
         <button id="refresh-state-btn" type="button" class="btn btn-secondary">
           Refresh
         </button>
@@ -29,28 +59,14 @@
       aria-live="polite"
     ></div>
 
-    <main class="workspace-grid">
-      <!-- Left Column: Domain status, Agent roster, Phase actions, Lock form -->
-      <section class="column col-left" aria-label="Domain Controls and Agents">
-        <article class="card">
-          <h2 class="card-title">Domain State</h2>
-          <dl class="kv-grid">
-            <dt>Phase</dt>
-            <dd id="room-phase">-</dd>
-            <dt>Status</dt>
-            <dd id="room-status">-</dd>
-            <dt>Round</dt>
-            <dd id="room-round">0</dd>
-            <dt>Decisions Rev</dt>
-            <dd id="room-decisions-rev">0</dd>
-            <dt>Quorum</dt>
-            <dd id="room-quorum">0 / 0</dd>
-          </dl>
-        </article>
-
-        <article class="card">
-          <div class="card-header-row">
-            <h2 class="card-title">Agent Roster</h2>
+    <main class="studio-shell">
+      <section class="card roster-strip-card" aria-labelledby="roster-heading">
+        <div class="card-header-row">
+          <h2 id="roster-heading" class="card-title">Agent Roster</h2>
+          <div class="roster-controls">
+            <span id="model-cache-badge" class="badge badge-neutral">
+              Cache: idle
+            </span>
             <button
               id="detect-models-btn"
               type="button"
@@ -59,44 +75,50 @@
               Detect Models
             </button>
           </div>
-          <ul id="agent-list" class="stack-list"></ul>
-        </article>
+        </div>
+        <ul id="agent-list" class="stack-list agent-pill-strip"></ul>
+      </section>
 
-        <article class="card">
-          <h2 class="card-title">Phase Actions</h2>
+      <section class="card command-strip-card" aria-labelledby="composer-heading">
+        <div class="card-header-row">
+          <h2 id="composer-heading" class="card-title">
+            Task Composer &amp; Phase Controls
+          </h2>
+        </div>
 
-          <form id="council-form" class="action-block">
+        <div class="command-strip-grid">
+          <form id="council-form" class="command-card command-card-council">
             <div class="action-header">
               <span class="action-label">Council</span>
               <button
                 type="submit"
-                class="btn btn-primary"
+                class="btn btn-primary btn-small"
                 data-action="council"
               >
                 Run Council
               </button>
             </div>
-            <label class="field-label" for="council-task">
-              Task (optional)
-            </label>
-            <input
-              id="council-task"
-              type="text"
-              class="input-text"
-              placeholder="Optional task prompt override"
-            />
-            <label class="checkbox-row">
-              <input id="council-allow-partial" type="checkbox" />
-              <span>--allow-partial</span>
-            </label>
+            <label class="field-label" for="council-task">Task prompt</label>
+            <div class="command-inline-row">
+              <input
+                id="council-task"
+                type="text"
+                class="input-text"
+                placeholder="Enter task prompt (required if BRIEF.md is empty)"
+              />
+              <label class="checkbox-row">
+                <input id="council-allow-partial" type="checkbox" />
+                <span>--allow-partial</span>
+              </label>
+            </div>
           </form>
 
-          <form id="critique-form" class="action-block">
+          <form id="critique-form" class="command-card">
             <div class="action-header">
               <span class="action-label">Critique</span>
               <button
                 type="submit"
-                class="btn btn-primary"
+                class="btn btn-primary btn-small"
                 data-action="critique"
               >
                 Run Critique
@@ -114,12 +136,12 @@
             </div>
           </form>
 
-          <form id="retry-form" class="action-block">
+          <form id="retry-form" class="command-card">
             <div class="action-header">
               <span class="action-label">Retry</span>
               <button
                 type="submit"
-                class="btn btn-secondary"
+                class="btn btn-secondary btn-small"
                 data-action="retry"
               >
                 Retry Round
@@ -131,38 +153,38 @@
             </label>
           </form>
 
-          <form id="bakeoff-form" class="action-block">
+          <form id="bakeoff-form" class="command-card command-card-bakeoff">
             <div class="action-header">
               <span class="action-label">Bake-Off</span>
               <button
                 type="submit"
-                class="btn btn-primary"
+                class="btn btn-primary btn-small"
                 data-action="bakeoff"
               >
                 Run Bakeoff
               </button>
             </div>
-            <label class="field-label" for="bakeoff-spec">
-              Spec (optional)
-            </label>
-            <input
-              id="bakeoff-spec"
-              type="text"
-              class="input-text"
-              placeholder="Optional implementation spec"
-            />
-            <label class="checkbox-row">
-              <input id="bakeoff-allow-dirty" type="checkbox" />
-              <span>--allow-dirty</span>
-            </label>
+            <label class="field-label" for="bakeoff-spec">Spec (optional)</label>
+            <div class="command-inline-row">
+              <input
+                id="bakeoff-spec"
+                type="text"
+                class="input-text"
+                placeholder="Optional implementation spec"
+              />
+              <label class="checkbox-row">
+                <input id="bakeoff-allow-dirty" type="checkbox" />
+                <span>--allow-dirty</span>
+              </label>
+            </div>
           </form>
 
-          <form id="clean-form" class="action-block">
+          <form id="clean-form" class="command-card">
             <div class="action-header">
               <span class="action-label">Cleanup</span>
               <button
                 type="submit"
-                class="btn btn-danger"
+                class="btn btn-danger btn-small"
                 data-action="clean"
               >
                 Clean Worktrees
@@ -173,110 +195,207 @@
               <span>--all</span>
             </label>
           </form>
-        </article>
-
-        <article class="card">
-          <h2 class="card-title">Lock Decision</h2>
-          <form id="lock-form" class="lock-form">
-            <label class="field-label" for="lock-title">Title</label>
-            <input
-              id="lock-title"
-              type="text"
-              class="input-text"
-              placeholder="Short decision title"
-              required
-            />
-            <label class="field-label" for="lock-body">Body</label>
-            <textarea
-              id="lock-body"
-              class="input-textarea"
-              rows="4"
-              placeholder="Decision rationale and scope"
-              required
-            ></textarea>
-            <label class="field-label" for="lock-supersedes">
-              Supersedes (optional, e.g. D-1 or 1)
-            </label>
-            <input
-              id="lock-supersedes"
-              type="text"
-              class="input-text"
-              placeholder="D-1"
-            />
-            <button
-              id="lock-submit-btn"
-              type="submit"
-              class="btn btn-primary"
-              data-action="lock"
-            >
-              Lock Decision
-            </button>
-          </form>
-        </article>
+        </div>
       </section>
 
-      <!-- Center Column: Task Brief, Locked Decisions, Live SSE Stream & Events -->
-      <section class="column col-center" aria-label="Blackboard and Live Stream">
-        <article class="card">
-          <h2 class="card-title">Task Brief</h2>
-          <pre id="brief-content" class="code-block">No brief loaded.</pre>
-        </article>
+      <section class="card stage-card-shell" aria-labelledby="stage-heading">
+        <div class="card-header-row">
+          <h2 id="stage-heading" class="card-title">Cyber-Dojo Stage</h2>
+        </div>
+        <section
+          id="cyber-dojo-stage"
+          class="cyber-dojo-stage"
+          aria-label="Agent Activity Stage"
+        ></section>
 
-        <article class="card">
-          <div class="card-header-row">
-            <h2 class="card-title">Locked Decisions</h2>
-            <button
-              id="toggle-decisions-view-btn"
-              type="button"
-              class="btn btn-small btn-secondary"
-            >
-              Show Markdown
-            </button>
+        <details id="sse-console-details" class="sse-console-details">
+          <summary class="sse-console-summary">Raw SSE Stream Console</summary>
+          <div class="sse-console-body">
+            <div class="sse-console-toolbar">
+              <button
+                id="clear-stream-btn"
+                type="button"
+                class="btn btn-small btn-secondary"
+              >
+                Clear
+              </button>
+            </div>
+            <div id="sse-stream-feed" class="stream-feed"></div>
           </div>
-          <ul id="decisions-list" class="stack-list"></ul>
-          <pre id="decisions-md-view" class="code-block hidden"></pre>
-        </article>
-
-        <article class="card">
-          <div class="card-header-row">
-            <h2 class="card-title">Live SSE Stream</h2>
-            <button
-              id="clear-stream-btn"
-              type="button"
-              class="btn btn-small btn-secondary"
-            >
-              Clear
-            </button>
-          </div>
-          <div id="sse-stream-feed" class="stream-feed"></div>
-        </article>
-
-        <article class="card">
-          <h2 class="card-title">Rounds &amp; Event History</h2>
-          <div class="sub-section">
-            <h3 class="sub-title">Rounds</h3>
-            <ul id="rounds-list" class="stack-list"></ul>
-          </div>
-          <div class="sub-section">
-            <h3 class="sub-title">Recent Events</h3>
-            <ul id="events-list" class="stack-list"></ul>
-          </div>
-        </article>
+        </details>
       </section>
 
-      <!-- Right Column: Artifact & Worktree Diff Inspector -->
-      <section class="column col-right" aria-label="Artifact and Diff Inspector">
-        <article class="card">
-          <h2 class="card-title">Artifacts</h2>
-          <ul id="artifacts-list" class="stack-list"></ul>
-        </article>
+      <section class="workspace-split" aria-label="Workspace and Inspector">
+        <div class="card workspace-tabs-pane">
+          <div class="tablist" role="tablist" aria-label="Domain Workspace">
+            <button
+              id="tab-artifacts"
+              type="button"
+              class="tab-btn"
+              role="tab"
+              aria-selected="true"
+              aria-controls="panel-artifacts"
+              tabindex="0"
+            >
+              Artifacts
+            </button>
+            <button
+              id="tab-bakeoff"
+              type="button"
+              class="tab-btn"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-bakeoff"
+              tabindex="-1"
+            >
+              Bake-Off
+            </button>
+            <button
+              id="tab-decisions"
+              type="button"
+              class="tab-btn"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-decisions"
+              tabindex="-1"
+            >
+              Decisions
+            </button>
+            <button
+              id="tab-history"
+              type="button"
+              class="tab-btn"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-history"
+              tabindex="-1"
+            >
+              History
+            </button>
+            <button
+              id="tab-brief"
+              type="button"
+              class="tab-btn"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-brief"
+              tabindex="-1"
+            >
+              Brief
+            </button>
+          </div>
 
-        <article class="card">
-          <h2 class="card-title">Bake-Off Worktrees</h2>
-          <ul id="worktrees-list" class="stack-list"></ul>
-        </article>
+          <div
+            id="panel-artifacts"
+            class="tab-panel"
+            role="tabpanel"
+            aria-labelledby="tab-artifacts"
+            tabindex="0"
+          >
+            <h3 class="panel-heading">Artifacts</h3>
+            <ul id="artifacts-list" class="stack-list"></ul>
+          </div>
 
-        <article class="card inspector-card">
+          <div
+            id="panel-bakeoff"
+            class="tab-panel hidden"
+            role="tabpanel"
+            aria-labelledby="tab-bakeoff"
+          >
+            <h3 class="panel-heading">Bake-Off Worktrees</h3>
+            <ul id="worktrees-list" class="stack-list"></ul>
+          </div>
+
+          <div
+            id="panel-decisions"
+            class="tab-panel hidden"
+            role="tabpanel"
+            aria-labelledby="tab-decisions"
+          >
+            <div class="card-header-row">
+              <h3 class="panel-heading">Locked Decisions</h3>
+              <button
+                id="toggle-decisions-view-btn"
+                type="button"
+                class="btn btn-small btn-secondary"
+              >
+                Show Markdown
+              </button>
+            </div>
+            <ul id="decisions-list" class="stack-list"></ul>
+            <pre
+              id="decisions-md-view"
+              class="code-block decisions-md-view hidden"
+            ></pre>
+            <div class="sub-section lock-section">
+              <h4 class="sub-title">Lock Decision</h4>
+              <form id="lock-form" class="lock-form">
+                <label class="field-label" for="lock-title">Title</label>
+                <input
+                  id="lock-title"
+                  type="text"
+                  class="input-text"
+                  placeholder="Short decision title"
+                  required
+                />
+                <label class="field-label" for="lock-body">Body</label>
+                <textarea
+                  id="lock-body"
+                  class="input-textarea"
+                  rows="3"
+                  placeholder="Decision rationale and scope"
+                  required
+                ></textarea>
+                <label class="field-label" for="lock-supersedes">
+                  Supersedes (optional, e.g. D-1 or 1)
+                </label>
+                <input
+                  id="lock-supersedes"
+                  type="text"
+                  class="input-text"
+                  placeholder="D-1"
+                />
+                <button
+                  id="lock-submit-btn"
+                  type="submit"
+                  class="btn btn-primary"
+                  data-action="lock"
+                >
+                  Lock Decision
+                </button>
+              </form>
+            </div>
+          </div>
+
+          <div
+            id="panel-history"
+            class="tab-panel hidden"
+            role="tabpanel"
+            aria-labelledby="tab-history"
+          >
+            <h3 class="panel-heading">Rounds &amp; Event History</h3>
+            <div class="sub-section">
+              <h4 class="sub-title">Rounds</h4>
+              <ul id="rounds-list" class="stack-list"></ul>
+            </div>
+            <div class="sub-section">
+              <h4 class="sub-title">Recent Events</h4>
+              <ul id="events-list" class="stack-list"></ul>
+            </div>
+          </div>
+
+          <div
+            id="panel-brief"
+            class="tab-panel hidden"
+            role="tabpanel"
+            aria-labelledby="tab-brief"
+          >
+            <h3 class="panel-heading">Task Brief</h3>
+            <pre id="brief-content" class="code-block">No brief loaded.</pre>
+          </div>
+        </div>
+
+        <aside class="card inspector-card" aria-label="Shared Inspector">
           <div class="card-header-row">
             <h2 id="inspector-title" class="card-title">Inspector</h2>
             <button
@@ -288,7 +407,7 @@
             </button>
           </div>
           <pre id="inspector-output" class="code-block inspector-pre">Select an artifact or worktree diff to inspect.</pre>
-        </article>
+        </aside>
       </section>
     </main>
   </body>
