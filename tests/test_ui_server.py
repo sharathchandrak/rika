@@ -4058,7 +4058,7 @@ def test_ui_server_shutdown_triggers_immediate_swarm_pause_within_5s(
         active_handle.stop()
         active_thread.join(timeout=5.0)
 
-    # Part C: Timeout fallback cancels hung task and reaps ONLY command == "swarm" active processes.
+    # Part C: Timeout fallback cancels hung task and reaps ONLY swarm / swarm:* active processes.
     hung_repo = _init_swarm_git_repo(tmp_path / "hung")
     monkeypatch.setattr(ui_server, "pause_swarm", orig_pause)
     monkeypatch.setattr(ui_server, "_SWARM_SHUTDOWN_TIMEOUT_SEC", 0.1)
@@ -4083,12 +4083,15 @@ def test_ui_server_shutdown_triggers_immediate_swarm_pause_within_5s(
         del wake_event, on_event
         local_db = Database(repo_root / ".rika" / "state.sqlite")
         assert lease_token is not None
-        # Register one non-swarm process and one swarm process.
+        # Register one non-swarm process, one swarm process, and one swarm:test_cmd check process.
         local_db.register_process(
             999991, 999991, 100.0, "codex", "codex", "council", lease_token=lease_token
         )
         local_db.register_process(
             999992, 999992, 200.0, "agy", "agy", "swarm", lease_token=lease_token, task_id=1, role="worker"
+        )
+        local_db.register_process(
+            999993, 999993, 300.0, "pytest", "pytest", "swarm:test_cmd", lease_token=lease_token, task_id=1, role="verifier"
         )
         hung_entered.set()
         try:
@@ -4140,7 +4143,11 @@ def test_ui_server_shutdown_triggers_immediate_swarm_pause_within_5s(
         hung_handle.server.handle_exit(signal.SIGINT, None)
         hung_thread.join(timeout=5.0)
         assert not hung_thread.is_alive()
-        assert reaped_pids == [(999992, 999992, 200.0)]
+        assert len(reaped_pids) == 2
+        assert set(reaped_pids) == {
+            (999992, 999992, 200.0),
+            (999993, 999993, 300.0),
+        }
     finally:
         hung_handle.stop()
         hung_thread.join(timeout=5.0)

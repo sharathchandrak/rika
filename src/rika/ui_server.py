@@ -1359,7 +1359,8 @@ def create_ui_app(
         try:
             ro_db = ReadOnlyDatabase(db_path)
             for proc in ro_db.list_active_processes():
-                if proc.get("command") != "swarm":
+                cmd = str(proc.get("command") or "")
+                if cmd != "swarm" and not cmd.startswith("swarm:"):
                     continue
                 try:
                     reap_process_tree(
@@ -1391,16 +1392,18 @@ def create_ui_app(
         except Exception:
             pass
         finally:
-            if lease_token is not None:
-                with anyio.CancelScope(shield=True):
-                    await anyio.to_thread.run_sync(
-                        _release_lease_if_held, lease_token
-                    )
-            if swarm_task is current_task:
-                swarm_task = None
-                app.state.swarm_task = None
-            if swarm_wake_event is wake_event:
-                swarm_wake_event = None
+            try:
+                if lease_token is not None:
+                    with anyio.CancelScope(shield=True):
+                        await anyio.to_thread.run_sync(
+                            _release_lease_if_held, lease_token
+                        )
+            finally:
+                if swarm_task is current_task:
+                    swarm_task = None
+                    app.state.swarm_task = None
+                if swarm_wake_event is wake_event:
+                    swarm_wake_event = None
 
     def _spawn_swarm_task(run_id: str, lease_token: str | None) -> asyncio.Task[Any]:
         nonlocal swarm_task, swarm_wake_event
