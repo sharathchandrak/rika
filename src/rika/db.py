@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import threading
@@ -51,7 +52,9 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
         room_id TEXT NOT NULL REFERENCES rooms(id),
         round_no INTEGER,
         agent_name TEXT NOT NULL,
-        command TEXT NOT NULL
+        command TEXT NOT NULL,
+        task_id INTEGER,
+        role TEXT
     )
     """,
     """
@@ -164,6 +167,123 @@ _SCHEMA_STATEMENTS: tuple[str, ...] = (
     """,
 )
 
+_SWARM_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS swarm_runs (
+        id TEXT PRIMARY KEY,
+        room_id TEXT NOT NULL DEFAULT 'default' REFERENCES rooms(id),
+        goal_md TEXT NOT NULL DEFAULT '',
+        base_branch TEXT NOT NULL DEFAULT '',
+        base_commit TEXT NOT NULL DEFAULT '',
+        integration_branch TEXT NOT NULL DEFAULT '',
+        integration_worktree TEXT NOT NULL DEFAULT '',
+        orchestrator_agent TEXT NOT NULL DEFAULT 'agy',
+        verifier_agent TEXT NOT NULL DEFAULT 'codex',
+        orchestrator_session_id TEXT,
+        orchestrator_decisions_rev INTEGER NOT NULL DEFAULT 0,
+        orchestrator_model TEXT NOT NULL DEFAULT '',
+        orchestrator_effort TEXT NOT NULL DEFAULT '',
+        max_total_workers INTEGER NOT NULL DEFAULT 3,
+        review_plan INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL CHECK (status IN ('RUNNING','PAUSING','PAUSED','COMPLETED','FAILED','CANCELLED','INTERRUPTED')),
+        cycle_count INTEGER NOT NULL DEFAULT 0,
+        no_progress_count INTEGER NOT NULL DEFAULT 0,
+        total_tasks INTEGER NOT NULL DEFAULT 0,
+        total_llm_turns INTEGER NOT NULL DEFAULT 0,
+        started_at TEXT NOT NULL DEFAULT '',
+        updated_at TEXT NOT NULL DEFAULT '',
+        finished_at TEXT,
+        stop_reason TEXT,
+        promoted_at TEXT,
+        cleaned_at TEXT
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_swarm_runs_room_started
+        ON swarm_runs (room_id, started_at)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS swarm_tasks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id TEXT NOT NULL REFERENCES swarm_runs(id),
+        task_key TEXT NOT NULL,
+        priority INTEGER NOT NULL DEFAULT 100,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+        allowed_paths_json TEXT NOT NULL DEFAULT '["*"]',
+        depends_on_json TEXT NOT NULL DEFAULT '[]',
+        preferred_agent TEXT,
+        assigned_agent TEXT,
+        verifier_agent TEXT,
+        cross_cli_verified INTEGER,
+        status TEXT NOT NULL CHECK (status IN (
+            'QUEUED','RUNNING','VERIFYING','FINISHED','REDO','INVALID','UNFINISHED','INTERRUPTED','CANCELLED'
+        )),
+        retry_count INTEGER NOT NULL DEFAULT 0,
+        rate_limit_count INTEGER NOT NULL DEFAULT 0,
+        last_feedback TEXT,
+        last_diff_path TEXT,
+        merged_commit TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        UNIQUE (run_id, task_key)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_swarm_tasks_run_status
+        ON swarm_tasks (run_id, status, priority, id)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS swarm_task_attempts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id INTEGER NOT NULL REFERENCES swarm_tasks(id),
+        run_id TEXT NOT NULL REFERENCES swarm_runs(id),
+        attempt_no INTEGER NOT NULL,
+        worker_agent TEXT NOT NULL,
+        verifier_agent TEXT,
+        worktree_path TEXT,
+        start_commit TEXT NOT NULL,
+        tier1_checks_configured INTEGER NOT NULL DEFAULT 0,
+        tier1_status TEXT CHECK (tier1_status IS NULL OR tier1_status IN ('PASSED','FAILED','NONE_CONFIGURED','SKIPPED')),
+        tier1_summary TEXT,
+        tier2_verdict TEXT CHECK (tier2_verdict IS NULL OR tier2_verdict IN ('FINISHED','REDO','INVALID','UNFINISHED','SKIPPED')),
+        tier2_summary TEXT,
+        verdict_json TEXT,
+        diff_path TEXT,
+        outcome TEXT NOT NULL CHECK (outcome IN (
+            'RUNNING','OK','REDO','RATE_LIMITED','TIMEOUT','ERROR','INVALID','UNFINISHED','CONFLICT','INTERRUPTED','SKIPPED'
+        )),
+        started_at TEXT NOT NULL,
+        finished_at TEXT
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_swarm_attempts_task
+        ON swarm_task_attempts (task_id, attempt_no)
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS swarm_controls (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        room_id TEXT NOT NULL DEFAULT 'default' REFERENCES rooms(id),
+        run_id TEXT NOT NULL REFERENCES swarm_runs(id),
+        task_id INTEGER,
+        command TEXT NOT NULL CHECK (command IN ('PAUSE','PAUSE_IMMEDIATE','RESUME','CANCEL','INJECT','EDIT','OVERRIDE')),
+        payload_json TEXT NOT NULL DEFAULT '{}',
+        status TEXT NOT NULL CHECK (status IN ('PENDING','APPLIED','REJECTED')),
+        error_detail TEXT,
+        created_at TEXT NOT NULL,
+        applied_at TEXT
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_swarm_controls_run_status
+        ON swarm_controls (run_id, status, id)
+    """,
+)
+
+_SCHEMA_STATEMENTS = (*_SCHEMA_STATEMENTS, *_SWARM_SCHEMA_STATEMENTS)
+
 
 class LeaseError(RuntimeError):
     """Raised when a room lease cannot be acquired, renewed, released, or verified."""
@@ -272,6 +392,122 @@ _AGENT_SESSIONS_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("model", "TEXT"),
     ("effort", "TEXT"),
 )
+_ACTIVE_PROCESSES_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("task_id", "INTEGER"),
+    ("role", "TEXT"),
+)
+_SWARM_RUNS_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("orchestrator_decisions_rev", "INTEGER NOT NULL DEFAULT 0"),
+    ("orchestrator_model", "TEXT NOT NULL DEFAULT ''"),
+    ("orchestrator_effort", "TEXT NOT NULL DEFAULT ''"),
+    ("promoted_at", "TEXT"),
+    ("cleaned_at", "TEXT"),
+)
+
+_SWARM_RUN_STATUSES: frozenset[str] = frozenset(
+    {"RUNNING", "PAUSING", "PAUSED", "COMPLETED", "FAILED", "CANCELLED", "INTERRUPTED"}
+)
+_SWARM_TASK_STATUSES: frozenset[str] = frozenset(
+    {
+        "QUEUED",
+        "RUNNING",
+        "VERIFYING",
+        "FINISHED",
+        "REDO",
+        "INVALID",
+        "UNFINISHED",
+        "INTERRUPTED",
+        "CANCELLED",
+    }
+)
+_SWARM_CONTROL_COMMANDS: frozenset[str] = frozenset(
+    {"PAUSE", "PAUSE_IMMEDIATE", "RESUME", "CANCEL", "INJECT", "EDIT", "OVERRIDE"}
+)
+_SWARM_CONTROL_STATUSES: frozenset[str] = frozenset({"PENDING", "APPLIED", "REJECTED"})
+_SWARM_RUN_UPDATABLE_FIELDS: frozenset[str] = frozenset(
+    {
+        "goal_md",
+        "base_branch",
+        "base_commit",
+        "integration_branch",
+        "integration_worktree",
+        "orchestrator_agent",
+        "verifier_agent",
+        "orchestrator_session_id",
+        "orchestrator_decisions_rev",
+        "orchestrator_model",
+        "orchestrator_effort",
+        "max_total_workers",
+        "review_plan",
+        "status",
+        "cycle_count",
+        "no_progress_count",
+        "total_tasks",
+        "total_llm_turns",
+        "updated_at",
+        "finished_at",
+        "stop_reason",
+        "promoted_at",
+        "cleaned_at",
+    }
+)
+_SWARM_TASK_LIST_FIELDS: dict[str, str] = {
+    "acceptance_criteria": "acceptance_criteria_json",
+    "allowed_paths": "allowed_paths_json",
+    "depends_on": "depends_on_json",
+}
+_SWARM_TASK_UPDATABLE_FIELDS: frozenset[str] = frozenset(
+    {
+        "priority",
+        "title",
+        "description",
+        "acceptance_criteria_json",
+        "allowed_paths_json",
+        "depends_on_json",
+        "preferred_agent",
+        "assigned_agent",
+        "verifier_agent",
+        "cross_cli_verified",
+        "status",
+        "retry_count",
+        "rate_limit_count",
+        "last_feedback",
+        "last_diff_path",
+        "merged_commit",
+        "updated_at",
+    }
+)
+_SWARM_UPSERT_UPDATE_KEYS: frozenset[str] = frozenset(
+    {
+        "task_key",
+        "key",
+        "status",
+        "title",
+        "description",
+        "acceptance_criteria",
+        "allowed_paths",
+        "depends_on",
+        "preferred_agent",
+        "priority",
+        "notes",
+    }
+)
+
+
+def _redact_text(value: str | None) -> str | None:
+    if value is None:
+        return None
+    from rika.blackboard import redact_secrets
+
+    return redact_secrets(value)
+
+
+def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+        (table_name,),
+    ).fetchone()
+    return row is not None
 
 
 def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str] | None:
@@ -284,24 +520,83 @@ def _table_columns(conn: sqlite3.Connection, table_name: str) -> set[str] | None
     }
 
 
+def _ensure_table_columns(
+    conn: sqlite3.Connection,
+    table_name: str,
+    migrations: tuple[tuple[str, str], ...],
+) -> bool:
+    existing = _table_columns(conn, table_name)
+    if existing is None:
+        return False
+    for col_name, col_type in migrations:
+        if col_name not in existing:
+            conn.execute(
+                f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_type}"
+            )
+            existing.add(col_name)
+    return True
+
+
 def _ensure_schema_migrations(conn: sqlite3.Connection) -> bool:
-    """Idempotently add Wave 5 columns; return True iff both tables exist with all columns."""
+    """Idempotently migrate Wave 5/7 columns and additive swarm tables."""
     all_present = True
     for table_name, columns in (
         ("agent_health", _AGENT_HEALTH_MIGRATIONS),
         ("agent_sessions", _AGENT_SESSIONS_MIGRATIONS),
+        ("active_processes", _ACTIVE_PROCESSES_MIGRATIONS),
     ):
-        existing = _table_columns(conn, table_name)
-        if existing is None:
+        if not _ensure_table_columns(conn, table_name, columns):
             all_present = False
-            continue
-        for col_name, col_type in columns:
-            if col_name not in existing:
-                conn.execute(
-                    f"ALTER TABLE {table_name} ADD COLUMN {col_name} {col_type}"
-                )
-                existing.add(col_name)
+
+    if _table_columns(conn, "rooms") is not None:
+        for statement in _SWARM_SCHEMA_STATEMENTS:
+            conn.execute(statement)
+        if not _ensure_table_columns(conn, "swarm_runs", _SWARM_RUNS_MIGRATIONS):
+            all_present = False
+    else:
+        all_present = False
     return all_present
+
+
+def _decode_json_str_list(raw: Any, default: list[str]) -> list[str]:
+    if not isinstance(raw, str) or not raw.strip():
+        return list(default)
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return list(default)
+    if not isinstance(parsed, list):
+        return list(default)
+    return [str(item) for item in parsed]
+
+
+def _decode_swarm_task_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    data = _row_to_dict(row) if isinstance(row, sqlite3.Row) else dict(row)
+    data["acceptance_criteria"] = _decode_json_str_list(
+        data.get("acceptance_criteria_json"), []
+    )
+    data["allowed_paths"] = _decode_json_str_list(
+        data.get("allowed_paths_json"), ["*"]
+    )
+    data["depends_on"] = _decode_json_str_list(
+        data.get("depends_on_json"), []
+    )
+    return data
+
+
+def _decode_swarm_control_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    data = _row_to_dict(row) if isinstance(row, sqlite3.Row) else dict(row)
+    raw_payload = data.get("payload_json")
+    decoded: dict[str, Any] = {}
+    if isinstance(raw_payload, str) and raw_payload.strip():
+        try:
+            parsed = json.loads(raw_payload)
+            if isinstance(parsed, dict):
+                decoded = parsed
+        except json.JSONDecodeError:
+            decoded = {}
+    data["payload"] = decoded
+    return data
 
 
 def _normalize_reported_model(value: str | None) -> str | None:
@@ -528,14 +823,111 @@ def _sql_get_worktree(
 def _sql_list_active_processes(conn: sqlite3.Connection, room_id: str) -> list[dict[str, Any]]:
     rows = conn.execute(
         """
-        SELECT pid, process_create_time, agent_name, command, started_at
+        SELECT *
         FROM active_processes
         WHERE room_id = ?
         ORDER BY started_at DESC, pid DESC
         """,
         (room_id,),
     ).fetchall()
+    result: list[dict[str, Any]] = []
+    for row in rows:
+        data = _row_to_dict(row)
+        data.setdefault("task_id", None)
+        data.setdefault("role", None)
+        result.append(data)
+    return result
+
+
+def _sql_get_latest_swarm_run(conn: sqlite3.Connection, room_id: str) -> dict[str, Any] | None:
+    if not _table_exists(conn, "swarm_runs"):
+        return None
+    row = conn.execute(
+        "SELECT * FROM swarm_runs WHERE room_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1",
+        (room_id,),
+    ).fetchone()
+    return _row_to_dict(row) if row is not None else None
+
+
+def _sql_get_swarm_run(
+    conn: sqlite3.Connection,
+    run_id: str,
+    room_id: str,
+) -> dict[str, Any] | None:
+    if not _table_exists(conn, "swarm_runs"):
+        return None
+    row = conn.execute(
+        "SELECT * FROM swarm_runs WHERE id = ? AND room_id = ?",
+        (run_id, room_id),
+    ).fetchone()
+    return _row_to_dict(row) if row is not None else None
+
+
+def _sql_list_swarm_tasks(conn: sqlite3.Connection, run_id: str) -> list[dict[str, Any]]:
+    if not _table_exists(conn, "swarm_runs") or not _table_exists(conn, "swarm_tasks"):
+        return []
+    rows = conn.execute(
+        "SELECT * FROM swarm_tasks WHERE run_id = ? ORDER BY priority ASC, id ASC",
+        (run_id,),
+    ).fetchall()
+    return [_decode_swarm_task_row(row) for row in rows]
+
+
+def _sql_get_swarm_task(
+    conn: sqlite3.Connection,
+    task_id: int,
+    run_id: str | None = None,
+) -> dict[str, Any] | None:
+    if not _table_exists(conn, "swarm_runs") or not _table_exists(conn, "swarm_tasks"):
+        return None
+    if run_id is None:
+        row = conn.execute("SELECT * FROM swarm_tasks WHERE id = ?", (task_id,)).fetchone()
+    else:
+        row = conn.execute(
+            "SELECT * FROM swarm_tasks WHERE id = ? AND run_id = ?",
+            (task_id, run_id),
+        ).fetchone()
+    return _decode_swarm_task_row(row) if row is not None else None
+
+
+def _sql_list_swarm_task_attempts(
+    conn: sqlite3.Connection,
+    run_id: str,
+    task_id: int | None = None,
+) -> list[dict[str, Any]]:
+    if not _table_exists(conn, "swarm_runs") or not _table_exists(conn, "swarm_task_attempts"):
+        return []
+    if task_id is None:
+        rows = conn.execute(
+            "SELECT * FROM swarm_task_attempts WHERE run_id = ? ORDER BY task_id ASC, attempt_no ASC, id ASC",
+            (run_id,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM swarm_task_attempts WHERE run_id = ? AND task_id = ? ORDER BY attempt_no ASC, id ASC",
+            (run_id, task_id),
+        ).fetchall()
     return [_row_to_dict(row) for row in rows]
+
+
+def _sql_list_swarm_controls(
+    conn: sqlite3.Connection,
+    run_id: str,
+    status: str | None = None,
+) -> list[dict[str, Any]]:
+    if not _table_exists(conn, "swarm_runs") or not _table_exists(conn, "swarm_controls"):
+        return []
+    if status is None:
+        rows = conn.execute(
+            "SELECT * FROM swarm_controls WHERE run_id = ? ORDER BY id ASC",
+            (run_id,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT * FROM swarm_controls WHERE run_id = ? AND status = ? ORDER BY id ASC",
+            (run_id, status),
+        ).fetchall()
+    return [_decode_swarm_control_row(row) for row in rows]
 
 
 def _sql_count_agent_total_turns(conn: sqlite3.Connection, room_id: str) -> dict[str, int]:
@@ -690,6 +1082,53 @@ class _ReadQueryMixin:
             if row is None:
                 return False
             return _is_lease_row_live(row, now)
+
+    def get_latest_swarm_run(self, room_id: str = "default") -> dict[str, Any] | None:
+        """Return the latest swarm run for `room_id`, or `None` if absent/unmigrated."""
+        with self._read_connection() as conn:
+            return _sql_get_latest_swarm_run(conn, room_id)
+
+    def get_swarm_run(
+        self,
+        run_id: str,
+        room_id: str = "default",
+    ) -> dict[str, Any] | None:
+        """Return the swarm run row for `run_id`, or `None`."""
+        with self._read_connection() as conn:
+            return _sql_get_swarm_run(conn, run_id, room_id)
+
+    def list_swarm_tasks(self, run_id: str) -> list[dict[str, Any]]:
+        """List all tasks for `run_id` with decoded list fields."""
+        with self._read_connection() as conn:
+            return _sql_list_swarm_tasks(conn, run_id)
+
+    def get_swarm_task(
+        self,
+        task_id: int,
+        run_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Return a single swarm task with decoded list fields, or `None`."""
+        with self._read_connection() as conn:
+            return _sql_get_swarm_task(conn, task_id, run_id)
+
+    def list_swarm_task_attempts(
+        self,
+        run_id: str,
+        task_id: int | None = None,
+    ) -> list[dict[str, Any]]:
+        """List task execution attempts for `run_id` (optionally filtered by `task_id`)."""
+        with self._read_connection() as conn:
+            return _sql_list_swarm_task_attempts(conn, run_id, task_id)
+
+    def list_swarm_controls(
+        self,
+        run_id: str,
+        *,
+        status: str | None = None,
+    ) -> list[dict[str, Any]]:
+        """List control requests for `run_id` with decoded `payload` dicts."""
+        with self._read_connection() as conn:
+            return _sql_list_swarm_controls(conn, run_id, status)
 
 
 class ReadOnlyDatabase(_ReadQueryMixin):
@@ -998,6 +1437,8 @@ class Database(_ReadQueryMixin):
         round_no: int | None = None,
         lease_token: str | None = None,
         room_id: str = "default",
+        task_id: int | None = None,
+        role: str | None = None,
     ) -> None:
         """Record an active subprocess in `active_processes`."""
         started_at = _format_utc(_utc_now())
@@ -1006,8 +1447,8 @@ class Database(_ReadQueryMixin):
                 """
                 INSERT OR REPLACE INTO active_processes (
                     pid, pgid, process_create_time, executable, started_at,
-                    room_id, round_no, agent_name, command
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    room_id, round_no, agent_name, command, task_id, role
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     pid,
@@ -1019,6 +1460,8 @@ class Database(_ReadQueryMixin):
                     round_no,
                     agent_name,
                     command,
+                    task_id,
+                    role,
                 ),
             )
 
@@ -1722,6 +2165,11 @@ class Database(_ReadQueryMixin):
             )
 
             self._archive_all_sessions(conn, room_id, now_str)
+            if _table_exists(conn, "swarm_runs"):
+                conn.execute(
+                    "UPDATE swarm_runs SET orchestrator_session_id = NULL WHERE room_id = ?",
+                    (room_id,),
+                )
             self._insert_event(
                 conn,
                 round_no=None,
@@ -2017,13 +2465,18 @@ class Database(_ReadQueryMixin):
             reaped_pids, proc_modified = self._reap_unowned_processes(conn, room_id, reap_fn)
             modified = modified or proc_modified
 
-            running_rounds = conn.execute(
-                "SELECT id, round_no, attempt_no FROM rounds WHERE room_id = ? AND status = 'RUNNING'",
-                (room_id,),
-            ).fetchall()
+            running_rounds = (
+                conn.execute(
+                    "SELECT id, round_no, attempt_no FROM rounds WHERE room_id = ? AND status = 'RUNNING'",
+                    (room_id,),
+                ).fetchall()
+                if _table_exists(conn, "rounds")
+                else []
+            )
+            has_round_deltas = _table_exists(conn, "round_deltas")
             for rnd in running_rounds:
                 has_attempt1_delta = False
-                if int(rnd["attempt_no"]) > 1:
+                if int(rnd["attempt_no"]) > 1 and has_round_deltas:
                     has_attempt1_delta = (
                         conn.execute(
                             """
@@ -2045,12 +2498,51 @@ class Database(_ReadQueryMixin):
                 )
                 modified = True
 
-            wt_cur = conn.execute(
-                "UPDATE worktrees SET status = 'ERROR' WHERE room_id = ? AND status = 'ACTIVE'",
-                (room_id,),
-            )
-            if wt_cur.rowcount > 0:
-                modified = True
+            if _table_exists(conn, "worktrees"):
+                wt_cur = conn.execute(
+                    "UPDATE worktrees SET status = 'ERROR' WHERE room_id = ? AND status = 'ACTIVE'",
+                    (room_id,),
+                )
+                if wt_cur.rowcount > 0:
+                    modified = True
+
+            if _table_exists(conn, "swarm_runs"):
+                sr_cur = conn.execute(
+                    """
+                    UPDATE swarm_runs
+                    SET status = 'INTERRUPTED',
+                        stop_reason = 'Interrupted by process exit / crash recovery',
+                        updated_at = ?
+                    WHERE room_id = ? AND status IN ('RUNNING', 'PAUSING')
+                    """,
+                    (now_str, room_id),
+                )
+                if sr_cur.rowcount > 0:
+                    modified = True
+                if _table_exists(conn, "swarm_tasks"):
+                    st_cur = conn.execute(
+                        """
+                        UPDATE swarm_tasks
+                        SET status = 'INTERRUPTED', updated_at = ?
+                        WHERE run_id IN (SELECT id FROM swarm_runs WHERE room_id = ?)
+                          AND status IN ('RUNNING', 'VERIFYING')
+                        """,
+                        (now_str, room_id),
+                    )
+                    if st_cur.rowcount > 0:
+                        modified = True
+                if _table_exists(conn, "swarm_task_attempts"):
+                    sa_cur = conn.execute(
+                        """
+                        UPDATE swarm_task_attempts
+                        SET outcome = 'INTERRUPTED', finished_at = COALESCE(finished_at, ?)
+                        WHERE run_id IN (SELECT id FROM swarm_runs WHERE room_id = ?)
+                          AND outcome = 'RUNNING'
+                        """,
+                        (now_str, room_id),
+                    )
+                    if sa_cur.rowcount > 0:
+                        modified = True
 
             room_row = conn.execute(
                 "SELECT status, current_round FROM rooms WHERE id = ?",
@@ -2080,3 +2572,636 @@ class Database(_ReadQueryMixin):
                     )
 
             return reaped_pids
+
+    def create_swarm_run(
+        self,
+        run_id: str,
+        goal_md: str,
+        base_branch: str,
+        base_commit: str,
+        integration_branch: str,
+        integration_worktree: str,
+        orchestrator_agent: str,
+        verifier_agent: str,
+        max_total_workers: int,
+        review_plan: bool,
+        *,
+        orchestrator_decisions_rev: int = 0,
+        orchestrator_model: str = "",
+        orchestrator_effort: str = "",
+        lease_token: str,
+        room_id: str = "default",
+    ) -> dict[str, Any]:
+        """Insert a new `RUNNING` swarm run under lease fencing and return its row."""
+        now_str = _format_utc(_utc_now())
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            room_row = conn.execute(
+                "SELECT id FROM rooms WHERE id = ?",
+                (room_id,),
+            ).fetchone()
+            if room_row is None:
+                raise KeyError(f"Room not found: {room_id}")
+
+            conn.execute(
+                """
+                INSERT INTO swarm_runs (
+                    id, room_id, goal_md, base_branch, base_commit,
+                    integration_branch, integration_worktree,
+                    orchestrator_agent, verifier_agent,
+                    orchestrator_session_id, orchestrator_decisions_rev,
+                    orchestrator_model, orchestrator_effort,
+                    max_total_workers, review_plan, status,
+                    cycle_count, no_progress_count, total_tasks, total_llm_turns,
+                    started_at, updated_at, finished_at, stop_reason,
+                    promoted_at, cleaned_at
+                ) VALUES (
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, 'RUNNING',
+                    0, 0, 0, 0, ?, ?, NULL, NULL, NULL, NULL
+                )
+                """,
+                (
+                    run_id,
+                    room_id,
+                    goal_md,
+                    base_branch,
+                    base_commit,
+                    integration_branch,
+                    integration_worktree,
+                    orchestrator_agent,
+                    verifier_agent,
+                    int(orchestrator_decisions_rev),
+                    orchestrator_model,
+                    orchestrator_effort,
+                    int(max_total_workers),
+                    1 if review_plan else 0,
+                    now_str,
+                    now_str,
+                ),
+            )
+            row = conn.execute(
+                "SELECT * FROM swarm_runs WHERE id = ? AND room_id = ?",
+                (run_id, room_id),
+            ).fetchone()
+            assert row is not None
+            return _row_to_dict(row)
+
+    def update_swarm_run(
+        self,
+        run_id: str,
+        *,
+        lease_token: str,
+        room_id: str = "default",
+        **fields: Any,
+    ) -> dict[str, Any]:
+        """Update allowlisted columns on `swarm_runs` under lease fencing."""
+        unknown = sorted(set(fields) - _SWARM_RUN_UPDATABLE_FIELDS)
+        if unknown:
+            raise ValueError(f"Unsupported swarm_runs field(s): {', '.join(unknown)}")
+        if "status" in fields and fields["status"] not in _SWARM_RUN_STATUSES:
+            raise ValueError(f"Invalid swarm_runs status: {fields['status']!r}")
+
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            if not fields:
+                row = conn.execute(
+                    "SELECT * FROM swarm_runs WHERE id = ? AND room_id = ?",
+                    (run_id, room_id),
+                ).fetchone()
+                if row is None:
+                    raise KeyError(f"Swarm run not found: {run_id}")
+                return _row_to_dict(row)
+
+            assignments: dict[str, Any] = dict(fields)
+            if "review_plan" in assignments:
+                assignments["review_plan"] = 1 if assignments["review_plan"] else 0
+            if "stop_reason" in assignments and isinstance(assignments["stop_reason"], str):
+                assignments["stop_reason"] = _redact_text(assignments["stop_reason"])
+            assignments.setdefault("updated_at", _format_utc(_utc_now()))
+
+            cols = list(assignments.keys())
+            set_clause = ", ".join(f"{col} = ?" for col in cols)
+            params = [assignments[col] for col in cols] + [run_id, room_id]
+            cur = conn.execute(
+                f"UPDATE swarm_runs SET {set_clause} WHERE id = ? AND room_id = ?",
+                params,
+            )
+            if cur.rowcount == 0:
+                raise KeyError(f"Swarm run not found: {run_id}")
+            row = conn.execute(
+                "SELECT * FROM swarm_runs WHERE id = ? AND room_id = ?",
+                (run_id, room_id),
+            ).fetchone()
+            assert row is not None
+            return _row_to_dict(row)
+
+    def upsert_swarm_tasks(
+        self,
+        run_id: str,
+        new_tasks: list[dict[str, Any]],
+        updates: list[dict[str, Any]],
+        *,
+        lease_token: str,
+        feedback_max_chars: int = 1500,
+        room_id: str = "default",
+    ) -> list[dict[str, Any]]:
+        """Insert new tasks, apply bounded updates, refresh `total_tasks`, and return affected rows."""
+        now_str = _format_utc(_utc_now())
+        max_fb = max(0, int(feedback_max_chars))
+        affected_ids: set[int] = set()
+
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            run_row = conn.execute(
+                "SELECT id FROM swarm_runs WHERE id = ?",
+                (run_id,),
+            ).fetchone()
+            if run_row is None:
+                raise KeyError(f"Swarm run not found: {run_id}")
+
+            for task in new_tasks:
+                task_key = str(task["task_key"] if "task_key" in task else task["key"])
+                status = str(task.get("status", "QUEUED"))
+                if status not in _SWARM_TASK_STATUSES:
+                    raise ValueError(f"Invalid swarm task status: {status!r}")
+                raw_paths = task.get("allowed_paths")
+                allowed_paths = ["*"] if raw_paths is None else raw_paths
+                raw_notes = task.get("notes")
+                last_feedback: str | None = None
+                if raw_notes is not None:
+                    last_feedback = (_redact_text(str(raw_notes)) or "")[:max_fb]
+
+                cur = conn.execute(
+                    """
+                    INSERT INTO swarm_tasks (
+                        run_id, task_key, priority, title, description,
+                        acceptance_criteria_json, allowed_paths_json, depends_on_json,
+                        preferred_agent, status, last_feedback, created_at, updated_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        run_id,
+                        task_key,
+                        int(task.get("priority", 100)),
+                        str(task["title"]),
+                        str(task.get("description", "")),
+                        json.dumps([str(x) for x in (task.get("acceptance_criteria") or [])]),
+                        json.dumps([str(x) for x in allowed_paths]),
+                        json.dumps([str(x) for x in (task.get("depends_on") or [])]),
+                        task.get("preferred_agent"),
+                        status,
+                        last_feedback,
+                        now_str,
+                        now_str,
+                    ),
+                )
+                assert cur.lastrowid is not None
+                affected_ids.add(int(cur.lastrowid))
+
+            for upd in updates:
+                unknown = sorted(set(upd.keys()) - _SWARM_UPSERT_UPDATE_KEYS)
+                if unknown:
+                    raise ValueError(f"Unsupported task update key(s): {', '.join(unknown)}")
+                task_key = str(upd["task_key"] if "task_key" in upd else upd["key"])
+                existing = conn.execute(
+                    "SELECT id FROM swarm_tasks WHERE run_id = ? AND task_key = ?",
+                    (run_id, task_key),
+                ).fetchone()
+                if existing is None:
+                    raise KeyError(f"Task '{task_key}' not found in swarm run '{run_id}'")
+                task_id = int(existing["id"])
+
+                assignments: dict[str, Any] = {}
+                if upd.get("status") is not None:
+                    new_status = str(upd["status"])
+                    if new_status not in _SWARM_TASK_STATUSES:
+                        raise ValueError(f"Invalid swarm task status: {new_status!r}")
+                    assignments["status"] = new_status
+                for str_col in ("title", "description"):
+                    if upd.get(str_col) is not None:
+                        assignments[str_col] = str(upd[str_col])
+                if upd.get("priority") is not None:
+                    assignments["priority"] = int(upd["priority"])
+                for list_key, json_col in _SWARM_TASK_LIST_FIELDS.items():
+                    if upd.get(list_key) is not None:
+                        assignments[json_col] = json.dumps([str(x) for x in upd[list_key]])
+                if "preferred_agent" in upd:
+                    assignments["preferred_agent"] = upd["preferred_agent"]
+                if upd.get("notes") is not None:
+                    assignments["last_feedback"] = (_redact_text(str(upd["notes"])) or "")[:max_fb]
+                assignments["updated_at"] = now_str
+
+                cols = list(assignments.keys())
+                set_clause = ", ".join(f"{col} = ?" for col in cols)
+                params = [assignments[col] for col in cols] + [task_id]
+                conn.execute(f"UPDATE swarm_tasks SET {set_clause} WHERE id = ?", params)
+                affected_ids.add(task_id)
+
+            conn.execute(
+                """
+                UPDATE swarm_runs
+                SET total_tasks = (SELECT COUNT(*) FROM swarm_tasks WHERE run_id = ?),
+                    updated_at = ?
+                WHERE id = ?
+                """,
+                (run_id, now_str, run_id),
+            )
+
+            if not affected_ids:
+                return []
+            ordered_ids = sorted(affected_ids)
+            placeholders = ", ".join("?" for _ in ordered_ids)
+            rows = conn.execute(
+                f"SELECT * FROM swarm_tasks WHERE run_id = ? AND id IN ({placeholders}) ORDER BY id ASC",
+                [run_id, *ordered_ids],
+            ).fetchall()
+            return [_decode_swarm_task_row(row) for row in rows]
+
+    def update_swarm_task(
+        self,
+        task_id: int,
+        *,
+        lease_token: str,
+        room_id: str = "default",
+        **fields: Any,
+    ) -> dict[str, Any]:
+        """Update allowlisted columns on a `swarm_tasks` row under lease fencing."""
+        assignments: dict[str, Any] = {}
+        for key, value in fields.items():
+            if key in _SWARM_TASK_LIST_FIELDS:
+                json_col = _SWARM_TASK_LIST_FIELDS[key]
+                if json_col in fields:
+                    raise ValueError(f"Cannot pass both '{key}' and '{json_col}'")
+                assignments[json_col] = json.dumps([str(x) for x in value])
+            elif key in _SWARM_TASK_UPDATABLE_FIELDS:
+                assignments[key] = value
+            else:
+                raise ValueError(f"Unsupported swarm_tasks field: {key}")
+
+        if "status" in assignments and assignments["status"] not in _SWARM_TASK_STATUSES:
+            raise ValueError(f"Invalid swarm task status: {assignments['status']!r}")
+        if "last_feedback" in assignments and isinstance(assignments["last_feedback"], str):
+            assignments["last_feedback"] = _redact_text(assignments["last_feedback"])
+        if "cross_cli_verified" in assignments and isinstance(assignments["cross_cli_verified"], bool):
+            assignments["cross_cli_verified"] = 1 if assignments["cross_cli_verified"] else 0
+
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            if not assignments:
+                row = conn.execute("SELECT * FROM swarm_tasks WHERE id = ?", (task_id,)).fetchone()
+                if row is None:
+                    raise KeyError(f"Swarm task not found: {task_id}")
+                return _decode_swarm_task_row(row)
+
+            assignments.setdefault("updated_at", _format_utc(_utc_now()))
+            cols = list(assignments.keys())
+            set_clause = ", ".join(f"{col} = ?" for col in cols)
+            params = [assignments[col] for col in cols] + [task_id]
+            cur = conn.execute(f"UPDATE swarm_tasks SET {set_clause} WHERE id = ?", params)
+            if cur.rowcount == 0:
+                raise KeyError(f"Swarm task not found: {task_id}")
+            row = conn.execute("SELECT * FROM swarm_tasks WHERE id = ?", (task_id,)).fetchone()
+            assert row is not None
+            return _decode_swarm_task_row(row)
+
+    def create_swarm_attempt(
+        self,
+        task_id: int,
+        run_id: str,
+        attempt_no: int,
+        worker_agent: str,
+        start_commit: str,
+        worktree_path: str | None = None,
+        *,
+        tier1_checks_configured: bool = False,
+        lease_token: str,
+        room_id: str = "default",
+    ) -> int:
+        """Create a `RUNNING` swarm task attempt row and return its ID."""
+        started_at = _format_utc(_utc_now())
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO swarm_task_attempts (
+                    task_id, run_id, attempt_no, worker_agent, worktree_path,
+                    start_commit, tier1_checks_configured, outcome, started_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 'RUNNING', ?)
+                """,
+                (
+                    task_id,
+                    run_id,
+                    int(attempt_no),
+                    worker_agent,
+                    worktree_path,
+                    start_commit,
+                    1 if tier1_checks_configured else 0,
+                    started_at,
+                ),
+            )
+            assert cur.lastrowid is not None
+            return int(cur.lastrowid)
+
+    def finish_swarm_attempt(
+        self,
+        attempt_id: int,
+        *,
+        lease_token: str,
+        outcome: str,
+        verifier_agent: str | None = None,
+        tier1_checks_configured: bool | None = None,
+        tier1_status: str | None = None,
+        tier1_summary: str | None = None,
+        tier2_verdict: str | None = None,
+        tier2_summary: str | None = None,
+        verdict_json: str | None = None,
+        diff_path: str | None = None,
+        room_id: str = "default",
+    ) -> None:
+        """Finalize a swarm task attempt with redacted verification diagnostics."""
+        finished_at = _format_utc(_utc_now())
+        assignments: dict[str, Any] = {
+            "outcome": outcome,
+            "finished_at": finished_at,
+        }
+        if verifier_agent is not None:
+            assignments["verifier_agent"] = verifier_agent
+        if tier1_checks_configured is not None:
+            assignments["tier1_checks_configured"] = 1 if tier1_checks_configured else 0
+        if tier1_status is not None:
+            assignments["tier1_status"] = tier1_status
+        if tier1_summary is not None:
+            assignments["tier1_summary"] = _redact_text(tier1_summary)
+        if tier2_verdict is not None:
+            assignments["tier2_verdict"] = tier2_verdict
+        if tier2_summary is not None:
+            assignments["tier2_summary"] = _redact_text(tier2_summary)
+        if verdict_json is not None:
+            assignments["verdict_json"] = _redact_text(verdict_json)
+        if diff_path is not None:
+            assignments["diff_path"] = diff_path
+
+        cols = list(assignments.keys())
+        set_clause = ", ".join(f"{col} = ?" for col in cols)
+        params = [assignments[col] for col in cols] + [attempt_id]
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            cur = conn.execute(
+                f"UPDATE swarm_task_attempts SET {set_clause} WHERE id = ?",
+                params,
+            )
+            if cur.rowcount == 0:
+                raise KeyError(f"Swarm attempt not found: {attempt_id}")
+
+    def _insert_swarm_control(
+        self,
+        conn: sqlite3.Connection,
+        *,
+        room_id: str,
+        run_id: str,
+        task_id: int | None,
+        command: str,
+        payload: dict[str, Any] | None,
+        status: str,
+        created_at: str,
+        applied_at: str | None = None,
+        error_detail: str | None = None,
+    ) -> dict[str, Any]:
+        payload_json = json.dumps(payload if payload is not None else {})
+        cur = conn.execute(
+            """
+            INSERT INTO swarm_controls (
+                room_id, run_id, task_id, command, payload_json,
+                status, error_detail, created_at, applied_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                room_id,
+                run_id,
+                task_id,
+                command,
+                payload_json,
+                status,
+                _redact_text(error_detail),
+                created_at,
+                applied_at,
+            ),
+        )
+        assert cur.lastrowid is not None
+        row = conn.execute(
+            "SELECT * FROM swarm_controls WHERE id = ?",
+            (int(cur.lastrowid),),
+        ).fetchone()
+        assert row is not None
+        return _decode_swarm_control_row(row)
+
+    def submit_swarm_control(
+        self,
+        run_id: str,
+        command: str,
+        *,
+        task_id: int | None = None,
+        payload: dict[str, Any] | None = None,
+        room_id: str = "default",
+    ) -> tuple[bool, int | None, dict[str, Any]]:
+        """Atomically enqueue or pre-check a swarm control against the live lease-x-status matrix."""
+        if command not in _SWARM_CONTROL_COMMANDS:
+            raise ValueError(f"Invalid swarm control command: {command!r}")
+
+        now = _utc_now()
+        now_str = _format_utc(now)
+
+        with self._write_tx() as conn:
+            if not _table_exists(conn, "swarm_runs"):
+                raise KeyError(f"Unknown swarm run: {run_id}")
+
+            raw_run = conn.execute(
+                "SELECT * FROM swarm_runs WHERE id = ? AND room_id = ?",
+                (run_id, room_id),
+            ).fetchone()
+            if raw_run is None:
+                raise KeyError(f"Unknown swarm run: {run_id}")
+
+            run_row = _row_to_dict(raw_run)
+            run_status = str(run_row["status"])
+            if run_status in ("COMPLETED", "FAILED", "CANCELLED"):
+                raise ValueError(f"Swarm run {run_id} is terminal ({run_status})")
+
+            lease_row = conn.execute(
+                "SELECT owner_pid, owner_create_time, command, expires_at FROM leases WHERE room_id = ?",
+                (room_id,),
+            ).fetchone()
+            lease_live = lease_row is not None and _is_lease_row_live(lease_row, now)
+
+            if lease_live:
+                lease_cmd = str(lease_row["command"])
+                if lease_cmd != "swarm":
+                    raise LeaseError(f"Room lease is currently held by '{lease_cmd}'")
+                if run_status == "PAUSED":
+                    raise LeaseError("Swarm run is shutting down to PAUSED; retry once idle")
+                if run_status not in ("RUNNING", "PAUSING"):
+                    raise LeaseError(f"Swarm run is {run_status}; retry once ready")
+
+                if command == "PAUSE":
+                    conn.execute(
+                        "UPDATE swarm_runs SET status = 'PAUSING', updated_at = ? WHERE id = ? AND room_id = ?",
+                        (now_str, run_id, room_id),
+                    )
+                    ctrl_row = self._insert_swarm_control(
+                        conn,
+                        room_id=room_id,
+                        run_id=run_id,
+                        task_id=task_id,
+                        command="PAUSE",
+                        payload=payload,
+                        status="PENDING",
+                        created_at=now_str,
+                    )
+                    return True, int(ctrl_row["id"]), ctrl_row
+
+                if command == "RESUME":
+                    if run_status == "RUNNING":
+                        raise LeaseError("Swarm run is already RUNNING")
+                    conn.execute(
+                        "UPDATE swarm_runs SET status = 'RUNNING', updated_at = ? WHERE id = ? AND room_id = ?",
+                        (now_str, run_id, room_id),
+                    )
+                    conn.execute(
+                        """
+                        UPDATE swarm_controls
+                        SET status = 'APPLIED',
+                            error_detail = 'Superseded by RESUME',
+                            applied_at = COALESCE(applied_at, ?)
+                        WHERE run_id = ? AND room_id = ? AND command = 'PAUSE' AND status = 'PENDING'
+                        """,
+                        (now_str, run_id, room_id),
+                    )
+                    ctrl_row = self._insert_swarm_control(
+                        conn,
+                        room_id=room_id,
+                        run_id=run_id,
+                        task_id=task_id,
+                        command="RESUME",
+                        payload=payload,
+                        status="APPLIED",
+                        created_at=now_str,
+                        applied_at=now_str,
+                    )
+                    return True, int(ctrl_row["id"]), ctrl_row
+
+                ctrl_row = self._insert_swarm_control(
+                    conn,
+                    room_id=room_id,
+                    run_id=run_id,
+                    task_id=task_id,
+                    command=command,
+                    payload=payload,
+                    status="PENDING",
+                    created_at=now_str,
+                )
+                return True, int(ctrl_row["id"]), ctrl_row
+
+            if run_status in ("RUNNING", "PAUSING"):
+                raise LeaseError(
+                    "Swarm coordinator appears crashed (no live lease); run 'rika swarm resume' first"
+                )
+
+            if command in ("PAUSE", "PAUSE_IMMEDIATE"):
+                raise ValueError(f"Cannot pause swarm while status is {run_status}")
+            if command == "RESUME":
+                raise ValueError("Use resume_swarm when coordinator is paused/interrupted")
+
+            return False, None, run_row
+
+    def record_applied_swarm_control(
+        self,
+        run_id: str,
+        command: str,
+        *,
+        task_id: int | None = None,
+        payload: dict[str, Any] | None = None,
+        lease_token: str,
+        room_id: str = "default",
+    ) -> int:
+        """Record an immediately applied swarm control row under lease fencing."""
+        if command not in _SWARM_CONTROL_COMMANDS:
+            raise ValueError(f"Invalid swarm control command: {command!r}")
+        now_str = _format_utc(_utc_now())
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            ctrl_row = self._insert_swarm_control(
+                conn,
+                room_id=room_id,
+                run_id=run_id,
+                task_id=task_id,
+                command=command,
+                payload=payload,
+                status="APPLIED",
+                created_at=now_str,
+                applied_at=now_str,
+            )
+            return int(ctrl_row["id"])
+
+    def list_pending_swarm_controls(self, run_id: str) -> list[dict[str, Any]]:
+        """List `PENDING` control rows for `run_id` ordered by `id ASC`."""
+        return self.list_swarm_controls(run_id, status="PENDING")
+
+    def resolve_swarm_control(
+        self,
+        control_id: int,
+        status: Literal["APPLIED", "REJECTED"],
+        *,
+        error_detail: str | None = None,
+        lease_token: str,
+        room_id: str = "default",
+    ) -> None:
+        """Resolve a swarm control row as `APPLIED` or `REJECTED` under lease fencing."""
+        if status not in ("APPLIED", "REJECTED"):
+            raise ValueError(f"Invalid control resolution status: {status!r}")
+        now_str = _format_utc(_utc_now())
+        redacted_detail = _redact_text(error_detail)
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            cur = conn.execute(
+                """
+                UPDATE swarm_controls
+                SET status = ?, error_detail = ?, applied_at = COALESCE(applied_at, ?)
+                WHERE id = ?
+                """,
+                (status, redacted_detail, now_str, control_id),
+            )
+            if cur.rowcount == 0:
+                raise KeyError(f"Swarm control not found: {control_id}")
+
+    def finalize_swarm_run_if_no_pending_controls(
+        self,
+        run_id: str,
+        *,
+        status: str,
+        stop_reason: str | None,
+        lease_token: str,
+        room_id: str = "default",
+    ) -> bool:
+        """Atomically finalize `swarm_runs` iff no `PENDING` controls remain for `run_id`."""
+        if status not in _SWARM_RUN_STATUSES:
+            raise ValueError(f"Invalid swarm_runs status: {status!r}")
+        now_str = _format_utc(_utc_now())
+        redacted_reason = _redact_text(stop_reason)
+        finished_at = now_str if status in ("COMPLETED", "FAILED", "CANCELLED") else None
+
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            run_row = conn.execute(
+                "SELECT id FROM swarm_runs WHERE id = ? AND room_id = ?",
+                (run_id, room_id),
+            ).fetchone()
+            if run_row is None:
+                raise KeyError(f"Swarm run not found: {run_id}")
+
+            pending = conn.execute(
+                "SELECT 1 FROM swarm_controls WHERE run_id = ? AND status = 'PENDING' LIMIT 1",
+                (run_id,),
+            ).fetchone()
+            if pending is not None:
+                return False
+
+            conn.execute(
+                """
+                UPDATE swarm_runs
+                SET status = ?, stop_reason = ?, updated_at = ?, finished_at = ?
+                WHERE id = ? AND room_id = ?
+                """,
+                (status, redacted_reason, now_str, finished_at, run_id, room_id),
+            )
+            return True

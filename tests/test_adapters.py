@@ -1857,4 +1857,93 @@ if prompt == "CASE_4D_JETSKI_NO_OUTPUT":
     assert argv[idx : idx + 2] == ["--print-timeout", "90s"]
 
 
+def test_stream_event_supports_optional_swarm_task_id_and_role(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from pydantic import ValidationError
+
+    from rika.adapters import CodexAdapter, StreamEvent
+    from rika.config import AgentProfileConfig
+
+    ev_default = StreamEvent(
+        agent_name="agy",
+        kind="status",
+        text="hello",
+        timestamp="2026-12-16T00:00:00Z",
+    )
+    assert ev_default.task_id is None
+    assert ev_default.role is None
+
+    ev_swarm = StreamEvent(
+        agent_name="codex",
+        kind="tool",
+        text="checking",
+        timestamp="2026-12-16T00:00:01Z",
+        activity="validating",
+        task_id=4,
+        role="verifier",
+    )
+    assert ev_swarm.task_id == 4
+    assert ev_swarm.role == "verifier"
+
+    with pytest.raises(ValidationError):
+        StreamEvent(
+            agent_name="codex",
+            kind="status",
+            text="bad role",
+            timestamp="2026-12-16T00:00:01Z",
+            role="moderator",  # type: ignore[arg-type]
+        )
+
+    # Also verify CliAdapterBase.run_turn writes task_id and role into disk NDJSON events
+    # BEFORE invoking on_event, across both stdout and stderr events.
+    fake_codex = _write_fake_cli(
+        tmp_path,
+        "codex_swarm_telemetry",
+        """
+import json, sys
+print(json.dumps({"type": "thread.started", "thread_id": "t-1"}), flush=True)
+print("stderr telemetry line", file=sys.stderr, flush=True)
+print(json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "done"}}), flush=True)
+print(json.dumps({"type": "turn.completed"}), flush=True)
+""",
+    )
+    _patch_fake_binary(monkeypatch, {"codex": fake_codex})
+    profile = AgentProfileConfig(adapter="codex", enabled=True, binary="")
+    adapter = CodexAdapter("codex", profile, default_cooldown_sec=300)
+    log_file = tmp_path / "streams" / "swarm_sw1_t4_a1_worker_codex.ndjson"
+    observed_disk_lines_at_callback: list[int] = []
+    emitted: list[StreamEvent] = []
+
+    def _on_event(ev: StreamEvent) -> None:
+        emitted.append(ev)
+        disk_lines = [ln for ln in log_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+        observed_disk_lines_at_callback.append(len(disk_lines))
+        last_on_disk = json.loads(disk_lines[-1])
+        assert last_on_disk["task_id"] == 4
+        assert last_on_disk["role"] == "worker"
+
+    res = asyncio.run(
+        adapter.run_turn(
+            "prompt",
+            cwd=tmp_path,
+            staging_dir=tmp_path / "staging",
+            stream_log_path=log_file,
+            mode="WORKTREE_WRITE",
+            on_event=_on_event,
+            task_id=4,
+            role="worker",
+            timeout_sec=30,
+        )
+    )
+    assert res.status == "OK"
+    lines = [json.loads(ln) for ln in log_file.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert len(lines) >= 3
+    assert all(item["task_id"] == 4 and item["role"] == "worker" for item in lines)
+    assert any(item["kind"] == "stderr" for item in lines)
+    assert observed_disk_lines_at_callback == list(range(1, len(lines) + 1))
+    assert all(ev.task_id == 4 and ev.role == "worker" for ev in emitted)
+
+
+
 

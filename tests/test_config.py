@@ -359,3 +359,86 @@ def test_extract_agy_model_effort_suffix_parses_known_tiers() -> None:
     assert extract_agy_model_effort_suffix("  gemini-4-neon-medium  ") == ("gemini-4-neon", "medium")
     assert extract_agy_model_effort_suffix("gemini-4-neon-none") == ("gemini-4-neon", "none")
     assert extract_agy_model_effort_suffix("gemini-4-neon-max") == ("gemini-4-neon", "max")
+
+
+def test_swarm_config_defaults_budget_fields_and_legacy_toml_tolerance(tmp_path: Path) -> None:
+    from rika.config import BudgetConfig, RikaConfig, SwarmConfig, load_config, save_config
+
+    cfg = RikaConfig()
+    assert cfg.swarm.orchestrator_agent == "agy"
+    assert cfg.swarm.verifier_agent == "codex"
+    assert cfg.swarm.orchestrator_failover is True
+    assert cfg.swarm.max_concurrent_per_cli == 1
+    assert cfg.swarm.max_total_workers == 3
+    assert cfg.swarm.max_total_tasks == 24
+    assert cfg.swarm.max_retries_per_task == 2
+    assert cfg.swarm.max_rate_limit_retries_per_task == 6
+    assert cfg.swarm.max_cooldown_wait_sec == 120
+    assert cfg.swarm.max_cycles == 12
+    assert cfg.swarm.max_total_llm_turns == 60
+    assert cfg.swarm.max_wall_time_sec == 3600
+    assert cfg.swarm.no_progress_cycle_limit == 2
+    assert cfg.swarm.task_timeout_sec == 300
+    assert cfg.swarm.verify_timeout_sec == 180
+    assert cfg.budgets.swarm_board_max_chars == 6000
+    assert cfg.budgets.swarm_diff_max_chars == 16000
+    assert cfg.budgets.swarm_tier1_max_chars == 2000
+    assert cfg.budgets.swarm_feedback_max_chars == 1500
+
+    # Legacy v0.4 config.toml without [swarm] or swarm_* budgets loads cleanly.
+    rika_dir = tmp_path / ".rika"
+    rika_dir.mkdir(parents=True)
+    (rika_dir / "config.toml").write_text("[room]\nmin_quorum = 2\n", encoding="utf-8")
+    legacy_cfg = load_config(rika_dir)
+    assert legacy_cfg.swarm.max_total_workers == 3
+    assert legacy_cfg.budgets.swarm_diff_max_chars == 16000
+
+    with pytest.raises(ValueError):
+        RikaConfig.model_validate({"swarm": {"orchestrator_agent": "rika"}})
+    for bad_name in ("RIKA", "../evil", "bad name", ""):
+        with pytest.raises(ValidationError):
+            SwarmConfig(orchestrator_agent=bad_name)
+        with pytest.raises(ValidationError):
+            SwarmConfig(verifier_agent=bad_name)
+
+    # Single-CLI rooms may set orchestrator_agent == verifier_agent (SELF_VERIFIED at Tier 2).
+    same_cli = SwarmConfig(orchestrator_agent="codex", verifier_agent="codex")
+    assert same_cli.orchestrator_agent == "codex"
+    assert same_cli.verifier_agent == "codex"
+
+    # Zero is valid for retries/cooldown wait, rejected for positive bounds.
+    zero_ok = SwarmConfig(
+        max_retries_per_task=0,
+        max_rate_limit_retries_per_task=0,
+        max_cooldown_wait_sec=0,
+    )
+    assert zero_ok.max_retries_per_task == 0
+    with pytest.raises(ValidationError):
+        SwarmConfig(max_concurrent_per_cli=0)
+    with pytest.raises(ValidationError):
+        SwarmConfig(max_total_llm_turns=0)
+    with pytest.raises(ValidationError):
+        BudgetConfig(swarm_feedback_max_chars=0)
+
+    # Save/load roundtrip preserves non-default [swarm] and swarm_* budget settings.
+    custom_dir = tmp_path / "custom" / ".rika"
+    custom_cfg = RikaConfig(
+        swarm=SwarmConfig(
+            orchestrator_agent="claude",
+            verifier_agent="agy",
+            orchestrator_failover=False,
+            max_concurrent_per_cli=2,
+            max_total_workers=4,
+            max_cycles=6,
+        ),
+        budgets=BudgetConfig(
+            swarm_board_max_chars=3000,
+            swarm_diff_max_chars=8000,
+            swarm_tier1_max_chars=1000,
+            swarm_feedback_max_chars=500,
+        ),
+    )
+    save_config(custom_dir, custom_cfg)
+    reloaded = load_config(custom_dir)
+    assert reloaded == custom_cfg
+

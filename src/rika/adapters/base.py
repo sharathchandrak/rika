@@ -115,6 +115,15 @@ class StreamEvent(BaseModel):
     activity: ActivityState | None = None
     detail: str | None = None
     sub_activity: str | None = None
+    task_id: int | None = None
+    role: Literal["orchestrator", "worker", "verifier"] | None = None
+
+    @field_validator("task_id", mode="before")
+    @classmethod
+    def _reject_bool_task_id(cls, value: Any) -> Any:
+        if isinstance(value, bool):
+            raise ValueError("task_id must be an integer, not bool")
+        return value
 
     @field_validator("detail", "sub_activity", mode="after")
     @classmethod
@@ -165,6 +174,8 @@ class BaseAdapter(Protocol):
         env: dict[str, str] | None = None,
         on_event: Callable[[StreamEvent], None] | None = None,
         on_spawn: Callable[[int, int | None, float | None], None] | None = None,
+        task_id: int | None = None,
+        role: Literal["orchestrator", "worker", "verifier"] | None = None,
     ) -> TurnResult: ...
 
 
@@ -494,6 +505,8 @@ class CliAdapterBase:
         env: dict[str, str] | None = None,
         on_event: Callable[[StreamEvent], None] | None = None,
         on_spawn: Callable[[int, int | None, float | None], None] | None = None,
+        task_id: int | None = None,
+        role: Literal["orchestrator", "worker", "verifier"] | None = None,
     ) -> TurnResult:
         prefix = resolve_adapter_binary(self.profile)
         if not prefix:
@@ -543,6 +556,8 @@ class CliAdapterBase:
                     activity=activity,
                     detail=detail,
                     sub_activity=sub_activity,
+                    task_id=task_id,
+                    role=role,
                 )
                 _write_stream_event(log_file, event, on_event=on_event)
 

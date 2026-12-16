@@ -51,6 +51,19 @@ _SHIM_JS_RE = re.compile(
 _SHIM_PREFIX_RE = re.compile(rf"(?i){_SHIM_VAR_PAT}[\\/]*")
 
 
+def _validate_agent_identifier(name: Any, *, context: str) -> str:
+    if (
+        not isinstance(name, str)
+        or AGENT_NAME_RE.fullmatch(name) is None
+        or name.lower() == "rika"
+    ):
+        raise ValueError(
+            f"Invalid agent name '{name}' in {context}: "
+            "must match ^[A-Za-z0-9_-]+$ and not equal 'rika'."
+        )
+    return name
+
+
 class RoomConfig(BaseModel):
     """Room execution, quorum, timeout, and session-cache settings."""
 
@@ -70,6 +83,35 @@ class BudgetConfig(BaseModel):
     decisions_max_chars: int = Field(default=4000, ge=1)
     manifest_max_chars: int = Field(default=1200, ge=1)
     delta_per_agent_max_chars: int = Field(default=1200, ge=1)
+    swarm_board_max_chars: int = Field(default=6000, ge=1)
+    swarm_diff_max_chars: int = Field(default=16000, ge=1)
+    swarm_tier1_max_chars: int = Field(default=2000, ge=1)
+    swarm_feedback_max_chars: int = Field(default=1500, ge=1)
+
+
+class SwarmConfig(BaseModel):
+    """Autonomous multi-CLI swarm orchestration and safety-bound settings."""
+
+    orchestrator_agent: str = "agy"
+    verifier_agent: str = "codex"
+    orchestrator_failover: bool = True
+    max_concurrent_per_cli: int = Field(default=1, ge=1)
+    max_total_workers: int = Field(default=3, ge=1)
+    max_total_tasks: int = Field(default=24, ge=1)
+    max_retries_per_task: int = Field(default=2, ge=0)
+    max_rate_limit_retries_per_task: int = Field(default=6, ge=0)
+    max_cooldown_wait_sec: int = Field(default=120, ge=0)
+    max_cycles: int = Field(default=12, ge=1)
+    max_total_llm_turns: int = Field(default=60, ge=1)
+    max_wall_time_sec: int = Field(default=3600, ge=1)
+    no_progress_cycle_limit: int = Field(default=2, ge=1)
+    task_timeout_sec: int = Field(default=300, ge=1)
+    verify_timeout_sec: int = Field(default=180, ge=1)
+
+    @field_validator("orchestrator_agent", "verifier_agent")
+    @classmethod
+    def _validate_role_agent(cls, value: str) -> str:
+        return _validate_agent_identifier(value, context="[swarm]")
 
 
 class BakeoffConfig(BaseModel):
@@ -149,6 +191,7 @@ class RikaConfig(BaseModel):
     room: RoomConfig = Field(default_factory=RoomConfig)
     budgets: BudgetConfig = Field(default_factory=BudgetConfig)
     bakeoff: BakeoffConfig = Field(default_factory=BakeoffConfig)
+    swarm: SwarmConfig = Field(default_factory=SwarmConfig)
     ui: UiConfig = Field(default_factory=UiConfig)
     agents: dict[str, AgentProfileConfig] = Field(default_factory=_default_agents)
 
@@ -158,15 +201,7 @@ class RikaConfig(BaseModel):
         cls, value: dict[str, AgentProfileConfig]
     ) -> dict[str, AgentProfileConfig]:
         for name in value:
-            if (
-                not isinstance(name, str)
-                or AGENT_NAME_RE.fullmatch(name) is None
-                or name.lower() == "rika"
-            ):
-                raise ValueError(
-                    f"Invalid agent name '{name}' in config.toml: "
-                    "must match ^[A-Za-z0-9_-]+$ and not equal 'rika'."
-                )
+            _validate_agent_identifier(name, context="config.toml")
         return value
 
 

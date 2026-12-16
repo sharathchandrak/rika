@@ -1144,3 +1144,330 @@ def test_lease_session_does_not_mask_body_exception_and_verify_lease_held(tmp_pa
     assert db.is_lease_active() is False
 
 
+def test_swarm_schema_migration_from_v04_and_ro_compatibility(tmp_path: Path) -> None:
+    db_path = tmp_path / "v04.sqlite"
+    conn = sqlite3.connect(db_path)
+    conn.executescript("""
+        CREATE TABLE rooms (id TEXT PRIMARY KEY, name TEXT NOT NULL, phase TEXT NOT NULL CHECK (phase IN ('INIT', 'COUNCIL', 'CRITIQUE', 'LOCKED', 'BAKEOFF')), status TEXT NOT NULL CHECK (status IN ('IDLE', 'RUNNING', 'ERROR')), current_round INTEGER NOT NULL DEFAULT 0, decisions_rev INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+        CREATE TABLE leases (room_id TEXT PRIMARY KEY REFERENCES rooms(id), lease_token TEXT NOT NULL, owner_pid INTEGER NOT NULL, owner_create_time REAL, command TEXT NOT NULL, acquired_at TEXT NOT NULL, heartbeat_at TEXT NOT NULL, expires_at TEXT NOT NULL);
+        CREATE TABLE active_processes (pid INTEGER PRIMARY KEY, pgid INTEGER, process_create_time REAL, executable TEXT NOT NULL, started_at TEXT NOT NULL, room_id TEXT NOT NULL REFERENCES rooms(id), round_no INTEGER, agent_name TEXT NOT NULL, command TEXT NOT NULL);
+        CREATE TABLE agent_health (room_id TEXT NOT NULL REFERENCES rooms(id), agent_name TEXT NOT NULL, status TEXT NOT NULL, cooldown_until TEXT, last_error TEXT, updated_at TEXT NOT NULL, reported_model TEXT, reported_for_model TEXT, reported_for_effort TEXT, PRIMARY KEY (room_id, agent_name));
+        CREATE TABLE agent_sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, room_id TEXT NOT NULL REFERENCES rooms(id), agent_name TEXT NOT NULL, cli_session_id TEXT, last_seen_seq INTEGER NOT NULL DEFAULT 0, turn_count INTEGER NOT NULL DEFAULT 0, decisions_rev INTEGER NOT NULL DEFAULT 0, cwd TEXT NOT NULL, last_turn_status TEXT, last_turn_at TEXT, is_active INTEGER NOT NULL DEFAULT 1, archived_at TEXT, model TEXT, effort TEXT);
+        CREATE TABLE rounds (id INTEGER PRIMARY KEY AUTOINCREMENT, room_id TEXT NOT NULL REFERENCES rooms(id), round_no INTEGER NOT NULL, attempt_no INTEGER NOT NULL DEFAULT 1, mode TEXT NOT NULL, status TEXT NOT NULL, quorum_required INTEGER NOT NULL, succeeded_count INTEGER NOT NULL DEFAULT 0, started_at TEXT NOT NULL, finished_at TEXT, UNIQUE (room_id, round_no));
+        CREATE TABLE events (seq INTEGER PRIMARY KEY AUTOINCREMENT, room_id TEXT NOT NULL REFERENCES rooms(id), round_no INTEGER NOT NULL, author TEXT NOT NULL, type TEXT NOT NULL, summary_md TEXT, artifact_path TEXT, exit_code INTEGER, duration_ms INTEGER, created_at TEXT NOT NULL);
+        CREATE TABLE decisions (id INTEGER PRIMARY KEY AUTOINCREMENT, room_id TEXT NOT NULL REFERENCES rooms(id), title TEXT NOT NULL, body TEXT NOT NULL, supersedes_id INTEGER REFERENCES decisions(id), locked_at TEXT NOT NULL);
+        INSERT INTO rooms VALUES ('default', 'default', 'COUNCIL', 'IDLE', 1, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+        INSERT INTO active_processes VALUES (44444, NULL, NULL, 'agy', '2026-01-01T00:00:00Z', 'default', 1, 'agy', 'council');
+    """)
+    conn.commit()
+    conn.close()
+
+    mtime_before = db_path.stat().st_mtime_ns
+    ro = ReadOnlyDatabase(db_path)
+    assert ro.get_latest_swarm_run() is None
+    assert ro.get_swarm_run("sw1") is None
+    assert ro.get_swarm_task(1) is None
+    assert ro.list_swarm_tasks("missing") == []
+    assert ro.list_swarm_controls("missing") == []
+    assert ro.list_swarm_task_attempts("missing") == []
+    legacy_procs = ro.list_active_processes()
+    assert len(legacy_procs) == 1
+    assert legacy_procs[0]["task_id"] is None and legacy_procs[0]["role"] is None
+    assert db_path.stat().st_mtime_ns == mtime_before
+
+    db = Database(db_path)
+    assert db._schema_migrated is False
+    with db.lease_session("swarm", os.getpid(), None) as tok:
+        run = db.create_swarm_run(
+            run_id="sw1",
+            goal_md="Build calculator",
+            base_branch="main",
+            base_commit="abc123",
+            integration_branch="rika/swarm/sw1/integration",
+            integration_worktree=str(tmp_path / "wt_int"),
+            orchestrator_agent="agy",
+            verifier_agent="codex",
+            max_total_workers=3,
+            review_plan=False,
+            orchestrator_decisions_rev=0,
+            lease_token=tok,
+        )
+        assert run["status"] == "RUNNING"
+        assert db._schema_migrated is True
+
+        db.update_swarm_run("sw1", orchestrator_session_id="orch-sess-1", lease_token=tok)
+        db.register_process(
+            pid=55555,
+            pgid=None,
+            create_time=None,
+            executable="codex",
+            agent_name="codex",
+            command="swarm",
+            task_id=1,
+            role="worker",
+            lease_token=tok,
+        )
+        procs = {p["pid"]: p for p in ro.list_active_processes()}
+        assert procs[55555]["task_id"] == 1
+        assert procs[55555]["role"] == "worker"
+        assert procs[44444]["task_id"] is None
+        assert procs[44444]["role"] is None
+
+        tasks = db.upsert_swarm_tasks(
+            run_id="sw1",
+            new_tasks=[
+                {
+                    "task_key": "t1",
+                    "priority": 10,
+                    "title": "T1",
+                    "description": "D1",
+                    "acceptance_criteria": ["A1"],
+                    "allowed_paths": ["src/"],
+                    "depends_on": [],
+                    "preferred_agent": None,
+                }
+            ],
+            updates=[],
+            lease_token=tok,
+        )
+        assert tasks[0]["acceptance_criteria"] == ["A1"]
+        assert tasks[0]["allowed_paths"] == ["src/"]
+        assert tasks[0]["depends_on"] == []
+        assert tasks[0]["acceptance_criteria_json"] == '["A1"]'
+        assert tasks[0]["allowed_paths_json"] == '["src/"]'
+        assert tasks[0]["depends_on_json"] == "[]"
+
+        att_id = db.create_swarm_attempt(
+            tasks[0]["id"],
+            "sw1",
+            1,
+            "codex",
+            "abc123",
+            str(tmp_path / "wt_w1"),
+            tier1_checks_configured=False,
+            lease_token=tok,
+        )
+        db.finish_swarm_attempt(
+            att_id,
+            lease_token=tok,
+            outcome="OK",
+            tier1_status="NONE_CONFIGURED",
+            tier2_verdict="FINISHED",
+            tier2_summary="Looks good",
+        )
+        assert len(ro.list_swarm_task_attempts("sw1", tasks[0]["id"])) == 1
+
+        # Atomic control queue + exit-window fence + PAUSING -> RUNNING resume
+        queued, ctrl_id, ctrl_row = db.submit_swarm_control("sw1", "INJECT", payload={"title": "Extra"})
+        assert queued is True and ctrl_id is not None and ctrl_row["status"] == "PENDING"
+        assert ctrl_row["payload"] == {"title": "Extra"}
+        assert "payload_json" in ctrl_row
+        assert db.finalize_swarm_run_if_no_pending_controls("sw1", status="COMPLETED", stop_reason="done", lease_token=tok) is False
+        db.resolve_swarm_control(ctrl_id, "APPLIED", lease_token=tok)
+        db.update_swarm_run("sw1", status="PAUSING", lease_token=tok)
+        resumed, res_id, _ = db.submit_swarm_control("sw1", "RESUME")
+        assert resumed is True and res_id is not None
+        assert db.get_swarm_run("sw1")["status"] == "RUNNING"
+
+        # lock_decision invalidates orchestrator_session_id when decisions_rev increments
+        db.lock_decision("D1", "Body", None, tok)
+        assert db.get_swarm_run("sw1")["orchestrator_session_id"] is None
+
+        db.update_swarm_task(tasks[0]["id"], status="VERIFYING", lease_token=tok)
+        att_open = db.create_swarm_attempt(tasks[0]["id"], "sw1", 2, "agy", "abc123", lease_token=tok)
+        assert att_open > att_id
+
+    # Lease released while swarm_run remained RUNNING -> startup recovery marks INTERRUPTED
+    db.reconcile_startup_recovery(lambda pid, pgid, pct: False)
+    recovered_run = db.get_swarm_run("sw1")
+    recovered_task = db.get_swarm_task(tasks[0]["id"])
+    assert recovered_run is not None and recovered_run["status"] == "INTERRUPTED"
+    assert recovered_run["stop_reason"] == "Interrupted by process exit / crash recovery"
+    assert recovered_task is not None and recovered_task["status"] == "INTERRUPTED"
+    assert ro.list_swarm_task_attempts("sw1", tasks[0]["id"])[-1]["outcome"] == "INTERRUPTED"
+
+
+def test_swarm_controls_matrix_upsert_notes_and_pre_rooms_safety(tmp_path: Path) -> None:
+    # 0. Pre-rooms transaction must not fail FK creation on swarm tables and keeps _schema_migrated=False.
+    empty_db = Database(tmp_path / "empty_pre_rooms.sqlite")
+    with empty_db._write_tx() as conn:
+        assert conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall() == []
+    assert empty_db._schema_migrated is False
+
+    db = _setup_db(tmp_path)
+    ro = ReadOnlyDatabase(db.db_path)
+
+    # Case 1: Unknown run_id -> KeyError
+    with pytest.raises(KeyError):
+        db.submit_swarm_control("missing-run", "PAUSE")
+
+    with db.lease_session("swarm", os.getpid(), None) as tok:
+        db.create_swarm_run(
+            run_id="sw-matrix",
+            goal_md="Build API",
+            base_branch="main",
+            base_commit="deadbeef",
+            integration_branch="rika/swarm/sw-matrix/integration",
+            integration_worktree=str(tmp_path / "wt_int"),
+            orchestrator_agent="agy",
+            verifier_agent="codex",
+            max_total_workers=2,
+            review_plan=True,
+            lease_token=tok,
+        )
+
+        # upsert_swarm_tasks: notes=None preserves last_feedback; non-None notes redacts & bounds; returns only affected rows
+        created = db.upsert_swarm_tasks(
+            "sw-matrix",
+            new_tasks=[
+                {
+                    "task_key": "t1",
+                    "title": "First",
+                    "description": "D1",
+                    "acceptance_criteria": ["AC1"],
+                    "allowed_paths": ["src/a"],
+                    "depends_on": [],
+                    "preferred_agent": "codex",
+                    "priority": 10,
+                },
+                {
+                    "task_key": "t2",
+                    "title": "Second",
+                    "description": "D2",
+                    "acceptance_criteria": ["AC2"],
+                    "allowed_paths": ["src/b"],
+                    "depends_on": ["t1"],
+                    "preferred_agent": None,
+                    "priority": 20,
+                },
+            ],
+            updates=[],
+            lease_token=tok,
+        )
+        assert [t["task_key"] for t in created] == ["t1", "t2"]
+        assert db.get_swarm_run("sw-matrix")["total_tasks"] == 2
+
+        updated_only = db.upsert_swarm_tasks(
+            "sw-matrix",
+            new_tasks=[],
+            updates=[
+                {
+                    "task_key": "t1",
+                    "notes": "Bearer sk-secret12345 " + ("z" * 100),
+                }
+            ],
+            lease_token=tok,
+            feedback_max_chars=40,
+        )
+        assert [t["task_key"] for t in updated_only] == ["t1"]
+        assert "sk-secret12345" not in (updated_only[0]["last_feedback"] or "")
+        assert "[REDACTED]" in (updated_only[0]["last_feedback"] or "")
+        assert len(updated_only[0]["last_feedback"] or "") == 40
+        saved_feedback = updated_only[0]["last_feedback"]
+
+        # Updating t1 with notes=None must leave last_feedback untouched
+        updated_no_notes = db.upsert_swarm_tasks(
+            "sw-matrix",
+            new_tasks=[],
+            updates=[{"task_key": "t1", "title": "First Revised", "notes": None}],
+            lease_token=tok,
+        )
+        assert updated_no_notes[0]["title"] == "First Revised"
+        assert updated_no_notes[0]["last_feedback"] == saved_feedback
+        # Decoded list + raw JSON keys present on all reads
+        ro_task = ro.get_swarm_task(created[0]["id"])
+        assert ro_task is not None
+        assert ro_task["acceptance_criteria"] == ["AC1"]
+        assert ro_task["acceptance_criteria_json"] == '["AC1"]'
+        assert ro_task["allowed_paths"] == ["src/a"]
+        assert ro_task["depends_on"] == []
+
+        # Allowlisted column rejection on update_swarm_run
+        with pytest.raises(ValueError):
+            db.update_swarm_run("sw-matrix", id="hacked", lease_token=tok)
+
+        # Case 5: Live 'swarm' lease + RUNNING:
+        # RESUME while RUNNING -> LeaseError
+        with pytest.raises(LeaseError):
+            db.submit_swarm_control("sw-matrix", "RESUME")
+
+        # PAUSE -> atomically sets PAUSING + inserts PENDING PAUSE returning ctrl_row
+        queued, pause_id, pause_row = db.submit_swarm_control("sw-matrix", "PAUSE")
+        assert queued is True and pause_id is not None
+        assert pause_row["command"] == "PAUSE"
+        assert pause_row["status"] == "PENDING"
+        assert pause_row["payload"] == {} and pause_row["payload_json"] == "{}"
+        assert db.get_swarm_run("sw-matrix")["status"] == "PAUSING"
+        assert len(db.list_pending_swarm_controls("sw-matrix")) == 1
+
+        # RESUME while PAUSING -> sets RUNNING + supersedes pending PAUSE + inserts APPLIED RESUME
+        resumed, res_id, res_row = db.submit_swarm_control("sw-matrix", "RESUME")
+        assert resumed is True and res_id is not None
+        assert res_row["command"] == "RESUME"
+        assert res_row["status"] == "APPLIED"
+        assert db.get_swarm_run("sw-matrix")["status"] == "RUNNING"
+        assert db.list_pending_swarm_controls("sw-matrix") == []
+        controls = {c["id"]: c for c in ro.list_swarm_controls("sw-matrix")}
+        assert controls[pause_id]["status"] == "APPLIED"
+        assert controls[pause_id]["error_detail"] == "Superseded by RESUME"
+
+        # PAUSE_IMMEDIATE / EDIT / OVERRIDE / CANCEL queued while RUNNING
+        for cmd in ("PAUSE_IMMEDIATE", "EDIT", "OVERRIDE", "CANCEL"):
+            q, cid, crow = db.submit_swarm_control(
+                "sw-matrix", cmd, task_id=created[0]["id"], payload={"k": cmd}
+            )
+            assert q is True and cid is not None and crow["status"] == "PENDING"
+            assert crow["payload"] == {"k": cmd}
+            db.resolve_swarm_control(cid, "REJECTED", error_detail="Bearer sk-tok999", lease_token=tok)
+            resolved = {c["id"]: c for c in ro.list_swarm_controls("sw-matrix")}[cid]
+            assert resolved["status"] == "REJECTED"
+            assert "sk-tok999" not in (resolved["error_detail"] or "")
+
+        # Case 4: Live 'swarm' lease + PAUSED (winding down) -> LeaseError
+        db.update_swarm_run("sw-matrix", status="PAUSED", lease_token=tok)
+        with pytest.raises(LeaseError):
+            db.submit_swarm_control("sw-matrix", "INJECT", payload={"title": "x"})
+
+        # Restore RUNNING before releasing lease to test Case 6
+        db.update_swarm_run("sw-matrix", status="RUNNING", lease_token=tok)
+
+    # Case 6: No live lease + RUNNING/PAUSING -> LeaseError
+    with pytest.raises(LeaseError):
+        db.submit_swarm_control("sw-matrix", "PAUSE")
+
+    # Case 3: Live non-'swarm' lease -> LeaseError
+    with db.lease_session("council", os.getpid(), None) as non_swarm_tok:
+        with pytest.raises(LeaseError):
+            db.submit_swarm_control("sw-matrix", "INJECT", payload={"title": "blocked"})
+
+        # Set PAUSED under non-swarm lease, then release to test Case 7
+        db.update_swarm_run("sw-matrix", status="PAUSED", lease_token=non_swarm_tok)
+
+    # Case 7: No live lease + PAUSED/INTERRUPTED
+    for bad_cmd in ("PAUSE", "PAUSE_IMMEDIATE", "RESUME"):
+        with pytest.raises(ValueError):
+            db.submit_swarm_control("sw-matrix", bad_cmd)
+    for direct_cmd in ("CANCEL", "INJECT", "EDIT", "OVERRIDE"):
+        queued, cid, run_row = db.submit_swarm_control("sw-matrix", direct_cmd)
+        assert queued is False and cid is None and run_row["id"] == "sw-matrix"
+
+    with db.lease_session("swarm_ctrl", os.getpid(), None) as ctrl_tok:
+        applied_id = db.record_applied_swarm_control(
+            "sw-matrix", "INJECT", payload={"title": "Direct"}, lease_token=ctrl_tok
+        )
+        assert applied_id > 0
+        assert db.finalize_swarm_run_if_no_pending_controls(
+            "sw-matrix", status="COMPLETED", stop_reason="All done", lease_token=ctrl_tok
+        ) is True
+        finished_run = db.get_swarm_run("sw-matrix")
+        assert finished_run is not None
+        assert finished_run["status"] == "COMPLETED"
+        assert finished_run["finished_at"] is not None
+
+    # Case 2: Terminal status -> ValueError
+    for terminal_cmd in ("PAUSE", "RESUME", "INJECT"):
+        with pytest.raises(ValueError):
+            db.submit_swarm_control("sw-matrix", terminal_cmd)
+
+
+
