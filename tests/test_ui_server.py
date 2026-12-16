@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import os
 import shutil
 import signal
 import socket
 import sqlite3
+import subprocess
 import sys
 import threading
 import time
@@ -1890,6 +1892,7 @@ def test_unified_error_mapping_precedence() -> None:
         RepoScopeError,
         RoomNotInitializedError,
     )
+    from rika.swarm import SwarmError
     from rika.ui_server import _error_message_for_exception, _error_status_for_exception
 
     class _Dummy(BaseModel):
@@ -1935,6 +1938,9 @@ def test_unified_error_mapping_precedence() -> None:
     assert _error_status_for_exception(ArtifactNotFoundError("missing")) == 404
     assert _error_status_for_exception(FileNotFoundError("no file")) == 404
     assert _error_status_for_exception(KeyError("missing_key")) == 404
+    assert _error_status_for_exception(SwarmError("swarm 404", status_code=404)) == 404
+    assert _error_status_for_exception(SwarmError("swarm 409", status_code=409)) == 409
+    assert _error_status_for_exception(SwarmError("swarm 400", status_code=400)) == 400
 
     # 4. Validation / query / value / TOML / LookupError / domain errors -> 400
     for exc in (
@@ -2959,6 +2965,1186 @@ def test_discover_models_cache_only_does_not_evict_concurrent_cross_fingerprint_
             assert disk_read_calls == 1
 
     anyio.run(_run_race)
+
+
+def _git_cmd(repo: Path, *args: str) -> str:
+    proc = subprocess.run(
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        stdin=subprocess.DEVNULL,
+        check=True,
+    )
+    return proc.stdout
+
+
+def _init_swarm_git_repo(tmp_path: Path) -> Path:
+    repo = tmp_path / "swarm_repo"
+    repo.mkdir(parents=True, exist_ok=True)
+    _git_cmd(repo, "init", "-b", "main")
+    _git_cmd(repo, "config", "user.name", "Rika Test")
+    _git_cmd(repo, "config", "user.email", "rika-test@example.com")
+    (repo / "src").mkdir(parents=True, exist_ok=True)
+    (repo / "src" / "base.py").write_text("BASE = 1\n", encoding="utf-8")
+    _git_cmd(repo, "add", "src/base.py")
+    _git_cmd(repo, "commit", "-m", "initial commit")
+
+    init_blackboard(repo)
+    _git_cmd(repo, "add", ".gitignore")
+    _git_cmd(repo, "commit", "-m", "add gitignore")
+    atomic_write_text(repo / ".rika" / "BRIEF.md", "# Swarm Task\n\nImplement feature.\n")
+    return repo
+
+
+def test_swarm_http_endpoints_auth_csrf_patch_202_and_diff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rika.ui_server as ui_server
+    from rika.config import load_config
+    from rika.swarm import SwarmRunSummary
+
+    _setup_cache_env(tmp_path, monkeypatch)
+    repo = _init_swarm_git_repo(tmp_path)
+    base_url = "http://127.0.0.1:43230"
+
+    app, launch_token, bearer_token = ui_server.create_ui_app(repo, bound_port=43230)
+    bearer_hdr = {"Authorization": f"Bearer {bearer_token}"}
+
+    # 1) Host/auth precedence on GET /api/swarm and PATCH /api/swarm/tasks/1
+    forged = _asgi_request(
+        app,
+        "GET",
+        "/api/swarm",
+        base_url=base_url,
+        headers={"Host": "evil.example:43230"},
+    )
+    assert forged.status_code == 403
+    _assert_security_headers(forged.headers)
+
+    unauth_get = _asgi_request(app, "GET", "/api/swarm", base_url=base_url)
+    assert unauth_get.status_code == 401
+    _assert_security_headers(unauth_get.headers)
+
+    unauth_patch = _asgi_request(
+        app,
+        "PATCH",
+        "/api/swarm/tasks/1",
+        base_url=base_url,
+        json_body={"title": "Unauth"},
+    )
+    assert unauth_patch.status_code == 401
+    _assert_security_headers(unauth_patch.headers)
+
+    # 2) Valid GET /api/swarm returns empty swarm state & /api/state preserves exact 12 keys.
+    swarm_get = _asgi_request(app, "GET", "/api/swarm", base_url=base_url, headers=bearer_hdr)
+    assert swarm_get.status_code == 200
+    assert swarm_get.json() == {
+        "run": None,
+        "tasks": [],
+        "controls": [],
+        "attempts": [],
+        "board_md": "",
+    }
+    _assert_security_headers(swarm_get.headers)
+
+    state_get = _asgi_request(app, "GET", "/api/state", base_url=base_url, headers=bearer_hdr)
+    assert state_get.status_code == 200
+    assert set(state_get.json().keys()) == {
+        "room",
+        "quorum",
+        "lease_active",
+        "brief_md",
+        "decisions_md",
+        "manifest_md",
+        "decisions",
+        "agents",
+        "rounds",
+        "events",
+        "artifacts",
+        "worktrees",
+    }
+
+    # 3) Cookie CSRF enforcement across POST & PATCH Swarm endpoints.
+    auth_resp = _asgi_request(app, "GET", f"/auth?token={launch_token}", base_url=base_url)
+    assert auth_resp.status_code == 303
+    session_cookie = auth_resp.cookies.get("rika_session")
+    assert session_cookie
+    csrf_headers = {
+        "Origin": base_url,
+        "Sec-Fetch-Site": "same-origin",
+    }
+
+    for method, target, body in (
+        ("PATCH", "/api/swarm/tasks/1", {"title": "CSRF test"}),
+        ("POST", "/api/swarm/start", {"goal": "CSRF"}),
+        ("POST", "/api/swarm/pause", {}),
+        ("POST", "/api/swarm/resume", {}),
+        ("POST", "/api/swarm/cancel", {}),
+        ("POST", "/api/swarm/config", {"orchestrator_agent": "agy"}),
+        ("POST", "/api/swarm/tasks", {"title": "CSRF inject"}),
+        ("POST", "/api/swarm/tasks/1/override", {"to_status": "QUEUED"}),
+        ("POST", "/api/swarm/promote", {}),
+        ("POST", "/api/swarm/clean", {}),
+    ):
+        for bad_csrf in (
+            {},
+            {"Origin": base_url},
+            {"Sec-Fetch-Site": "same-origin"},
+            {"Origin": "http://evil.example:43230", "Sec-Fetch-Site": "same-origin"},
+            {"Origin": base_url, "Sec-Fetch-Site": "cross-site"},
+        ):
+            rej = _asgi_request(
+                app,
+                method,
+                target,
+                base_url=base_url,
+                headers=bad_csrf,
+                cookies={"rika_session": session_cookie},
+                json_body=body,
+            )
+            assert rej.status_code == 403, f"Expected 403 on {method} {target} with {bad_csrf}"
+            _assert_security_headers(rej.headers)
+
+    # 4) Strict Pydantic validation (empty fields_set, explicit null, strict types, extra fields).
+    for target, bad_body in (
+        ("/api/swarm/config", {}),
+        ("/api/swarm/config", {"orchestrator_agent": None}),
+        ("/api/swarm/config", {"verifier_agent": None}),
+        ("/api/swarm/config", {"max_concurrent_per_cli": None}),
+        ("/api/swarm/config", {"max_concurrent_per_cli": True}),
+        ("/api/swarm/config", {"max_concurrent_per_cli": 0}),
+        ("/api/swarm/config", {"orchestrator_agent": "agy", "extra": 1}),
+        ("/api/swarm/start", {"goal": "x", "from_brief": True}),
+        ("/api/swarm/start", {"max_workers": True}),
+        ("/api/swarm/start", {"max_workers": 0}),
+        ("/api/swarm/start", {"from_brief": None}),
+        ("/api/swarm/start", {"goal": "x", "extra": 1}),
+        ("/api/swarm/pause", {"immediate": None}),
+        ("/api/swarm/pause", {"immediate": "yes"}),
+        ("/api/swarm/tasks", {}),
+        ("/api/swarm/tasks", {"title": "T", "description": None}),
+        ("/api/swarm/tasks", {"title": "T", "priority": None}),
+        ("/api/swarm/tasks", {"title": "T", "priority": True}),
+        ("/api/swarm/tasks", {"title": "T", "extra": 1}),
+        ("/api/swarm/tasks/1/override", {}),
+        ("/api/swarm/tasks/1/override", {"to_status": "BOGUS"}),
+        ("/api/swarm/tasks/1/override", {"to_status": "FINISHED", "approve_external": False}),
+        ("/api/swarm/tasks/1/override", {"to_status": "QUEUED", "approve_external": None}),
+        ("/api/swarm/promote", {"merge": None}),
+        ("/api/swarm/resume", {"unexpected": True}),
+        ("/api/swarm/cancel", {"unexpected": True}),
+        ("/api/swarm/clean", {"unexpected": True}),
+    ):
+        bad_resp = _asgi_request(
+            app,
+            "POST",
+            target,
+            base_url=base_url,
+            headers=bearer_hdr,
+            json_body=bad_body,
+        )
+        assert bad_resp.status_code == 400, (
+            f"Expected 400 for POST {target} {bad_body!r}, got {bad_resp.status_code}: {bad_resp.text}"
+        )
+        _assert_security_headers(bad_resp.headers)
+
+    for bad_patch in (
+        {},
+        {"title": None},
+        {"description": None},
+        {"allowed_paths": None},
+        {"depends_on": None},
+        {"acceptance_criteria": None},
+        {"priority": None},
+        {"priority": True},
+        {"title": "Valid", "extra": 1},
+    ):
+        patch_bad = _asgi_request(
+            app,
+            "PATCH",
+            "/api/swarm/tasks/1",
+            base_url=base_url,
+            headers=bearer_hdr,
+            json_body=bad_patch,
+        )
+        assert patch_bad.status_code == 400, (
+            f"Expected 400 for PATCH {bad_patch!r}, got {patch_bad.status_code}: {patch_bad.text}"
+        )
+        _assert_security_headers(patch_bad.headers)
+
+    # Valid POST /api/swarm/config via cookie + CSRF.
+    cfg_ok = _asgi_request(
+        app,
+        "POST",
+        "/api/swarm/config",
+        base_url=base_url,
+        headers=csrf_headers,
+        cookies={"rika_session": session_cookie},
+        json_body={"orchestrator_agent": "codex", "max_concurrent_per_cli": 2},
+    )
+    assert cfg_ok.status_code == 200
+    assert cfg_ok.json()["orchestrator_agent"] == "codex"
+    assert cfg_ok.json()["max_concurrent_per_cli"] == 2
+    assert load_config(repo / ".rika").swarm.orchestrator_agent == "codex"
+
+    # 5) GET /api/swarm/tasks/{task_id}/diff parameter validation and 404 checks.
+    for bad_diff_url in (
+        "/api/swarm/tasks/abc/diff",
+        "/api/swarm/tasks/0/diff",
+        "/api/swarm/tasks/-1/diff",
+        "/api/swarm/tasks/1/diff?offset=-1",
+        "/api/swarm/tasks/1/diff?offset=abc",
+        "/api/swarm/tasks/1/diff?max_chars=0",
+        "/api/swarm/tasks/1/diff?max_chars=-5",
+        "/api/swarm/tasks/1/diff?max_chars=abc",
+        "/api/swarm/tasks/1/diff?max_chars=100001",
+    ):
+        r_diff_bad = _asgi_request(app, "GET", bad_diff_url, base_url=base_url, headers=bearer_hdr)
+        assert r_diff_bad.status_code == 400, (
+            f"Expected 400 for {bad_diff_url}, got {r_diff_bad.status_code}: {r_diff_bad.text}"
+        )
+        _assert_security_headers(r_diff_bad.headers)
+
+    missing_task_diff = _asgi_request(
+        app, "GET", "/api/swarm/tasks/999/diff", base_url=base_url, headers=bearer_hdr
+    )
+    assert missing_task_diff.status_code == 404
+    missing_run_pause = _asgi_request(
+        app, "POST", "/api/swarm/pause", base_url=base_url, headers=bearer_hdr, json_body={}
+    )
+    assert missing_run_pause.status_code == 404
+
+    # 6) Non-blocking 202 start/resume, PAUSING -> RUNNING wake, 409 guards, PATCH, override, diff, promote, clean.
+    db = Database(repo / ".rika" / "state.sqlite")
+    coord_calls: list[dict[str, Any]] = []
+    coord_entered = asyncio.Event()
+    resume_calls: list[bool] = []
+    orig_prepare_resume = ui_server.prepare_swarm_resume
+
+    def _spy_prepare_resume(repo_root: Path, *, hold_lease: bool = False) -> Any:
+        resume_calls.append(hold_lease)
+        return orig_prepare_resume(repo_root, hold_lease=hold_lease)
+
+    monkeypatch.setattr(ui_server, "prepare_swarm_resume", _spy_prepare_resume)
+
+    async def _fake_coordinator(
+        repo_root: Path,
+        run_id: str,
+        *,
+        lease_token: str | None = None,
+        wake_event: asyncio.Event | None = None,
+        on_event: Any = None,
+    ) -> SwarmRunSummary:
+        del on_event
+        coord_calls.append({"run_id": run_id, "lease_token": lease_token})
+        coord_entered.set()
+        local_db = Database(repo_root / ".rika" / "state.sqlite")
+        try:
+            while True:
+                assert wake_event is not None
+                await wake_event.wait()
+                wake_event.clear()
+                pending = local_db.list_pending_swarm_controls(run_id)
+                for ctrl in pending:
+                    cmd = str(ctrl["command"])
+                    if cmd == "RESUME":
+                        local_db.update_swarm_run(run_id, status="RUNNING", lease_token=lease_token)
+                        local_db.resolve_swarm_control(int(ctrl["id"]), "APPLIED", lease_token=lease_token)
+                    elif cmd == "PAUSE_IMMEDIATE":
+                        local_db.update_swarm_run(
+                            run_id,
+                            status="PAUSED",
+                            stop_reason="Paused immediately",
+                            lease_token=lease_token,
+                        )
+                        local_db.resolve_swarm_control(int(ctrl["id"]), "APPLIED", lease_token=lease_token)
+                        run_row = local_db.get_swarm_run(run_id)
+                        assert run_row is not None
+                        return SwarmRunSummary(
+                            run_id=run_id,
+                            status="PAUSED",
+                            base_branch=str(run_row["base_branch"]),
+                            integration_branch=str(run_row["integration_branch"]),
+                            cycle_count=int(run_row["cycle_count"]),
+                            total_tasks=0,
+                            finished_tasks=0,
+                            unfinished_tasks=0,
+                            stop_reason="Paused immediately",
+                        )
+                    elif cmd == "CANCEL":
+                        local_db.update_swarm_run(
+                            run_id,
+                            status="CANCELLED",
+                            stop_reason="Cancelled by user",
+                            lease_token=lease_token,
+                        )
+                        local_db.resolve_swarm_control(int(ctrl["id"]), "APPLIED", lease_token=lease_token)
+                        run_row = local_db.get_swarm_run(run_id)
+                        assert run_row is not None
+                        return SwarmRunSummary(
+                            run_id=run_id,
+                            status="CANCELLED",
+                            base_branch=str(run_row["base_branch"]),
+                            integration_branch=str(run_row["integration_branch"]),
+                            cycle_count=int(run_row["cycle_count"]),
+                            total_tasks=0,
+                            finished_tasks=0,
+                            unfinished_tasks=0,
+                            stop_reason="Cancelled by user",
+                        )
+        finally:
+            if lease_token is not None:
+                try:
+                    local_db.release_lease(lease_token)
+                except LeaseError:
+                    pass
+
+    monkeypatch.setattr(ui_server, "execute_swarm_coordinator", _fake_coordinator)
+
+    async def _run_lifecycle() -> None:
+        transport = httpx.ASGITransport(app=app)
+        try:
+            async with httpx.AsyncClient(
+                transport=transport,
+                base_url=base_url,
+                headers=bearer_hdr,
+                trust_env=False,
+            ) as client:
+                # Start -> 202 Accepted, spawns app.state.swarm_task
+                start_resp = await client.post("/api/swarm/start", json={"goal": "Ship Swarm UI"})
+                assert start_resp.status_code == 202
+                start_data = start_resp.json()
+                assert start_data["status"] == "RUNNING"
+                run_id = start_data["run_id"]
+                await asyncio.wait_for(coord_entered.wait(), timeout=2.0)
+
+                first_task = app.state.swarm_task
+                assert first_task is not None and not first_task.done()
+
+                # Concurrent start / config / resume while RUNNING -> 409
+                assert (await client.post("/api/swarm/start", json={"goal": "Duplicate"})).status_code == 409
+                assert (
+                    await client.post("/api/swarm/config", json={"max_concurrent_per_cli": 3})
+                ).status_code == 409
+                assert (await client.post("/api/swarm/resume", json={})).status_code == 409
+
+                # Graceful pause -> PAUSING; then resume while PAUSING -> 202 waking SAME task!
+                pause_resp = await client.post("/api/swarm/pause", json={})
+                assert pause_resp.status_code == 200
+                assert pause_resp.json()["status"] == "PAUSING"
+                assert pause_resp.json()["queued"] is True
+
+                resume_pausing = await client.post("/api/swarm/resume", json={})
+                assert resume_pausing.status_code == 202
+                assert resume_pausing.json()["run_id"] == run_id
+                assert resume_pausing.json()["status"] == "RUNNING"
+                assert resume_calls[-1] is False
+                assert app.state.swarm_task is first_task
+                await anyio.sleep(0.05)
+                latest_after_wake = db.get_swarm_run(run_id)
+                assert latest_after_wake is not None and latest_after_wake["status"] == "RUNNING"
+
+                # If swarm_task is still alive while DB is PAUSED, resume MUST return 409 BEFORE mutating DB!
+                held_tok = coord_calls[-1]["lease_token"]
+                db.update_swarm_run(run_id, status="PAUSED", lease_token=held_tok)
+                conflict_paused = await client.post("/api/swarm/resume", json={})
+                assert conflict_paused.status_code == 409
+                still_paused = db.get_swarm_run(run_id)
+                assert still_paused is not None and still_paused["status"] == "PAUSED"
+                db.update_swarm_run(run_id, status="RUNNING", lease_token=held_tok)
+
+                # Immediate pause stops coordinator task cleanly.
+                pause_now = await client.post("/api/swarm/pause", json={"immediate": True})
+                assert pause_now.status_code == 200
+                await asyncio.wait_for(first_task, timeout=2.0)
+                assert app.state.swarm_task is None
+                paused_row = db.get_swarm_run(run_id)
+                assert paused_row is not None and paused_row["status"] == "PAUSED"
+
+                # Idle inject -> 200 APPLIED
+                inj_resp = await client.post(
+                    "/api/swarm/tasks",
+                    json={
+                        "title": "Implement endpoint",
+                        "description": "Add diff view",
+                        "allowed_paths": ["src/base.py"],
+                        "preferred_agent": "agy",
+                        "priority": 10,
+                    },
+                )
+                assert inj_resp.status_code == 200
+                inj_data = inj_resp.json()
+                assert inj_data["queued"] is False
+                assert inj_data["status"] == "APPLIED"
+                task_id = int(inj_data["task"]["id"])
+
+                # Task with no diff yet -> 404
+                no_diff = await client.get(f"/api/swarm/tasks/{task_id}/diff")
+                assert no_diff.status_code == 404
+
+                # Valid PATCH via cookie + CSRF headers clears preferred_agent with explicit null!
+                async with httpx.AsyncClient(
+                    transport=transport,
+                    base_url=base_url,
+                    cookies={"rika_session": session_cookie},
+                    headers=csrf_headers,
+                    trust_env=False,
+                ) as cookie_client:
+                    patch_ok = await cookie_client.patch(
+                        f"/api/swarm/tasks/{task_id}",
+                        json={
+                            "title": "Edited endpoint",
+                            "priority": 42,
+                            "preferred_agent": None,
+                        },
+                    )
+                    assert patch_ok.status_code == 200
+                    patch_data = patch_ok.json()
+                    assert patch_data["task"]["title"] == "Edited endpoint"
+                    assert patch_data["task"]["priority"] == 42
+                    assert patch_data["task"]["preferred_agent"] is None
+
+                # Override task to FINISHED
+                ovr_ok = await client.post(
+                    f"/api/swarm/tasks/{task_id}/override",
+                    json={
+                        "to_status": "FINISHED",
+                        "reason": "Human verified",
+                        "approve_external": True,
+                    },
+                )
+                assert ovr_ok.status_code == 200
+                assert ovr_ok.json()["task"]["status"] == "FINISHED"
+
+                # Task diff pagination, redaction, missing file (404), and symlink/path escape (403)
+                diff_rel = f".rika/artifacts/swarm_{run_id}_t{task_id}_a1.diff"
+                diff_abs = repo / diff_rel
+                diff_abs.parent.mkdir(parents=True, exist_ok=True)
+                atomic_write_text(
+                    diff_abs,
+                    "diff --git a/src/base.py b/src/base.py\n+TOKEN=sk-secret9999\n",
+                )
+                lease = db.acquire_lease("test", os.getpid(), get_process_create_time(os.getpid()))
+                try:
+                    db.update_swarm_task(task_id, last_diff_path=diff_rel, lease_token=lease)
+                finally:
+                    db.release_lease(lease)
+
+                slice1 = await client.get(
+                    f"/api/swarm/tasks/{task_id}/diff?offset=0&max_chars=15"
+                )
+                assert slice1.status_code == 200
+                assert slice1.headers["content-type"].startswith("text/plain")
+                assert slice1.headers.get("x-rika-truncated") == "true"
+                assert slice1.headers.get("x-rika-next-offset") == "15"
+                assert len(slice1.text) == 15
+
+                slice2 = await client.get(
+                    f"/api/swarm/tasks/{task_id}/diff?offset=15&max_chars=1000"
+                )
+                assert slice2.status_code == 200
+                assert slice2.headers.get("x-rika-truncated") == "false"
+                assert "x-rika-next-offset" not in slice2.headers
+                full_diff = slice1.text + slice2.text
+                assert "sk-secret9999" not in full_diff
+                assert "[REDACTED]" in full_diff
+
+                # Missing diff file on disk -> 404; symlinked diff file -> 403
+                outside_diff = tmp_path / "outside.diff"
+                outside_diff.write_text("TOP SECRET DIFF\n", encoding="utf-8")
+                diff_abs.unlink()
+                missing_disk = await client.get(f"/api/swarm/tasks/{task_id}/diff")
+                assert missing_disk.status_code == 404
+                try:
+                    os.symlink(outside_diff, diff_abs)
+                    sym_created = True
+                except (OSError, NotImplementedError):
+                    sym_created = False
+                if sym_created:
+                    sym_diff_resp = await client.get(f"/api/swarm/tasks/{task_id}/diff")
+                    assert sym_diff_resp.status_code == 403
+                    diff_abs.unlink()
+
+                # Unsafe last_diff_path traversal -> 403
+                lease = db.acquire_lease("test", os.getpid(), get_process_create_time(os.getpid()))
+                try:
+                    db.update_swarm_task(
+                        task_id, last_diff_path=".rika/artifacts/../config.toml", lease_token=lease
+                    )
+                finally:
+                    db.release_lease(lease)
+                escape_diff = await client.get(f"/api/swarm/tasks/{task_id}/diff")
+                assert escape_diff.status_code == 403
+
+                # Promote while PAUSED with allow_partial=True -> 200 SwarmPromoteResult JSON
+                prom_resp = await client.post(
+                    "/api/swarm/promote", json={"allow_partial": True}
+                )
+                assert prom_resp.status_code == 200
+                prom_data = prom_resp.json()
+                assert prom_data["run_id"] == run_id
+                assert prom_data["target_branch"] == "main"
+                assert prom_data["strategy"] == "ff-only"
+
+                # Resume from PAUSED spawns a NEW background coordinator task (hold_lease=True)
+                coord_entered.clear()
+                resumed = await client.post("/api/swarm/resume", json={})
+                assert resumed.status_code == 202
+                assert resumed.json()["status"] == "RUNNING"
+                assert resume_calls[-1] is True
+                await asyncio.wait_for(coord_entered.wait(), timeout=2.0)
+                second_task = app.state.swarm_task
+                assert second_task is not None and second_task is not first_task
+
+                # Cancel stops second_task cleanly -> CANCELLED
+                cancel_resp = await client.post("/api/swarm/cancel", json={})
+                assert cancel_resp.status_code == 200
+                await asyncio.wait_for(second_task, timeout=2.0)
+                assert app.state.swarm_task is None
+                cancelled_row = db.get_swarm_run(run_id)
+                assert cancelled_row is not None and cancelled_row["status"] == "CANCELLED"
+
+                # Clean -> 200 SwarmCleanSummary JSON
+                clean_resp = await client.post("/api/swarm/clean", json={})
+                assert clean_resp.status_code == 200
+                clean_data = clean_resp.json()
+                assert clean_data["cleaned_runs"] >= 1
+                assert "removed_worktrees" in clean_data
+        finally:
+            pending_task = getattr(app.state, "swarm_task", None)
+            if pending_task is not None and not pending_task.done():
+                pending_task.cancel()
+                try:
+                    await pending_task
+                except BaseException:
+                    pass
+
+    anyio.run(_run_lifecycle)
+
+
+def test_ui_stream_emits_swarm_event_bounds_replay_to_200_and_preserves_role_task_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rika.ui_server as ui_server
+    from rika.ui_server import (
+        _read_new_stream_lines,
+        _redact_stream_line,
+        create_ui_app,
+        serve_ui,
+    )
+
+    _setup_cache_env(tmp_path, monkeypatch)
+    repo = _init_swarm_git_repo(tmp_path)
+    db = Database(repo / ".rika" / "state.sqlite")
+    base_url = "http://127.0.0.1:43231"
+
+    # 1) When no swarm run exists, ?once=1 emits snapshot but NOT event: swarm.
+    app_idle, _, bearer_idle = create_ui_app(repo, bound_port=43231)
+    idle_sse = _asgi_request(
+        app_idle,
+        "GET",
+        "/api/stream?once=1",
+        base_url=base_url,
+        headers={"Authorization": f"Bearer {bearer_idle}"},
+    )
+    assert idle_sse.status_code == 200
+    assert "event: snapshot\n" in idle_sse.text
+    assert "event: swarm\n" not in idle_sse.text
+
+    # 2) Unit-check _redact_stream_line role/task_id retention, stripping, and filename fallback.
+    preserved = json.loads(
+        _redact_stream_line(
+            json.dumps(
+                {
+                    "agent_name": "agy",
+                    "kind": "tool",
+                    "text": "ok",
+                    "timestamp": "2026-12-16T00:00:00Z",
+                    "task_id": 99,
+                    "role": "verifier",
+                }
+            ),
+            replay=True,
+            source_name="swarm_run-1_t7_a1_worker_agy.ndjson",
+        )
+    )
+    assert preserved["task_id"] == 99
+    assert preserved["role"] == "verifier"
+
+    stripped_invalid = json.loads(
+        _redact_stream_line(
+            json.dumps(
+                {
+                    "agent_name": "agy",
+                    "kind": "status",
+                    "text": "ok",
+                    "timestamp": "2026-12-16T00:00:00Z",
+                    "task_id": True,
+                    "role": "superuser",
+                }
+            ),
+            replay=False,
+        )
+    )
+    assert "task_id" not in stripped_invalid
+    assert "role" not in stripped_invalid
+
+    orch_fallback = json.loads(
+        _redact_stream_line(
+            json.dumps(
+                {
+                    "agent_name": "agy",
+                    "kind": "stdout",
+                    "text": "planning",
+                    "timestamp": "2026-12-16T00:00:00Z",
+                    "task_id": None,
+                    "role": None,
+                }
+            ),
+            replay=True,
+            source_name="swarm_run-1_c0_orch_agy.ndjson",
+        )
+    )
+    assert "task_id" not in orch_fallback
+    assert orch_fallback["role"] == "orchestrator"
+
+    # 3) Create swarm run + 250 NDJSON lines across 4 chronological files.
+    lease = db.acquire_lease("test", os.getpid(), get_process_create_time(os.getpid()))
+    try:
+        db.create_swarm_run(
+            run_id="run-1",
+            goal_md="Test SSE",
+            base_branch="main",
+            base_commit="deadbeef",
+            integration_branch="rika/swarm/run-1/integration",
+            integration_worktree=str(tmp_path / "int_wt"),
+            orchestrator_agent="agy",
+            verifier_agent="codex",
+            max_total_workers=2,
+            review_plan=False,
+            lease_token=lease,
+        )
+        db.upsert_swarm_tasks(
+            "run-1",
+            new_tasks=[
+                {
+                    "task_key": "t1",
+                    "title": "Task One",
+                    "description": "",
+                    "acceptance_criteria": [],
+                    "allowed_paths": ["*"],
+                    "depends_on": [],
+                    "preferred_agent": "codex",
+                    "priority": 100,
+                }
+            ],
+            updates=[],
+            lease_token=lease,
+        )
+    finally:
+        db.release_lease(lease)
+
+    staging_root = get_staging_root(repo)
+    streams_dir = staging_root / "streams"
+    streams_dir.mkdir(parents=True, exist_ok=True)
+
+    f1 = streams_dir / "council_r1_a1_agy.ndjson"
+    f2 = streams_dir / "swarm_run-1_c0_orch_agy.ndjson"
+    f3 = streams_dir / "swarm_run-1_t7_a1_worker_codex.ndjson"
+    f4 = streams_dir / "swarm_run-1_t8_a1_verifier_claude.ndjson"
+
+    def _write_lines(path: Path, start: int, count: int, mtime: float, builder: Any) -> None:
+        rows = [json.dumps(builder(i)) for i in range(start, start + count)]
+        path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        os.utime(path, (mtime, mtime))
+
+    _write_lines(
+        f1,
+        0,
+        40,
+        1000.0,
+        lambda i: {
+            "agent_name": "agy",
+            "kind": "stdout",
+            "text": f"line-{i}",
+            "timestamp": "2026-12-16T00:00:00Z",
+        },
+    )
+    _write_lines(
+        f2,
+        40,
+        20,
+        2000.0,
+        lambda i: {
+            "agent_name": "agy",
+            "kind": "stdout",
+            "text": f"line-{i}",
+            "timestamp": "2026-12-16T00:00:01Z",
+        },
+    )
+    _write_lines(
+        f3,
+        60,
+        185,
+        3000.0,
+        lambda i: {
+            "agent_name": "codex",
+            "kind": "stdout",
+            "text": f"line-{i} sk-streamsecret123" if i == 100 else f"line-{i}",
+            "timestamp": "2026-12-16T00:00:02Z",
+            **({"task_id": 99, "role": "verifier"} if i == 60 else {}),
+        },
+    )
+    _write_lines(
+        f4,
+        245,
+        5,
+        4000.0,
+        lambda i: {
+            "agent_name": "claude",
+            "kind": "stdout",
+            "text": f"line-{i}",
+            "timestamp": "2026-12-16T00:00:03Z",
+        },
+    )
+
+    # Verify _read_new_stream_lines advances offsets & partials across ALL files before slicing [-200:].
+    offsets: dict[Path, int] = {}
+    partials: dict[Path, bytes] = {}
+    bounded = _read_new_stream_lines(
+        streams_dir,
+        offsets,
+        partials,
+        True,
+        replay=True,
+        staging_root=staging_root,
+        max_replay_lines=200,
+    )
+    assert len(bounded) == 200
+    assert offsets[f1] == f1.stat().st_size
+    assert offsets[f2] == f2.stat().st_size
+    assert offsets[f3] == f3.stat().st_size
+    assert offsets[f4] == f4.stat().st_size
+    assert _read_new_stream_lines(
+        streams_dir, offsets, partials, False, replay=False, staging_root=staging_root
+    ) == []
+
+    # 4) GET /api/stream?once=1 emits event: swarm + bounded 200 stream lines with role/task_id.
+    app, _, bearer = create_ui_app(repo, bound_port=43231)
+    assert ui_server._MAX_INITIAL_STREAM_LINES == 200
+    once_resp = _asgi_request(
+        app,
+        "GET",
+        "/api/stream?once=1",
+        base_url=base_url,
+        headers={"Authorization": f"Bearer {bearer}"},
+    )
+    assert once_resp.status_code == 200
+
+    parsed_events: list[tuple[str, dict[str, Any]]] = []
+    cur_evt: str | None = None
+    for line in once_resp.text.splitlines():
+        if line.startswith("event: "):
+            cur_evt = line.removeprefix("event: ")
+        elif line.startswith("data: ") and cur_evt is not None:
+            parsed_events.append((cur_evt, json.loads(line.removeprefix("data: "))))
+            cur_evt = None
+
+    swarm_events = [data for evt, data in parsed_events if evt == "swarm"]
+    assert len(swarm_events) == 1
+    assert swarm_events[0]["run"]["id"] == "run-1"
+    assert len(swarm_events[0]["tasks"]) == 1
+
+    stream_payloads = [data for evt, data in parsed_events if evt == "stream"]
+    assert len(stream_payloads) == 200
+    assert all(p["replay"] is True for p in stream_payloads)
+    assert stream_payloads[0]["text"] == "line-50"
+    assert stream_payloads[-1]["text"] == "line-249"
+    # Orch fallback (lines 50..59)
+    assert stream_payloads[0]["role"] == "orchestrator"
+    assert "task_id" not in stream_payloads[0]
+    # Explicit valid values preserved (line 60 -> index 10)
+    assert stream_payloads[10]["task_id"] == 99
+    assert stream_payloads[10]["role"] == "verifier"
+    # Worker fallback + secret redaction (line 100 -> index 50)
+    assert stream_payloads[50]["task_id"] == 7
+    assert stream_payloads[50]["role"] == "worker"
+    assert "sk-streamsecret123" not in stream_payloads[50]["text"]
+    assert "[REDACTED]" in stream_payloads[50]["text"]
+    # Verifier fallback (line 245 -> index 195)
+    assert stream_payloads[195]["task_id"] == 8
+    assert stream_payloads[195]["role"] == "verifier"
+
+    # 5) Live SSE emits newly appended lines (never skipped lines 0..49) and 1 Hz swarm changes.
+    monkeypatch.setattr(ui_server, "_STREAM_POLL_STEP_SEC", 0.05)
+    monkeypatch.setattr(ui_server, "_STREAM_POLL_STEPS", 1)
+    monkeypatch.setattr(ui_server, "_STATE_POLL_INTERVAL_SEC", 0.1)
+
+    ready_event = threading.Event()
+    handles: list[ui_server.UiServerHandle] = []
+    server_errors: list[BaseException] = []
+
+    def _on_ready(handle: ui_server.UiServerHandle) -> None:
+        handles.append(handle)
+        ready_event.set()
+
+    def _run_srv() -> None:
+        try:
+            serve_ui(repo, port=0, on_ready=_on_ready)
+        except BaseException as exc:
+            server_errors.append(exc)
+            ready_event.set()
+
+    srv_thread = threading.Thread(target=_run_srv, daemon=True)
+    srv_thread.start()
+    assert ready_event.wait(timeout=10.0)
+    assert not server_errors
+    handle = handles[0]
+    try:
+        initial_done = threading.Event()
+        live_line_seen = threading.Event()
+        swarm_update_seen = threading.Event()
+        live_streams: list[dict[str, Any]] = []
+        live_swarms: list[dict[str, Any]] = []
+        reader_errors: list[BaseException] = []
+
+        def _read_live() -> None:
+            try:
+                with httpx.Client(
+                    base_url=f"http://127.0.0.1:{handle.port}",
+                    timeout=5.0,
+                    trust_env=False,
+                ) as client:
+                    with client.stream(
+                        "GET",
+                        "/api/stream",
+                        headers={"Authorization": f"Bearer {handle.bearer_token}"},
+                    ) as resp:
+                        assert resp.status_code == 200
+                        evt_name: str | None = None
+                        for raw in resp.iter_lines():
+                            if raw.startswith("event: "):
+                                evt_name = raw.removeprefix("event: ")
+                            elif raw.startswith("data: ") and evt_name is not None:
+                                data = json.loads(raw.removeprefix("data: "))
+                                if evt_name == "stream":
+                                    live_streams.append(data)
+                                    if len(live_streams) == 200 and data["replay"] is True:
+                                        initial_done.set()
+                                    if data.get("text") == "live-f1-tail":
+                                        live_line_seen.set()
+                                elif evt_name == "swarm":
+                                    live_swarms.append(data)
+                                    if data["run"]["cycle_count"] == 1:
+                                        swarm_update_seen.set()
+                                evt_name = None
+            except BaseException as exc:
+                reader_errors.append(exc)
+
+        reader = threading.Thread(target=_read_live, daemon=True)
+        reader.start()
+        assert initial_done.wait(timeout=4.0), f"Only got {len(live_streams)} initial stream events"
+
+        # Append to f1 (which had lines skipped during replay!) and update swarm run in DB.
+        with f1.open("a", encoding="utf-8", newline="\n") as fh:
+            fh.write(
+                json.dumps(
+                    {
+                        "agent_name": "agy",
+                        "kind": "stdout",
+                        "text": "live-f1-tail",
+                        "timestamp": "2026-12-16T00:00:10Z",
+                    }
+                )
+                + "\n"
+            )
+            fh.flush()
+
+        lease2 = db.acquire_lease("test", os.getpid(), get_process_create_time(os.getpid()))
+        try:
+            db.update_swarm_run("run-1", cycle_count=1, lease_token=lease2)
+        finally:
+            db.release_lease(lease2)
+
+        assert live_line_seen.wait(timeout=3.0)
+        assert swarm_update_seen.wait(timeout=3.0)
+        handle.stop()
+        reader.join(timeout=3.0)
+        assert not reader.is_alive()
+        assert not reader_errors
+        assert len(live_streams) == 201
+        assert live_streams[200]["text"] == "live-f1-tail"
+        assert live_streams[200]["replay"] is False
+        assert len(live_swarms) >= 2
+    finally:
+        handle.stop()
+        srv_thread.join(timeout=5.0)
+
+
+def test_ui_server_shutdown_triggers_immediate_swarm_pause_within_5s(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rika.ui_server as ui_server
+    from rika.swarm import SwarmRunSummary
+
+    _setup_cache_env(tmp_path, monkeypatch)
+
+    # Part A: Idle shutdown SLA (< 0.5s) when no swarm task is running.
+    idle_repo = _init_swarm_git_repo(tmp_path / "idle")
+    idle_pause_calls: list[Any] = []
+    idle_reap_calls: list[Any] = []
+    orig_pause = ui_server.pause_swarm
+    orig_reap = ui_server.reap_process_tree
+
+    monkeypatch.setattr(
+        ui_server,
+        "pause_swarm",
+        lambda repo_root, immediate=False: (
+            idle_pause_calls.append((repo_root, immediate)),
+            orig_pause(repo_root, immediate=immediate),
+        )[1],
+    )
+    monkeypatch.setattr(
+        ui_server,
+        "reap_process_tree",
+        lambda pid, pgid, ct: (idle_reap_calls.append(pid), orig_reap(pid, pgid, ct))[1],
+    )
+
+    ready_idle = threading.Event()
+    idle_handles: list[ui_server.UiServerHandle] = []
+    idle_errors: list[BaseException] = []
+
+    def _run_idle() -> None:
+        try:
+            ui_server.serve_ui(
+                idle_repo,
+                port=0,
+                on_ready=lambda h: (idle_handles.append(h), ready_idle.set()),
+            )
+        except BaseException as exc:
+            idle_errors.append(exc)
+            ready_idle.set()
+
+    idle_thread = threading.Thread(target=_run_idle, daemon=True)
+    idle_thread.start()
+    assert ready_idle.wait(timeout=10.0)
+    assert not idle_errors
+    idle_handle = idle_handles[0]
+    try:
+        assert idle_handle.server is not None
+        assert idle_handle.server.config.timeout_graceful_shutdown == 5
+        t0 = time.monotonic()
+        idle_handle.server.handle_exit(signal.SIGINT, None)
+        idle_thread.join(timeout=1.5)
+        idle_elapsed = time.monotonic() - t0
+        assert not idle_thread.is_alive()
+        assert idle_elapsed < 0.5
+        assert idle_pause_calls == []
+        assert idle_reap_calls == []
+    finally:
+        idle_handle.stop()
+        idle_thread.join(timeout=5.0)
+
+    # Part B: Active swarm shutdown calls pause_swarm(immediate=True) BEFORE wake_event.set(), exits < 5s.
+    active_repo = _init_swarm_git_repo(tmp_path / "active")
+    events_order: list[str] = []
+    coord_waiting = threading.Event()
+
+    def _recording_pause(repo_root: Path, *, immediate: bool = False) -> dict[str, Any]:
+        events_order.append(f"pause_swarm:immediate={immediate}")
+        return orig_pause(repo_root, immediate=immediate)
+
+    monkeypatch.setattr(ui_server, "pause_swarm", _recording_pause)
+
+    async def _cooperative_coordinator(
+        repo_root: Path,
+        run_id: str,
+        *,
+        lease_token: str | None = None,
+        wake_event: asyncio.Event | None = None,
+        on_event: Any = None,
+    ) -> SwarmRunSummary:
+        del on_event
+        assert wake_event is not None
+        coord_waiting.set()
+        await wake_event.wait()
+        events_order.append("wake_observed")
+        local_db = Database(repo_root / ".rika" / "state.sqlite")
+        try:
+            pending = local_db.list_pending_swarm_controls(run_id)
+            assert any(c["command"] == "PAUSE_IMMEDIATE" for c in pending)
+            events_order.append("saw_pause_immediate_in_db")
+            local_db.update_swarm_run(
+                run_id, status="PAUSED", stop_reason="Shutdown pause", lease_token=lease_token
+            )
+            for ctrl in pending:
+                local_db.resolve_swarm_control(int(ctrl["id"]), "APPLIED", lease_token=lease_token)
+            row = local_db.get_swarm_run(run_id)
+            assert row is not None
+            return SwarmRunSummary(
+                run_id=run_id,
+                status="PAUSED",
+                base_branch=str(row["base_branch"]),
+                integration_branch=str(row["integration_branch"]),
+                cycle_count=0,
+                total_tasks=0,
+                finished_tasks=0,
+                unfinished_tasks=0,
+                stop_reason="Shutdown pause",
+            )
+        finally:
+            if lease_token is not None:
+                try:
+                    local_db.release_lease(lease_token)
+                except LeaseError:
+                    pass
+
+    monkeypatch.setattr(ui_server, "execute_swarm_coordinator", _cooperative_coordinator)
+
+    ready_active = threading.Event()
+    active_handles: list[ui_server.UiServerHandle] = []
+    active_errors: list[BaseException] = []
+
+    def _run_active() -> None:
+        try:
+            ui_server.serve_ui(
+                active_repo,
+                port=0,
+                on_ready=lambda h: (active_handles.append(h), ready_active.set()),
+            )
+        except BaseException as exc:
+            active_errors.append(exc)
+            ready_active.set()
+
+    active_thread = threading.Thread(target=_run_active, daemon=True)
+    active_thread.start()
+    assert ready_active.wait(timeout=10.0)
+    assert not active_errors
+    active_handle = active_handles[0]
+    try:
+        with httpx.Client(
+            base_url=f"http://127.0.0.1:{active_handle.port}",
+            timeout=5.0,
+            trust_env=False,
+        ) as client:
+            start_r = client.post(
+                "/api/swarm/start",
+                headers={"Authorization": f"Bearer {active_handle.bearer_token}"},
+                json={"goal": "Wait for shutdown"},
+            )
+            assert start_r.status_code == 202
+            run_id = start_r.json()["run_id"]
+        assert coord_waiting.wait(timeout=3.0)
+
+        t0 = time.monotonic()
+        assert active_handle.server is not None
+        active_handle.server.handle_exit(signal.SIGINT, None)
+        active_thread.join(timeout=5.0)
+        elapsed = time.monotonic() - t0
+        assert not active_thread.is_alive()
+        assert elapsed < 5.0
+        assert events_order == [
+            "pause_swarm:immediate=True",
+            "wake_observed",
+            "saw_pause_immediate_in_db",
+        ]
+        active_db = Database(active_repo / ".rika" / "state.sqlite")
+        final_run = active_db.get_swarm_run(run_id)
+        assert final_run is not None and final_run["status"] == "PAUSED"
+        assert active_db.is_lease_active() is False
+    finally:
+        active_handle.stop()
+        active_thread.join(timeout=5.0)
+
+    # Part C: Timeout fallback cancels hung task and reaps ONLY command == "swarm" active processes.
+    hung_repo = _init_swarm_git_repo(tmp_path / "hung")
+    monkeypatch.setattr(ui_server, "pause_swarm", orig_pause)
+    monkeypatch.setattr(ui_server, "_SWARM_SHUTDOWN_TIMEOUT_SEC", 0.1)
+
+    reaped_pids: list[tuple[int, int | None, float | None]] = []
+    monkeypatch.setattr(
+        ui_server,
+        "reap_process_tree",
+        lambda pid, pgid, ct: (reaped_pids.append((pid, pgid, ct)), True)[1],
+    )
+
+    hung_entered = threading.Event()
+
+    async def _hung_coordinator(
+        repo_root: Path,
+        run_id: str,
+        *,
+        lease_token: str | None = None,
+        wake_event: asyncio.Event | None = None,
+        on_event: Any = None,
+    ) -> SwarmRunSummary:
+        del wake_event, on_event
+        local_db = Database(repo_root / ".rika" / "state.sqlite")
+        assert lease_token is not None
+        # Register one non-swarm process and one swarm process.
+        local_db.register_process(
+            999991, 999991, 100.0, "codex", "codex", "council", lease_token=lease_token
+        )
+        local_db.register_process(
+            999992, 999992, 200.0, "agy", "agy", "swarm", lease_token=lease_token, task_id=1, role="worker"
+        )
+        hung_entered.set()
+        try:
+            await asyncio.sleep(30.0)
+        finally:
+            try:
+                local_db.release_lease(lease_token)
+            except LeaseError:
+                pass
+        raise AssertionError("unreachable")
+
+    monkeypatch.setattr(ui_server, "execute_swarm_coordinator", _hung_coordinator)
+
+    ready_hung = threading.Event()
+    hung_handles: list[ui_server.UiServerHandle] = []
+    hung_errors: list[BaseException] = []
+
+    def _run_hung() -> None:
+        try:
+            ui_server.serve_ui(
+                hung_repo,
+                port=0,
+                on_ready=lambda h: (hung_handles.append(h), ready_hung.set()),
+            )
+        except BaseException as exc:
+            hung_errors.append(exc)
+            ready_hung.set()
+
+    hung_thread = threading.Thread(target=_run_hung, daemon=True)
+    hung_thread.start()
+    assert ready_hung.wait(timeout=10.0)
+    assert not hung_errors
+    hung_handle = hung_handles[0]
+    try:
+        with httpx.Client(
+            base_url=f"http://127.0.0.1:{hung_handle.port}",
+            timeout=5.0,
+            trust_env=False,
+        ) as client:
+            r_start = client.post(
+                "/api/swarm/start",
+                headers={"Authorization": f"Bearer {hung_handle.bearer_token}"},
+                json={"goal": "Hang on exit"},
+            )
+            assert r_start.status_code == 202
+        assert hung_entered.wait(timeout=3.0)
+
+        assert hung_handle.server is not None
+        hung_handle.server.handle_exit(signal.SIGINT, None)
+        hung_thread.join(timeout=5.0)
+        assert not hung_thread.is_alive()
+        assert reaped_pids == [(999992, 999992, 200.0)]
+    finally:
+        hung_handle.stop()
+        hung_thread.join(timeout=5.0)
+
 
 
 

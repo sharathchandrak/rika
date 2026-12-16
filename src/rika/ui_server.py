@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import dataclasses
 import functools
 import json
@@ -14,7 +16,7 @@ import sys
 import threading
 import time
 import tomllib
-from collections.abc import Callable
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
@@ -22,7 +24,7 @@ from urllib.parse import unquote
 
 import anyio
 import uvicorn
-from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 from starlette.applications import Starlette
 from starlette.middleware import Middleware
 from starlette.requests import Request, cookie_parser
@@ -43,7 +45,7 @@ from rika.bakeoff import BakeoffError, run_bakeoff, run_clean
 from rika.blackboard import get_staging_root, redact_secrets
 from rika.cleanliness import CleanlinessError
 from rika.config import AGENT_NAME_RE, load_config
-from rika.db import Database, LeaseError, PhaseTransitionError
+from rika.db import Database, LeaseError, PhaseTransitionError, ReadOnlyDatabase
 from rika.fs_safety import SymlinkEscapeError, is_link_or_junction
 from rika.lock import LockError, run_lock
 from rika.orchestrator import OrchestrationError, run_council, run_critique, run_retry
@@ -55,6 +57,20 @@ from rika.queries import (
     QueryError,
     RepoScopeError,
     RoomNotInitializedError,
+)
+from rika.swarm import (
+    SwarmError,
+    cancel_swarm,
+    clean_swarm,
+    edit_swarm_task,
+    execute_swarm_coordinator,
+    inject_swarm_task,
+    override_swarm_task,
+    pause_swarm,
+    prepare_swarm_resume,
+    prepare_swarm_start,
+    promote_swarm,
+    update_swarm_config,
 )
 
 _COOKIE_NAME = "rika_session"
@@ -76,6 +92,12 @@ _HEARTBEAT_INTERVAL_SEC = 15.0
 _STREAM_POLL_STEP_SEC = 0.1
 _STREAM_POLL_STEPS = 3
 _STATE_POLL_INTERVAL_SEC = 1.0
+_MAX_INITIAL_STREAM_LINES = 200
+_SWARM_SHUTDOWN_TIMEOUT_SEC = 4.0
+
+_VALID_STREAM_ROLES = frozenset({"orchestrator", "worker", "verifier"})
+_SWARM_TASK_STREAM_RE = re.compile(r"^swarm_.+_t(\d+)_a\d+_(worker|verifier)_")
+_SWARM_ORCH_STREAM_RE = re.compile(r"^swarm_.+_c\d+_(orch)_")
 
 _POST_ERRORS = (
     LeaseError,
@@ -83,6 +105,7 @@ _POST_ERRORS = (
     LockError,
     BakeoffError,
     CleanlinessError,
+    SwarmError,
     PhaseTransitionError,
     QueryError,
     SymlinkEscapeError,
@@ -390,6 +413,8 @@ def _error_status_for_exception(exc: Exception) -> int:
         (RoomNotInitializedError, ArtifactNotFoundError, FileNotFoundError, KeyError),
     ):
         return 404
+    if isinstance(exc, SwarmError):
+        return int(getattr(exc, "status_code", 400))
     if isinstance(
         exc,
         (
@@ -442,19 +467,58 @@ def _redact_json_value(value: Any) -> Any:
     return value
 
 
-def _redact_stream_line(raw_line: str, *, replay: bool = False) -> str:
+def _extract_swarm_stream_identity(
+    source_name: str | None,
+) -> tuple[int | None, str | None]:
+    """Derive fallback `(task_id, role)` from `swarm_*.ndjson` filenames."""
+    if not source_name:
+        return None, None
+    task_match = _SWARM_TASK_STREAM_RE.match(source_name)
+    if task_match is not None:
+        return int(task_match.group(1)), task_match.group(2)
+    orch_match = _SWARM_ORCH_STREAM_RE.match(source_name)
+    if orch_match is not None:
+        return None, "orchestrator"
+    return None, None
+
+
+def _build_fallback_stream_payload(
+    text: str,
+    *,
+    replay: bool,
+    fallback_task_id: int | None,
+    fallback_role: str | None,
+) -> str:
+    payload: dict[str, Any] = {
+        "agent_name": "stream",
+        "kind": "stdout",
+        "text": redact_secrets(text),
+        "timestamp": "",
+        "replay": replay,
+    }
+    if fallback_task_id is not None:
+        payload["task_id"] = fallback_task_id
+    if fallback_role is not None:
+        payload["role"] = fallback_role
+    return json.dumps(payload)
+
+
+def _redact_stream_line(
+    raw_line: str,
+    *,
+    replay: bool = False,
+    source_name: str | None = None,
+) -> str:
     is_replay = bool(replay)
+    fallback_task_id, fallback_role = _extract_swarm_stream_identity(source_name)
     try:
         parsed = json.loads(raw_line)
     except json.JSONDecodeError:
-        return json.dumps(
-            {
-                "agent_name": "stream",
-                "kind": "stdout",
-                "text": redact_secrets(raw_line),
-                "timestamp": "",
-                "replay": is_replay,
-            }
+        return _build_fallback_stream_payload(
+            raw_line,
+            replay=is_replay,
+            fallback_task_id=fallback_task_id,
+            fallback_role=fallback_role,
         )
     if isinstance(parsed, dict):
         out = _redact_json_value(parsed)
@@ -481,16 +545,29 @@ def _redact_stream_line(raw_line: str, *, replay: bool = False) -> str:
             else:
                 out.pop(key, None)
 
+        raw_task_id = out.get("task_id")
+        if raw_task_id is None:
+            out.pop("task_id", None)
+            if fallback_task_id is not None:
+                out["task_id"] = fallback_task_id
+        elif isinstance(raw_task_id, bool) or not isinstance(raw_task_id, int):
+            out.pop("task_id", None)
+
+        raw_role = out.get("role")
+        if raw_role is None:
+            out.pop("role", None)
+            if fallback_role is not None:
+                out["role"] = fallback_role
+        elif not isinstance(raw_role, str) or raw_role not in _VALID_STREAM_ROLES:
+            out.pop("role", None)
+
         out["replay"] = is_replay
         return json.dumps(out)
-    return json.dumps(
-        {
-            "agent_name": "stream",
-            "kind": "stdout",
-            "text": redact_secrets(str(parsed)),
-            "timestamp": "",
-            "replay": is_replay,
-        }
+    return _build_fallback_stream_payload(
+        str(parsed),
+        replay=is_replay,
+        fallback_task_id=fallback_task_id,
+        fallback_role=fallback_role,
     )
 
 
@@ -519,6 +596,7 @@ def _read_new_stream_lines(
     *,
     replay: bool = False,
     staging_root: Path | None = None,
+    max_replay_lines: int | None = None,
 ) -> list[str]:
     """Read newly appended NDJSON stream lines from `streams_dir`, applying redaction."""
     if not _is_valid_streams_dir(streams_dir, staging_root):
@@ -585,15 +663,27 @@ def _read_new_stream_lines(
                 for raw_bytes in head.splitlines():
                     text = raw_bytes.decode("utf-8", errors="replace").strip()
                     if text:
-                        emitted.append(_redact_stream_line(text, replay=replay))
+                        emitted.append(
+                            _redact_stream_line(
+                                text, replay=replay, source_name=file_path.name
+                            )
+                        )
             else:
                 partials[file_path] = buf
 
         if flush_partials:
             trailing = partials.pop(file_path, b"").decode("utf-8", errors="replace").strip()
             if trailing:
-                emitted.append(_redact_stream_line(trailing, replay=replay))
+                emitted.append(
+                    _redact_stream_line(
+                        trailing, replay=replay, source_name=file_path.name
+                    )
+                )
 
+    if replay and max_replay_lines is not None and max_replay_lines >= 0:
+        if max_replay_lines == 0:
+            return []
+        return emitted[-max_replay_lines:]
     return emitted
 
 
@@ -694,6 +784,121 @@ class _DiscoverModelsPayload(BaseModel):
         return self
 
 
+class _EmptyPayload(BaseModel):
+    """Strict empty JSON object payload rejecting unknown keys."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+
+class _SwarmStartPayload(BaseModel):
+    """Strict request payload for starting a new Swarm run."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    goal: str | None = Field(default=None, max_length=100_000)
+    from_brief: bool = False
+    orchestrator_agent: str | None = None
+    verifier_agent: str | None = None
+    max_workers: int | None = Field(default=None, ge=1)
+    review_plan: bool = False
+    allow_dirty: bool = False
+
+
+class _SwarmPausePayload(BaseModel):
+    """Strict request payload for pausing a Swarm run."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    immediate: bool = False
+
+
+class _SwarmConfigPayload(BaseModel):
+    """Strict request payload for updating `[swarm]` configuration."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    orchestrator_agent: str | None = None
+    verifier_agent: str | None = None
+    max_concurrent_per_cli: int | None = Field(default=None, ge=1)
+
+    @model_validator(mode="after")
+    def _validate_fields(self) -> _SwarmConfigPayload:
+        if not self.model_fields_set:
+            raise ValueError(
+                "At least one of 'orchestrator_agent', 'verifier_agent', or "
+                "'max_concurrent_per_cli' must be provided."
+            )
+        for field_name in self.model_fields_set:
+            if getattr(self, field_name) is None:
+                raise ValueError(f"Field '{field_name}' must not be null.")
+        return self
+
+
+class _SwarmInjectPayload(BaseModel):
+    """Strict request payload for injecting a Swarm task."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    title: str
+    description: str = ""
+    allowed_paths: list[str] | None = None
+    depends_on: list[str] | None = None
+    acceptance_criteria: list[str] | None = None
+    preferred_agent: str | None = None
+    priority: int = 100
+    task_key: str | None = None
+
+
+class _SwarmEditPayload(BaseModel):
+    """Strict request payload for editing a Swarm task via PATCH."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    title: str | None = None
+    description: str | None = None
+    allowed_paths: list[str] | None = None
+    depends_on: list[str] | None = None
+    acceptance_criteria: list[str] | None = None
+    preferred_agent: str | None = None
+    priority: int | None = None
+
+    @model_validator(mode="after")
+    def _validate_fields(self) -> _SwarmEditPayload:
+        if not self.model_fields_set:
+            raise ValueError("At least one editable task field must be provided.")
+        for field_name in (
+            "title",
+            "description",
+            "allowed_paths",
+            "depends_on",
+            "acceptance_criteria",
+            "priority",
+        ):
+            if field_name in self.model_fields_set and getattr(self, field_name) is None:
+                raise ValueError(f"Field '{field_name}' must not be null.")
+        return self
+
+
+class _SwarmOverridePayload(BaseModel):
+    """Strict request payload for overriding a Swarm task status."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    to_status: Literal["QUEUED", "INVALID", "CANCELLED", "UNFINISHED", "FINISHED"]
+    reason: str | None = None
+    approve_external: bool = False
+
+
+class _SwarmPromotePayload(BaseModel):
+    """Strict request payload for promoting a Swarm run."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    branch: str | None = None
+    merge: bool = False
+    allow_partial: bool = False
+
+
 def _error_response_for_exception(exc: Exception) -> JSONResponse:
     return JSONResponse(
         {"error": _error_message_for_exception(exc)},
@@ -739,6 +944,9 @@ def create_ui_app(
     static_dir = _resolve_static_dir()
     discovery_lock = anyio.Lock()
     cached_discovery: tuple[settings.DiscoveryFingerprint, dict[str, Any], float] | None = None
+    swarm_task: asyncio.Task[Any] | None = None
+    swarm_launch_lock = asyncio.Lock()
+    swarm_wake_event: asyncio.Event | None = None
 
     def _current_discovery_fingerprint() -> settings.DiscoveryFingerprint:
         _, _, _, _, cfg = queries.prepare_domain_config(resolved_repo)
@@ -829,8 +1037,15 @@ def create_ui_app(
                 state = await anyio.to_thread.run_sync(
                     queries.collect_room_state, resolved_repo
                 )
+                swarm_state = await anyio.to_thread.run_sync(
+                    queries.read_swarm_state, resolved_repo
+                )
                 last_snapshot_json = json.dumps(state)
                 yield f"event: snapshot\ndata: {last_snapshot_json}\n\n"
+                last_swarm_json: str | None = None
+                if swarm_state.get("run") is not None:
+                    last_swarm_json = json.dumps(swarm_state)
+                    yield f"event: swarm\ndata: {last_swarm_json}\n\n"
                 staging_root = await anyio.to_thread.run_sync(
                     get_staging_root, resolved_repo
                 )
@@ -852,6 +1067,7 @@ def create_ui_app(
                         once_mode,
                         replay=True,
                         staging_root=staging_root,
+                        max_replay_lines=_MAX_INITIAL_STREAM_LINES,
                     )
                 )
             except _SSE_POLL_ERRORS as exc:
@@ -911,6 +1127,19 @@ def create_ui_app(
                             yield f"event: snapshot\ndata: {snapshot_json}\n\n"
                             emitted = True
                             last_emit = time.monotonic()
+                    except _SSE_POLL_ERRORS:
+                        pass
+                    try:
+                        swarm_state = await anyio.to_thread.run_sync(
+                            queries.read_swarm_state, resolved_repo
+                        )
+                        if swarm_state.get("run") is not None:
+                            swarm_json = json.dumps(swarm_state)
+                            if swarm_json != last_swarm_json:
+                                last_swarm_json = swarm_json
+                                yield f"event: swarm\ndata: {swarm_json}\n\n"
+                                emitted = True
+                                last_emit = time.monotonic()
                     except _SSE_POLL_ERRORS:
                         pass
 
@@ -1115,6 +1344,392 @@ def create_ui_app(
         except _POST_ERRORS as exc:
             return _error_response_for_exception(exc)
 
+    def _release_lease_if_held(lease_token: str) -> None:
+        try:
+            Database(resolved_repo / ".rika" / "state.sqlite").release_lease(
+                lease_token
+            )
+        except (LeaseError, sqlite3.Error, OSError):
+            pass
+
+    def _reap_active_swarm_processes() -> None:
+        db_path = resolved_repo / ".rika" / "state.sqlite"
+        if not db_path.is_file():
+            return
+        try:
+            ro_db = ReadOnlyDatabase(db_path)
+            for proc in ro_db.list_active_processes():
+                if proc.get("command") != "swarm":
+                    continue
+                try:
+                    reap_process_tree(
+                        int(proc["pid"]),
+                        proc.get("pgid"),
+                        proc.get("process_create_time"),
+                    )
+                except OSError:
+                    pass
+        except (sqlite3.Error, OSError):
+            pass
+
+    async def _run_swarm_bg(
+        run_id: str,
+        lease_token: str | None,
+        wake_event: asyncio.Event,
+    ) -> None:
+        nonlocal swarm_task, swarm_wake_event
+        current_task = asyncio.current_task()
+        try:
+            await execute_swarm_coordinator(
+                resolved_repo,
+                run_id,
+                lease_token=lease_token,
+                wake_event=wake_event,
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            pass
+        finally:
+            if lease_token is not None:
+                with anyio.CancelScope(shield=True):
+                    await anyio.to_thread.run_sync(
+                        _release_lease_if_held, lease_token
+                    )
+            if swarm_task is current_task:
+                swarm_task = None
+                app.state.swarm_task = None
+            if swarm_wake_event is wake_event:
+                swarm_wake_event = None
+
+    def _spawn_swarm_task(run_id: str, lease_token: str | None) -> asyncio.Task[Any]:
+        nonlocal swarm_task, swarm_wake_event
+        wake_event = asyncio.Event()
+        swarm_wake_event = wake_event
+        task = asyncio.create_task(_run_swarm_bg(run_id, lease_token, wake_event))
+        swarm_task = task
+        app.state.swarm_task = task
+        return task
+
+    async def _spawn_with_lease_guard(
+        run_id: str,
+        lease_token: str | None,
+    ) -> asyncio.Task[Any]:
+        try:
+            return _spawn_swarm_task(run_id, lease_token)
+        except BaseException:
+            if lease_token is not None:
+                await anyio.to_thread.run_sync(
+                    _release_lease_if_held, lease_token
+                )
+            raise
+
+    def _pulse_swarm_wake() -> None:
+        if swarm_wake_event is not None:
+            swarm_wake_event.set()
+
+    async def _run_swarm_control(
+        request: Request,
+        payload_cls: type[BaseModel],
+        action: Callable[[Any], Any],
+        *,
+        wake: bool = True,
+    ) -> Response:
+        try:
+            raw_payload = await _parse_json_object(request)
+            parsed = payload_cls.model_validate(raw_payload)
+            result = await anyio.to_thread.run_sync(action, parsed)
+            if wake:
+                _pulse_swarm_wake()
+            return JSONResponse(_to_jsonable(result), status_code=200)
+        except _POST_ERRORS as exc:
+            return _error_response_for_exception(exc)
+
+    async def swarm_state_endpoint(request: Request) -> Response:
+        del request
+        try:
+            state = await anyio.to_thread.run_sync(
+                queries.read_swarm_state, resolved_repo
+            )
+        except _STATE_QUERY_ERRORS as exc:
+            return _error_response_for_exception(exc)
+        return JSONResponse(state, status_code=200, headers={"Cache-Control": "no-store"})
+
+    async def swarm_start_endpoint(request: Request) -> Response:
+        try:
+            raw_payload = await _parse_json_object(request)
+            parsed = _SwarmStartPayload.model_validate(raw_payload)
+            async with swarm_launch_lock:
+                if swarm_task is not None and not swarm_task.done():
+                    raise SwarmError(
+                        "A swarm coordinator task is already running.",
+                        status_code=409,
+                    )
+                run_id, lease_token, run_row = await anyio.to_thread.run_sync(
+                    functools.partial(
+                        prepare_swarm_start,
+                        resolved_repo,
+                        goal=parsed.goal,
+                        from_brief=parsed.from_brief,
+                        orchestrator_agent=parsed.orchestrator_agent,
+                        verifier_agent=parsed.verifier_agent,
+                        max_workers=parsed.max_workers,
+                        review_plan=parsed.review_plan,
+                        allow_dirty=parsed.allow_dirty,
+                        hold_lease=True,
+                    )
+                )
+                await _spawn_with_lease_guard(run_id, lease_token)
+                return JSONResponse(
+                    {"run_id": run_id, "status": str(run_row["status"])},
+                    status_code=202,
+                )
+        except _POST_ERRORS as exc:
+            return _error_response_for_exception(exc)
+
+    async def swarm_pause_endpoint(request: Request) -> Response:
+        return await _run_swarm_control(
+            request,
+            _SwarmPausePayload,
+            lambda parsed: pause_swarm(resolved_repo, immediate=parsed.immediate),
+            wake=True,
+        )
+
+    async def swarm_resume_endpoint(request: Request) -> Response:
+        try:
+            raw_payload = await _parse_json_object(request)
+            _EmptyPayload.model_validate(raw_payload)
+            async with swarm_launch_lock:
+                has_active_task = swarm_task is not None and not swarm_task.done()
+                if has_active_task:
+                    state = await anyio.to_thread.run_sync(
+                        queries.read_swarm_state, resolved_repo
+                    )
+                    cur_run = state.get("run")
+                    cur_status = (
+                        str(cur_run["status"]) if cur_run is not None else None
+                    )
+                    if cur_status != "PAUSING":
+                        raise SwarmError(
+                            f"Swarm coordinator task is already active (status={cur_status or 'UNKNOWN'}).",
+                            status_code=409,
+                        )
+
+                run_id, lease_token, run_row, woke_existing = (
+                    await anyio.to_thread.run_sync(
+                        functools.partial(
+                            prepare_swarm_resume,
+                            resolved_repo,
+                            hold_lease=not has_active_task,
+                        )
+                    )
+                )
+                if woke_existing:
+                    _pulse_swarm_wake()
+                    return JSONResponse(
+                        {"run_id": run_id, "status": str(run_row["status"])},
+                        status_code=202,
+                    )
+
+                if has_active_task and swarm_task is not None and not swarm_task.done():
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.shield(swarm_task), timeout=2.0
+                        )
+                    except TimeoutError as exc:
+                        raise SwarmError(
+                            "Swarm coordinator task is still exiting.",
+                            status_code=409,
+                        ) from exc
+
+                await _spawn_with_lease_guard(run_id, lease_token)
+                return JSONResponse(
+                    {"run_id": run_id, "status": str(run_row["status"])},
+                    status_code=202,
+                )
+        except _POST_ERRORS as exc:
+            return _error_response_for_exception(exc)
+
+    async def swarm_cancel_endpoint(request: Request) -> Response:
+        return await _run_swarm_control(
+            request,
+            _EmptyPayload,
+            lambda _parsed: cancel_swarm(resolved_repo),
+            wake=True,
+        )
+
+    async def swarm_config_endpoint(request: Request) -> Response:
+        return await _run_swarm_control(
+            request,
+            _SwarmConfigPayload,
+            lambda parsed: update_swarm_config(
+                resolved_repo,
+                orchestrator_agent=parsed.orchestrator_agent,
+                verifier_agent=parsed.verifier_agent,
+                max_concurrent_per_cli=parsed.max_concurrent_per_cli,
+            ),
+            wake=False,
+        )
+
+    async def swarm_inject_endpoint(request: Request) -> Response:
+        return await _run_swarm_control(
+            request,
+            _SwarmInjectPayload,
+            lambda parsed: inject_swarm_task(
+                resolved_repo,
+                title=parsed.title,
+                description=parsed.description,
+                allowed_paths=parsed.allowed_paths,
+                depends_on=parsed.depends_on,
+                acceptance_criteria=parsed.acceptance_criteria,
+                preferred_agent=parsed.preferred_agent,
+                priority=parsed.priority,
+                task_key=parsed.task_key,
+            ),
+            wake=True,
+        )
+
+    async def swarm_edit_endpoint(request: Request) -> Response:
+        task_id = int(request.path_params["task_id"])
+
+        def _exec(parsed: _SwarmEditPayload) -> Any:
+            kwargs = {
+                field_name: getattr(parsed, field_name)
+                for field_name in parsed.model_fields_set
+            }
+            return edit_swarm_task(resolved_repo, task_id, **kwargs)
+
+        return await _run_swarm_control(
+            request, _SwarmEditPayload, _exec, wake=True
+        )
+
+    async def swarm_override_endpoint(request: Request) -> Response:
+        task_id = int(request.path_params["task_id"])
+        return await _run_swarm_control(
+            request,
+            _SwarmOverridePayload,
+            lambda parsed: override_swarm_task(
+                resolved_repo,
+                task_id,
+                to_status=parsed.to_status,
+                reason=parsed.reason,
+                approve_external=parsed.approve_external,
+            ),
+            wake=True,
+        )
+
+    def _parse_int_bound(
+        raw: str | None, name: str, *, default: int | None, minimum: int
+    ) -> int:
+        if raw is None:
+            assert default is not None
+            return default
+        if not (raw.isascii() and raw.isdigit()):
+            raise ValueError(f"Invalid {name}")
+        value = int(raw)
+        if value < minimum:
+            raise ValueError(f"Invalid {name}")
+        return value
+
+    async def swarm_task_diff_endpoint(request: Request) -> Response:
+        try:
+            task_id = _parse_int_bound(
+                str(request.path_params.get("task_id", "")),
+                "task_id",
+                default=None,
+                minimum=1,
+            )
+            offset = _parse_int_bound(
+                request.query_params.get("offset"),
+                "offset",
+                default=0,
+                minimum=0,
+            )
+            max_chars = _parse_int_bound(
+                request.query_params.get("max_chars"),
+                "max_chars",
+                default=queries.DEFAULT_SLICE_CHARS,
+                minimum=1,
+            )
+            diff = await anyio.to_thread.run_sync(
+                functools.partial(
+                    queries.read_swarm_task_diff,
+                    resolved_repo,
+                    task_id,
+                    offset=offset,
+                    max_chars=max_chars,
+                )
+            )
+        except _TEXT_QUERY_ERRORS as exc:
+            return PlainTextResponse(
+                _error_message_for_exception(exc),
+                status_code=_error_status_for_exception(exc),
+            )
+
+        headers = {
+            "X-Rika-Truncated": "true" if diff["truncated"] else "false",
+        }
+        if diff["next_offset"] is not None:
+            headers["X-Rika-Next-Offset"] = str(diff["next_offset"])
+        return PlainTextResponse(
+            diff["content"],
+            status_code=200,
+            media_type="text/plain",
+            headers=headers,
+        )
+
+    async def swarm_promote_endpoint(request: Request) -> Response:
+        return await _run_swarm_control(
+            request,
+            _SwarmPromotePayload,
+            lambda parsed: promote_swarm(
+                resolved_repo,
+                target_branch=parsed.branch,
+                merge=parsed.merge,
+                allow_partial=parsed.allow_partial,
+            ),
+            wake=False,
+        )
+
+    async def swarm_clean_endpoint(request: Request) -> Response:
+        return await _run_swarm_control(
+            request,
+            _EmptyPayload,
+            lambda _parsed: clean_swarm(resolved_repo),
+            wake=False,
+        )
+
+    @contextlib.asynccontextmanager
+    async def lifespan(_app: Starlette) -> AsyncIterator[None]:
+        try:
+            yield
+        finally:
+            stop_event.set()
+            active_task = swarm_task
+            if active_task is not None and not active_task.done():
+                try:
+                    await anyio.to_thread.run_sync(
+                        functools.partial(pause_swarm, resolved_repo, immediate=True)
+                    )
+                except (SwarmError, LeaseError, KeyError, OSError, sqlite3.Error):
+                    pass
+                if swarm_wake_event is not None:
+                    _pulse_swarm_wake()
+                try:
+                    await asyncio.wait_for(
+                        asyncio.shield(active_task),
+                        timeout=_SWARM_SHUTDOWN_TIMEOUT_SEC,
+                    )
+                except TimeoutError:
+                    active_task.cancel()
+                    try:
+                        await asyncio.wait_for(active_task, timeout=0.5)
+                    except (TimeoutError, asyncio.CancelledError, Exception):
+                        pass
+                    await anyio.to_thread.run_sync(_reap_active_swarm_processes)
+                except (asyncio.CancelledError, Exception):
+                    pass
+
     async def favicon_endpoint(request: Request) -> Response:
         del request
         return Response(status_code=204)
@@ -1124,6 +1739,26 @@ def create_ui_app(
         Route("/favicon.ico", favicon_endpoint, methods=["GET"]),
         Route("/", index_endpoint, methods=["GET"]),
         Route("/api/state", state_endpoint, methods=["GET"]),
+        Route("/api/swarm", swarm_state_endpoint, methods=["GET"]),
+        Route("/api/swarm/start", swarm_start_endpoint, methods=["POST"]),
+        Route("/api/swarm/pause", swarm_pause_endpoint, methods=["POST"]),
+        Route("/api/swarm/resume", swarm_resume_endpoint, methods=["POST"]),
+        Route("/api/swarm/cancel", swarm_cancel_endpoint, methods=["POST"]),
+        Route("/api/swarm/config", swarm_config_endpoint, methods=["POST"]),
+        Route("/api/swarm/tasks", swarm_inject_endpoint, methods=["POST"]),
+        Route("/api/swarm/tasks/{task_id:int}", swarm_edit_endpoint, methods=["PATCH"]),
+        Route(
+            "/api/swarm/tasks/{task_id:int}/override",
+            swarm_override_endpoint,
+            methods=["POST"],
+        ),
+        Route(
+            "/api/swarm/tasks/{task_id}/diff",
+            swarm_task_diff_endpoint,
+            methods=["GET"],
+        ),
+        Route("/api/swarm/promote", swarm_promote_endpoint, methods=["POST"]),
+        Route("/api/swarm/clean", swarm_clean_endpoint, methods=["POST"]),
         Route(
             "/api/artifacts/{round_no}/{agent_name:path}",
             artifact_endpoint,
@@ -1163,8 +1798,10 @@ def create_ui_app(
                 auth_state=auth_state,
             )
         ],
+        lifespan=lifespan,
     )
     app.state.stop_event = stop_event
+    app.state.swarm_task = None
     return app, resolved_launch, resolved_bearer
 
 
@@ -1247,7 +1884,7 @@ def serve_ui(
             log_level="warning",
             access_log=False,
             proxy_headers=False,
-            timeout_graceful_shutdown=2,
+            timeout_graceful_shutdown=5,
         )
         server = _ReadyNotifyingServer(
             server_cfg,
