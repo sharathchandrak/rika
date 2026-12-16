@@ -177,6 +177,7 @@ class ParsedTurnOutcome:
     response_text: str
     error_detail: str = ""
     reported_model: str | None = None
+    timed_out: bool = False
 
 
 class TurnOutputParser(Protocol):
@@ -580,12 +581,12 @@ class CliAdapterBase:
             else None
         )
 
-        if run_out.timed_out:
+        if run_out.timed_out or parsed.timed_out:
             return TurnResult(
                 status="TIMEOUT",
                 cli_session_id=parsed.cli_session_id,
                 artifact_path=None,
-                exit_code=None,
+                exit_code=None if run_out.timed_out else run_out.exit_code,
                 stderr_snippet=_build_stderr_snippet(
                     run_out.stderr,
                     parsed.error_detail or f"Timed out after {timeout_sec}s",

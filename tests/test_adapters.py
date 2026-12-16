@@ -1648,3 +1648,213 @@ def test_long_fallback_tool_and_item_names_redact_before_truncation(
     assert ev_codex.sub_activity == "custom_tool_" + ("b" * 15) + " [RED"
 
 
+def test_agy_print_timeout_returns_timeout_and_error_telemetry(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_agy = _write_fake_cli(
+        tmp_path,
+        "agy_print_timeout",
+        """
+import json, sys, time
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("agy 1.5.30")
+    sys.exit(0)
+if args == ["usage", "--json"]:
+    print(json.dumps({"status": "SUCCESS", "command": {"data": {"groups": []}}}))
+    sys.exit(0)
+
+prompt = json.loads(sys.stdin.buffer.read().decode("utf-8"))["message"]["content"]
+
+if prompt == "CASE_1_PRINT_TIMEOUT":
+    print(json.dumps({"event": "init", "conversation_id": "c-pt1", "init": {"model": "gemini-4-neon"}}), flush=True)
+    sys.stderr.write('AGY_ERROR: {"short_error":"print timeout after 30s","status":"DEADLINE_EXCEEDED","reason":"print_timeout"}\\n')
+    sys.stderr.flush()
+    print(json.dumps({"event": "result", "result": {"conversation_id": "c-pt1", "status": "SUCCESS", "response": "", "finished_reason": "print_timeout"}}), flush=True)
+    sys.exit(0)
+
+if prompt == "CASE_2_MIXED_CASE_PARTIAL":
+    print(json.dumps({"event": "init", "conversation_id": "c-pt2"}), flush=True)
+    print(json.dumps({"event": "result", "result": {"conversation_id": "c-pt2", "status": "SUCCESS", "response": "partial", "finished_reason": "PRINT_TIMEOUT"}}), flush=True)
+    sys.exit(0)
+
+if prompt == "CASE_3A_EMPTY_RESULT_STDERR":
+    print(json.dumps({"event": "init", "conversation_id": "c-pt3a"}), flush=True)
+    sys.stderr.write("AGY_ERROR: print timeout after 60s\\n")
+    sys.stderr.flush()
+    print(json.dumps({"event": "result", "result": {"conversation_id": "c-pt3a", "status": "SUCCESS", "response": ""}}), flush=True)
+    sys.exit(0)
+
+if prompt == "CASE_3B_TRUNCATED_DELTA_STDERR":
+    print(json.dumps({"event": "init", "conversation_id": "c-pt3b"}), flush=True)
+    print(json.dumps({"event": "step_update", "step_update": {"step_type": "agent_response", "state": "ACTIVE", "text_delta": "partial"}}), flush=True)
+    sys.stderr.write('AGY_ERROR: {"reason": "print_timeout"}\\n')
+    sys.stderr.flush()
+    sys.exit(0)
+
+if prompt == "CASE_4A_COMPLETED_OK_WITH_NOTE":
+    print(json.dumps({"event": "init", "conversation_id": "c-pt4a"}), flush=True)
+    sys.stderr.write("note: print timeout after 5s\\n")
+    sys.stderr.flush()
+    print(json.dumps({"event": "result", "result": {"conversation_id": "c-pt4a", "status": "SUCCESS", "response": "Explained print timeout after 5s."}}), flush=True)
+    sys.exit(0)
+
+if prompt == "CASE_4B_EXPLICIT_ERROR_RATE_LIMIT":
+    print(json.dumps({"event": "init", "conversation_id": "c-pt4b"}), flush=True)
+    sys.stderr.write("print timeout after\\n")
+    sys.stderr.flush()
+    print(json.dumps({"event": "result", "result": {"conversation_id": "c-pt4b", "status": "ERROR", "error": "rate limit"}}), flush=True)
+    sys.exit(1)
+
+if prompt == "CASE_4C_OS_TIMEOUT":
+    time.sleep(10)
+    sys.exit(0)
+
+if prompt == "CASE_4D_JETSKI_NO_OUTPUT":
+    print(json.dumps({"event": "init", "conversation_id": "c-pt4d"}), flush=True)
+    sys.stderr.write("jetski: no output produced\\n")
+    sys.stderr.flush()
+    print(json.dumps({"event": "result", "result": {"conversation_id": "c-pt4d", "status": "SUCCESS", "response": ""}}), flush=True)
+    sys.exit(0)
+""",
+    )
+    _patch_fake_binary(monkeypatch, {"agy": fake_agy})
+
+    adapter = AgyAdapter("agy", AgentProfileConfig(adapter="agy"), default_cooldown_sec=300)
+    staging_dir = tmp_path / "staging"
+
+    # 1. Explicit finished_reason="print_timeout" with empty response and exit_code=0
+    events_1: list[StreamEvent] = []
+    res1 = asyncio.run(
+        adapter.run_turn(
+            "CASE_1_PRINT_TIMEOUT",
+            cwd=tmp_path,
+            staging_dir=staging_dir,
+            stream_log_path=tmp_path / "streams" / "pt1.ndjson",
+            mode="READ_ONLY",
+            on_event=events_1.append,
+        )
+    )
+    assert res1.status == "TIMEOUT"
+    assert res1.exit_code == 0
+    assert res1.artifact_path is None
+    assert res1.cooldown_sec is None
+    assert res1.cli_session_id == "c-pt1"
+    assert res1.reported_model == "gemini-4-neon"
+    assert "print_timeout" in res1.stderr_snippet
+    assert not (staging_dir / "agy_turn.md").exists()
+    result_events_1 = [ev for ev in events_1 if ev.kind == "status" and ev.text.startswith("result ")]
+    assert len(result_events_1) == 1
+    assert result_events_1[0].activity == "error"
+    assert result_events_1[0].detail == "agy print_timeout exceeded"
+
+    # 2. Mixed-case PRINT_TIMEOUT with empty stderr and partial response
+    res2 = asyncio.run(
+        adapter.run_turn(
+            "CASE_2_MIXED_CASE_PARTIAL",
+            cwd=tmp_path,
+            staging_dir=staging_dir,
+            stream_log_path=tmp_path / "streams" / "pt2.ndjson",
+            mode="READ_ONLY",
+        )
+    )
+    assert res2.status == "TIMEOUT"
+    assert res2.exit_code == 0
+    assert res2.artifact_path is None
+    assert res2.cooldown_sec is None
+    assert res2.stderr_snippet == "agy print_timeout exceeded"
+    assert not (staging_dir / "agy_turn.md").exists()
+
+    # 3a. Empty result without finished_reason + print timeout stderr
+    res3a = asyncio.run(
+        adapter.run_turn(
+            "CASE_3A_EMPTY_RESULT_STDERR",
+            cwd=tmp_path,
+            staging_dir=staging_dir,
+            stream_log_path=tmp_path / "streams" / "pt3a.ndjson",
+            mode="READ_ONLY",
+        )
+    )
+    assert res3a.status == "TIMEOUT"
+    assert res3a.exit_code == 0
+    assert res3a.cooldown_sec is None
+    assert res3a.artifact_path is None
+
+    # 3b. Truncated mid-delta turn without result event + print_timeout reason in stderr
+    res3b = asyncio.run(
+        adapter.run_turn(
+            "CASE_3B_TRUNCATED_DELTA_STDERR",
+            cwd=tmp_path,
+            staging_dir=staging_dir,
+            stream_log_path=tmp_path / "streams" / "pt3b.ndjson",
+            mode="READ_ONLY",
+        )
+    )
+    assert res3b.status == "TIMEOUT"
+    assert res3b.exit_code == 0
+    assert res3b.artifact_path is None
+
+    # 4a. Non-false-positive: completed result with non-empty response + stderr note
+    res4a = asyncio.run(
+        adapter.run_turn(
+            "CASE_4A_COMPLETED_OK_WITH_NOTE",
+            cwd=tmp_path,
+            staging_dir=staging_dir,
+            stream_log_path=tmp_path / "streams" / "pt4a.ndjson",
+            mode="READ_ONLY",
+        )
+    )
+    assert res4a.status == "OK"
+    assert res4a.artifact_path == str(staging_dir / "agy_turn.md")
+    (staging_dir / "agy_turn.md").unlink()
+
+    # 4b. Non-false-positive: explicit ERROR rate limit is not overridden to TIMEOUT
+    res4b = asyncio.run(
+        adapter.run_turn(
+            "CASE_4B_EXPLICIT_ERROR_RATE_LIMIT",
+            cwd=tmp_path,
+            staging_dir=staging_dir,
+            stream_log_path=tmp_path / "streams" / "pt4b.ndjson",
+            mode="READ_ONLY",
+        )
+    )
+    assert res4b.status == "RATE_LIMITED"
+    assert res4b.artifact_path is None
+
+    # 4c. Non-false-positive: OS timeout still yields exit_code=None
+    res4c = asyncio.run(
+        adapter.run_turn(
+            "CASE_4C_OS_TIMEOUT",
+            cwd=tmp_path,
+            staging_dir=staging_dir,
+            stream_log_path=tmp_path / "streams" / "pt4c.ndjson",
+            mode="READ_ONLY",
+            timeout_sec=1,
+        )
+    )
+    assert res4c.status == "TIMEOUT"
+    assert res4c.exit_code is None
+    assert res4c.artifact_path is None
+
+    # 4d. Non-false-positive: jetski no output produced still yields ERROR
+    res4d = asyncio.run(
+        adapter.run_turn(
+            "CASE_4D_JETSKI_NO_OUTPUT",
+            cwd=tmp_path,
+            staging_dir=staging_dir,
+            stream_log_path=tmp_path / "streams" / "pt4d.ndjson",
+            mode="READ_ONLY",
+        )
+    )
+    assert res4d.status == "ERROR"
+    assert res4d.artifact_path is None
+
+    # 4e. AgyAdapter.build_turn_argv unchanged
+    argv = adapter.build_turn_argv(["agy"], "READ_ONLY", tmp_path, tmp_path, None, 90)
+    idx = argv.index("--print-timeout")
+    assert argv[idx : idx + 2] == ["--print-timeout", "90s"]
+
+
+

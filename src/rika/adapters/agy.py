@@ -47,6 +47,9 @@ _AGY_EXEC_TOOLS: frozenset[str] = frozenset(
 _BENIGN_DISCOVERY_STDERR_RE = re.compile(
     r"^fetching available models(?:\.{1,3}|…)?$", re.IGNORECASE
 )
+_PRINT_TIMEOUT_RE = re.compile(
+    r'(?i)"reason"\s*:\s*"print_timeout"|print timeout after\b'
+)
 
 
 @dataclass(slots=True)
@@ -130,6 +133,7 @@ class _AgyTurnParser:
         self.result_status: str | None = None
         self.result_response: str | None = None
         self.result_error: str | None = None
+        self.finished_reason: str | None = None
         self.reported_model: str | None = None
         self._saw_structured_event: bool = False
 
@@ -250,13 +254,21 @@ class _AgyTurnParser:
                 err = res.get("error")
                 if isinstance(err, str) and err:
                     self.result_error = err
+                fr = res.get("finished_reason")
+                if isinstance(fr, str) and fr.strip():
+                    self.finished_reason = fr.strip().lower()
+                is_print_timeout = self.finished_reason == "print_timeout"
                 is_ok = (
                     isinstance(status, str)
                     and status.upper() == "SUCCESS"
                     and not self.result_error
+                    and not is_print_timeout
                 )
                 res_act: ActivityState = "done" if is_ok else "error"
-                res_detail = self.result_error or f"result status={status or 'UNKNOWN'}"
+                if is_print_timeout:
+                    res_detail = self.result_error or "agy print_timeout exceeded"
+                else:
+                    res_detail = self.result_error or f"result status={status or 'UNKNOWN'}"
                 return [
                     (
                         "status",
@@ -296,7 +308,18 @@ class _AgyTurnParser:
         ):
             response_text = output.stdout.strip()
         error_detail = self.result_error or ""
-        if not response_text.strip() and "no output produced" in output.stderr.lower():
+        timed_out = self.finished_reason == "print_timeout"
+        if (
+            not timed_out
+            and (self.result_response is None or not self.result_response.strip())
+            and (self.result_status is None or self.result_status.upper() == "SUCCESS")
+            and _PRINT_TIMEOUT_RE.search(output.stderr) is not None
+        ):
+            timed_out = True
+        if timed_out:
+            is_error = True
+            error_detail = error_detail or "agy print_timeout exceeded"
+        elif not response_text.strip() and "no output produced" in output.stderr.lower():
             is_error = True
             error_detail = error_detail or output.stderr.strip()
         return ParsedTurnOutcome(
@@ -305,6 +328,7 @@ class _AgyTurnParser:
             response_text=response_text,
             error_detail=error_detail,
             reported_model=self.reported_model,
+            timed_out=timed_out,
         )
 
 
