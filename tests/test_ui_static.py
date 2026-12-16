@@ -1,10 +1,12 @@
-"""Tests for Rika CSP-compliant vanilla 3-column static Web UI assets."""
+"""Tests for Rika CSP-compliant Option C Hybrid Split Cockpit static Web UI assets."""
 
 from __future__ import annotations
 
+import os
 import re
 import shutil
 import subprocess
+import tempfile
 from pathlib import Path
 
 import anyio
@@ -100,38 +102,112 @@ def test_static_ui_assets_exist_follow_csp_and_forbid_unsafe_dom() -> None:
     for studio_id in (
         "motion-toggle-btn",
         "model-cache-badge",
+        "stage-phase-banner",
+        "stage-mode-toggle-btn",
         "cyber-dojo-stage",
         "sse-console-details",
+        "swarm-form",
+        "swarm-goal",
+        "swarm-review-plan",
+        "swarm-orchestrator-select",
+        "swarm-verifier-select",
+        "swarm-config-btn",
+        "swarm-start-btn",
+        "swarm-controls-bar",
+        "swarm-pause-btn",
+        "swarm-pause-now-btn",
+        "swarm-resume-btn",
+        "swarm-cancel-btn",
+        "swarm-inject-open-btn",
+        "swarm-cockpit",
+        "swarm-topology",
+        "swarm-queue-rail",
+        "swarm-filter-all",
+        "swarm-filter-active",
+        "swarm-filter-redo",
+        "swarm-filter-queued",
+        "swarm-filter-done",
+        "swarm-tasks-list",
         "tab-artifacts",
         "tab-bakeoff",
+        "tab-swarm",
         "tab-decisions",
         "tab-history",
         "tab-brief",
         "panel-artifacts",
         "panel-bakeoff",
+        "panel-swarm",
         "panel-decisions",
         "panel-history",
         "panel-brief",
+        "swarm-promote-btn",
+        "swarm-promote-merge",
+        "swarm-promote-partial",
+        "swarm-clean-btn",
+        "swarm-attempts-list",
+        "swarm-board-pre",
+        "swarm-inject-dialog",
+        "swarm-inject-title",
+        "swarm-inject-desc",
+        "swarm-inject-paths",
+        "swarm-inject-deps",
+        "swarm-inject-preferred",
+        "swarm-edit-dialog",
+        "swarm-edit-task-id",
+        "swarm-edit-title",
+        "swarm-edit-desc",
+        "swarm-edit-paths",
+        "swarm-edit-priority",
+        "swarm-override-dialog",
+        "swarm-override-task-id",
+        "swarm-override-status",
+        "swarm-override-reason",
+        "swarm-override-approve",
     ):
-        assert f'id="{studio_id}"' in html, f"Missing Wave 6 DOM ID in index.html: {studio_id}"
+        assert f'id="{studio_id}"' in html, f"Missing Studio/Option C DOM ID in index.html: {studio_id}"
 
     motion_match = re.search(r'<button\b[^>]*id="motion-toggle-btn"[^>]*>', html)
     assert motion_match is not None
     assert "aria-pressed" not in motion_match.group(0)
+
+    stage_toggle_match = re.search(r'<button\b[^>]*id="stage-mode-toggle-btn"[^>]*>', html)
+    assert stage_toggle_match is not None
+    assert "aria-pressed" not in stage_toggle_match.group(0)
+
+    for dlg_id in ("swarm-inject-dialog", "swarm-edit-dialog", "swarm-override-dialog"):
+        dlg_match = re.search(rf'<dialog\b[^>]*id="{dlg_id}"[^>]*>', html)
+        assert dlg_match is not None, f"Missing native <dialog> #{dlg_id}"
+        dlg_tag = dlg_match.group(0)
+        assert "hidden" not in dlg_tag, f"<dialog> #{dlg_id} must never carry .hidden class"
+        assert 'role="dialog"' not in dlg_tag and "aria-modal" not in dlg_tag
 
     details_match = re.search(r'<details\b[^>]*id="sse-console-details"[^>]*>', html)
     assert details_match is not None
     assert not re.search(r"\bopen\b", details_match.group(0))
 
     assert 'role="tablist"' in html
-    assert html.count('role="tab"') == 5
-    assert html.count('role="tabpanel"') == 5
+    assert html.count('role="tab"') == 6
+    assert html.count('role="tabpanel"') == 6
+    assert html.index('id="tab-bakeoff"') < html.index('id="tab-swarm"') < html.index('id="tab-decisions"')
+    assert html.index('id="panel-bakeoff"') < html.index('id="panel-swarm"') < html.index('id="panel-decisions"')
 
     assert "EventSource" in js and "textContent" in js and "/api/stream" in js
+    assert '"tab-swarm"' in js
     assert len(css.strip()) > 0
 
     for endpoint in (
         "/api/state",
+        "/api/swarm",
+        "/api/swarm/start",
+        "/api/swarm/pause",
+        "/api/swarm/resume",
+        "/api/swarm/cancel",
+        "/api/swarm/config",
+        "/api/swarm/tasks",
+        "/override",
+        "/diff",
+        "/api/swarm/promote",
+        "/api/swarm/clean",
         "/api/stream",
         "/api/artifacts/",
         "/api/worktrees/",
@@ -147,7 +223,7 @@ def test_static_ui_assets_exist_follow_csp_and_forbid_unsafe_dom() -> None:
         assert endpoint in js, f"Missing endpoint reference in app.js: {endpoint}"
     assert "detect-models-btn" in js
 
-    for sse_event in ("snapshot", "stream", "heartbeat"):
+    for sse_event in ("snapshot", "swarm", "stream", "heartbeat"):
         assert sse_event in js, f"Missing SSE event handler in app.js: {sse_event}"
 
 
@@ -163,13 +239,27 @@ def test_hidden_utility_rule_follows_all_display_declarations() -> None:
         "Found `display:` declaration after `.hidden` rule in styles.css"
     )
     leading_css = css[: hidden_match.start()]
-    for required_cls in (".stack-list", ".agent-popover", ".tab-panel", ".decisions-md-view"):
+    for required_cls in (
+        ".stack-list",
+        ".agent-popover",
+        ".tab-panel",
+        ".decisions-md-view",
+        "dialog:not([open])",
+        "dialog[open]",
+        "dialog:modal",
+        "dialog::backdrop",
+        ".swarm-controls-bar",
+        ".swarm-cockpit",
+        ".swarm-topology",
+        ".swarm-queue-rail",
+    ):
         assert required_cls in leading_css, f"Missing {required_cls} before .hidden in styles.css"
     assert not re.search(r"#decisions-md-view\b", css), (
         "Must not style #decisions-md-view by ID selector"
     )
     assert "@media (prefers-reduced-motion: no-preference)" in css
     assert "body.motion-paused .rika-anim" in css
+    assert "overscroll-behavior: contain" in leading_css
 
 
 def test_static_ui_served_over_authenticated_asgi(
@@ -225,10 +315,11 @@ function _nodeMatchesSelector(el, sel) {
   if (s.startsWith("#")) {
     return el.id === s.slice(1);
   }
-  const attrMatch = s.match(/^\\[([A-Za-z0-9_-]+)(?:=["']?([^"'\\]]+)["']?)?\\]$/);
-  if (attrMatch) {
-    const val = typeof el.getAttribute === "function" ? el.getAttribute(attrMatch[1]) : null;
-    if (attrMatch[2] !== undefined) return val === attrMatch[2];
+  const tagAttrMatch = s.match(/^([A-Za-z0-9_-]+)?\\[([A-Za-z0-9_-]+)(?:=["']?([^"'\\]]+)["']?)?\\]$/);
+  if (tagAttrMatch) {
+    if (tagAttrMatch[1] && el.tagName !== tagAttrMatch[1].toUpperCase()) return false;
+    const val = typeof el.getAttribute === "function" ? el.getAttribute(tagAttrMatch[2]) : null;
+    if (tagAttrMatch[3] !== undefined) return val === tagAttrMatch[3];
     return val !== null;
   }
   return el.tagName === s.toUpperCase();
@@ -248,6 +339,7 @@ function makeElement(tag = "div") {
     value: "",
     checked: false,
     disabled: false,
+    open: false,
     tabIndex: 0,
     parentNode: null,
     dataset: {},
@@ -289,6 +381,7 @@ function makeElement(tag = "div") {
       attributes[name] = strVal;
       if (name === "id") this.id = strVal;
       if (name === "class") this.className = strVal;
+      if (name === "open") this.open = true;
       if (name.startsWith("data-")) {
         const key = name.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
         this.dataset[key] = strVal;
@@ -298,15 +391,30 @@ function makeElement(tag = "div") {
       delete attributes[name];
       if (name === "id") this.id = "";
       if (name === "class") this.className = "";
+      if (name === "open") this.open = false;
       if (name.startsWith("data-")) {
         const key = name.slice(5).replace(/-([a-z])/g, (_, ch) => ch.toUpperCase());
         delete this.dataset[key];
       }
     },
+    hasAttribute(name) {
+      return Object.prototype.hasOwnProperty.call(attributes, name);
+    },
     getAttribute(name) {
       return Object.prototype.hasOwnProperty.call(attributes, name)
         ? attributes[name]
         : null;
+    },
+    showModal() {
+      if (this.open) {
+        throw new Error("InvalidStateError: dialog is already open");
+      }
+      this.open = true;
+      this.setAttribute("open", "");
+    },
+    close() {
+      this.open = false;
+      this.removeAttribute("open");
     },
     appendChild(child) {
       if (child && child.parentNode && typeof child.parentNode.removeChild === "function") {
@@ -422,6 +530,7 @@ function makeStudioTabsAndPanels(elements) {
   const tabSpecs = [
     ["artifacts", true],
     ["bakeoff", false],
+    ["swarm", false],
     ["decisions", false],
     ["history", false],
     ["brief", false],
@@ -458,14 +567,20 @@ def _run_app_js_in_node(script_body: str) -> None:
         pytest.skip("node not installed")
 
     app_js_path = STATIC_DIR / "app.js"
-    proc = subprocess.run(
-        [node_bin, "-e", _NODE_MAKE_ELEMENT_JS + "\n" + script_body, str(app_js_path)],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        check=False,
-    )
+    full_script = _NODE_MAKE_ELEMENT_JS + "\n" + script_body
+    with tempfile.TemporaryDirectory(prefix="rika_node_test_") as tmp_dir:
+        script_file = Path(tmp_dir) / "test_runner.cjs"
+        script_file.write_text(full_script, encoding="utf-8")
+        env = {**os.environ, "RIKA_NODE_TEST_SCRIPT": str(script_file)}
+        proc = subprocess.run(
+            [node_bin, "-e", "require(process.env.RIKA_NODE_TEST_SCRIPT)", str(app_js_path)],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=env,
+            check=False,
+        )
     assert proc.returncode == 0, f"stdout={proc.stdout}\nstderr={proc.stderr}"
     assert "PASS" in proc.stdout
 
@@ -571,6 +686,13 @@ const fetch = (url, opts) => {
           { id: 7, agent_name: "agy", run_id: "run-7", status: "PASSED", has_diff: true },
         ],
       }),
+    });
+  }
+  if (url === "/api/swarm") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ run: null, tasks: [], controls: [], attempts: [], board_md: "" }),
     });
   }
   if (url === "/api/models/discover") {
@@ -896,6 +1018,13 @@ const fetch = (url, opts = {}) => {
   if (url.startsWith("/api/agents/")) {
     const resp = nextAgentSaveResponse;
     return Promise.resolve(resp);
+  }
+  if (url === "/api/swarm") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ run: null, tasks: [], controls: [], attempts: [], board_md: "" }),
+    });
   }
   return Promise.reject(new Error("Unexpected fetch: " + url));
 };
@@ -1404,6 +1533,13 @@ const fetch = (url, opts = {}) => {
   if (url.startsWith("/api/agents/")) {
     return agentPostHandler(url, parsedBody);
   }
+  if (url === "/api/swarm") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ run: null, tasks: [], controls: [], attempts: [], board_md: "" }),
+    });
+  }
   return Promise.reject(new Error("Unexpected fetch: " + url));
 };
 
@@ -1879,6 +2015,13 @@ const fetch = (url, opts = {}) => {
   if (url.startsWith("/api/agents/")) {
     return new Promise((resolve) => {
       resolveSaveAgent = resolve;
+    });
+  }
+  if (url === "/api/swarm") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ run: null, tasks: [], controls: [], attempts: [], board_md: "" }),
     });
   }
   return Promise.reject(new Error("Unexpected fetch: " + url));
@@ -2388,6 +2531,13 @@ const fetch = (url) => {
       ok: true,
       status: 200,
       json: async () => ({ cached: false, discovered_at: null, agents: null }),
+    });
+  }
+  if (url === "/api/swarm") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ run: null, tasks: [], controls: [], attempts: [], board_md: "" }),
     });
   }
   if (Object.prototype.hasOwnProperty.call(actionResponses, url)) {
@@ -2909,6 +3059,13 @@ const fetch = (url) => {
       json: async () => JSON.parse(JSON.stringify(currentState)),
     });
   }
+  if (url === "/api/swarm") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ run: null, tasks: [], controls: [], attempts: [], board_md: "" }),
+    });
+  }
   if (url === "/api/models/discover") {
     return Promise.resolve({
       ok: true,
@@ -3153,3 +3310,855 @@ function assertPhaseClassesAndBanner(phase) {
 
 
 
+
+
+def test_app_js_option_c_swarm_cockpit_controls_role_keying_and_draft_preservation() -> None:
+    node_script = """
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const elements = {};
+for (const id of [
+  "action-feedback",
+  "sse-badge",
+  "room-name-badge",
+  "room-phase",
+  "room-status",
+  "room-round",
+  "room-decisions-rev",
+  "room-quorum",
+  "agent-list",
+  "decisions-list",
+  "decisions-md-view",
+  "rounds-list",
+  "brief-content",
+  "artifacts-list",
+  "worktrees-list",
+  "events-list",
+  "sse-stream-feed",
+  "heartbeat-meta",
+  "motion-toggle-btn",
+  "model-cache-badge",
+  "stage-phase-banner",
+  "stage-mode-toggle-btn",
+  "cyber-dojo-stage",
+  "sse-console-details",
+  "inspector-title",
+  "inspector-output",
+  "detect-models-btn",
+  "refresh-state-btn",
+  "toggle-decisions-view-btn",
+  "clear-stream-btn",
+  "inspector-clear-btn",
+  "council-form",
+  "council-task",
+  "council-allow-partial",
+  "critique-form",
+  "critique-fresh",
+  "critique-allow-partial",
+  "retry-form",
+  "retry-force",
+  "bakeoff-form",
+  "bakeoff-spec",
+  "bakeoff-allow-dirty",
+  "clean-form",
+  "clean-all",
+  "lock-form",
+  "lock-title",
+  "lock-body",
+  "lock-supersedes",
+  "swarm-form",
+  "swarm-goal",
+  "swarm-review-plan",
+  "swarm-orchestrator-select",
+  "swarm-verifier-select",
+  "swarm-controls-bar",
+  "swarm-run-meta",
+  "swarm-cockpit",
+  "swarm-topology",
+  "swarm-queue-rail",
+  "swarm-tasks-list",
+  "swarm-promote-merge",
+  "swarm-promote-partial",
+  "swarm-attempts-list",
+  "swarm-board-pre",
+  "swarm-tier1-badge",
+  "swarm-inject-form",
+  "swarm-inject-title",
+  "swarm-inject-desc",
+  "swarm-inject-paths",
+  "swarm-inject-deps",
+  "swarm-inject-preferred",
+  "swarm-edit-form",
+  "swarm-edit-task-id",
+  "swarm-edit-title",
+  "swarm-edit-desc",
+  "swarm-edit-paths",
+  "swarm-edit-priority",
+  "swarm-override-form",
+  "swarm-override-task-id",
+  "swarm-override-status",
+  "swarm-override-reason",
+  "swarm-override-approve",
+]) {
+  const tag = id.endsWith("-select") || id === "swarm-inject-preferred" || id === "swarm-override-status"
+    ? "select"
+    : id.endsWith("-form")
+      ? "form"
+      : id.endsWith("-btn")
+        ? "button"
+        : "div";
+  elements[id] = makeElement(tag);
+  elements[id].id = id;
+}
+
+for (const cbId of [
+  "swarm-review-plan",
+  "swarm-promote-merge",
+  "swarm-promote-partial",
+  "swarm-override-approve",
+  "council-allow-partial",
+  "critique-fresh",
+  "critique-allow-partial",
+  "retry-force",
+  "bakeoff-allow-dirty",
+  "clean-all",
+]) {
+  elements[cbId].type = "checkbox";
+}
+
+for (const dlgId of ["swarm-inject-dialog", "swarm-edit-dialog", "swarm-override-dialog"]) {
+  const dlg = makeElement("dialog");
+  dlg.id = dlgId;
+  elements[dlgId] = dlg;
+}
+
+for (const [btnId, actionName] of [
+  ["swarm-start-btn", "start"],
+  ["swarm-config-btn", "config"],
+  ["swarm-pause-btn", "pause"],
+  ["swarm-pause-now-btn", "pause_immediate"],
+  ["swarm-resume-btn", "resume"],
+  ["swarm-cancel-btn", "cancel"],
+  ["swarm-inject-open-btn", "inject"],
+  ["swarm-promote-btn", "promote"],
+  ["swarm-clean-btn", "clean"],
+  ["swarm-inject-submit-btn", "inject-submit"],
+  ["swarm-edit-submit-btn", "edit-submit"],
+  ["swarm-override-submit-btn", "override-submit"],
+]) {
+  const btn = makeElement("button");
+  btn.id = btnId;
+  btn.setAttribute("data-swarm-action", actionName);
+  elements[btnId] = btn;
+}
+
+for (const [cancelId] of [
+  ["swarm-inject-cancel-btn"],
+  ["swarm-edit-cancel-btn"],
+  ["swarm-override-cancel-btn"],
+]) {
+  const btn = makeElement("button");
+  btn.id = cancelId;
+  elements[cancelId] = btn;
+}
+
+for (const [filterId, filterKey] of [
+  ["swarm-filter-all", "ALL"],
+  ["swarm-filter-active", "ACTIVE"],
+  ["swarm-filter-redo", "REDO"],
+  ["swarm-filter-queued", "QUEUED"],
+  ["swarm-filter-done", "DONE"],
+]) {
+  const btn = makeElement("button");
+  btn.id = filterId;
+  btn.setAttribute("data-swarm-filter", filterKey);
+  elements[filterId] = btn;
+}
+
+elements["action-feedback"].className = "feedback-banner hidden";
+elements["stage-phase-banner"].className = "stage-phase-banner phase-init";
+elements["swarm-cockpit"].className = "swarm-cockpit hidden";
+elements["swarm-controls-bar"].className = "swarm-controls-bar hidden";
+elements["motion-toggle-btn"].textContent = "Pause Motion";
+const tabElements = makeStudioTabsAndPanels(elements);
+
+const actionButtons = {};
+const actionButtonList = [];
+for (const action of ["council", "critique", "retry", "lock", "bakeoff", "clean"]) {
+  const btn = makeElement("button");
+  btn.dataset.action = action;
+  btn.setAttribute("data-action", action);
+  actionButtons[action] = btn;
+  actionButtonList.push(btn);
+}
+
+function collectMatchingFromTrees(selector) {
+  const visited = new Set();
+  const matches = [];
+  function walk(node) {
+    if (!node || visited.has(node)) return;
+    visited.add(node);
+    if (_nodeMatchesSelector(node, selector)) {
+      matches.push(node);
+    }
+    for (const ch of node.childNodes || []) {
+      walk(ch);
+    }
+  }
+  for (const key of Object.keys(elements)) {
+    walk(elements[key]);
+  }
+  return matches;
+}
+
+const bodyEl = makeElement("body");
+const docListeners = {};
+const document = {
+  body: bodyEl,
+  getElementById(id) {
+    if (!elements[id]) elements[id] = makeElement();
+    return elements[id];
+  },
+  createElement(tag) {
+    return makeElement(tag);
+  },
+  createElementNS(ns, tag) {
+    return makeElement(tag);
+  },
+  querySelectorAll(selector) {
+    if (selector === '[role="tab"]') return tabElements;
+    if (selector === "button[data-action]") return actionButtonList;
+    return collectMatchingFromTrees(selector);
+  },
+  addEventListener(type, fn) {
+    (docListeners[type] ||= []).push(fn);
+  },
+};
+
+let latestEventSource = null;
+function FakeEventSource(url) {
+  this.url = url;
+  this.listeners = {};
+  this.readyState = 1;
+  latestEventSource = this;
+}
+FakeEventSource.CLOSED = 2;
+FakeEventSource.prototype.addEventListener = function (type, fn) {
+  (this.listeners[type] ||= []).push(fn);
+};
+FakeEventSource.prototype.emit = function (type, ev) {
+  for (const fn of this.listeners[type] || []) {
+    fn(ev);
+  }
+};
+FakeEventSource.prototype.close = function () {
+  this.readyState = 2;
+};
+
+let currentState = {
+  room: { name: "dojo", phase: "LOCKED", status: "IDLE", current_round: 2, decisions_rev: 1 },
+  quorum: { min_quorum: 2, effective_quorum: 2 },
+  lease_active: false,
+  brief_md: "# Brief\\n\\nBuild Option C.",
+  decisions_md: "",
+  decisions: [],
+  agents: [
+    {
+      name: "agy",
+      adapter: "agy",
+      enabled: true,
+      status: "READY",
+      turns: 1,
+      total_turns: 2,
+      cooldown_until: null,
+      last_error: null,
+      configured_model: "gemini-4-neon",
+      configured_effort: null,
+      reported_model: null,
+      configurable: true,
+      effort_options: [],
+      is_running: false,
+      active_command: null,
+    },
+    {
+      name: "codex",
+      adapter: "codex",
+      enabled: true,
+      status: "READY",
+      turns: 1,
+      total_turns: 1,
+      cooldown_until: null,
+      last_error: null,
+      configured_model: "gpt-5.3-codex",
+      configured_effort: null,
+      reported_model: null,
+      configurable: true,
+      effort_options: [],
+      is_running: false,
+      active_command: null,
+    },
+  ],
+  rounds: [],
+  events: [],
+  artifacts: [],
+  worktrees: [],
+};
+
+let currentSwarmState = {
+  run: null,
+  tasks: [],
+  controls: [],
+  attempts: [],
+  board_md: "",
+};
+
+const fetchCalls = [];
+const fetch = (url, opts = {}) => {
+  const method = (opts && opts.method) || "GET";
+  const body = opts && opts.body ? JSON.parse(opts.body) : null;
+  fetchCalls.push({ url, method, body, credentials: opts && opts.credentials });
+
+  if (url === "/api/state") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => JSON.parse(JSON.stringify(currentState)),
+    });
+  }
+  if (url === "/api/swarm") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => JSON.parse(JSON.stringify(currentSwarmState)),
+    });
+  }
+  if (url === "/api/models/discover") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ cached: false, discovered_at: null, agents: null }),
+    });
+  }
+  if (url === "/api/swarm/start") {
+    return Promise.resolve({
+      ok: true,
+      status: 202,
+      json: async () => ({ run_id: "sw-2", status: "RUNNING" }),
+    });
+  }
+  if (url === "/api/swarm/config") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ orchestrator_agent: body.orchestrator_agent, verifier_agent: body.verifier_agent }),
+    });
+  }
+  if (url === "/api/swarm/pause") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ run_id: "sw-1", status: body.immediate ? "PAUSED" : "PAUSING", queued: true, control_id: 10 }),
+    });
+  }
+  if (url === "/api/swarm/resume") {
+    return Promise.resolve({
+      ok: true,
+      status: 202,
+      json: async () => ({ run_id: "sw-1", status: "RUNNING" }),
+    });
+  }
+  if (url === "/api/swarm/cancel") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ run_id: "sw-1", status: "CANCELLED", queued: false, control_id: 11 }),
+    });
+  }
+  if (url === "/api/swarm/tasks" && method === "POST") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ run_id: "sw-1", queued: true, control_id: 12, task: null, status: "PENDING" }),
+    });
+  }
+  if (url === "/api/swarm/tasks/2" && method === "PATCH") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        run_id: "sw-1",
+        queued: false,
+        control_id: 13,
+        task: { id: 2, title: body.title || "Edited", status: "QUEUED" },
+        status: "APPLIED",
+      }),
+    });
+  }
+  if (url === "/api/swarm/tasks/3/override" && method === "POST") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        run_id: "sw-1",
+        queued: false,
+        control_id: 14,
+        task: { id: 3, title: "Task Three", status: body.to_status },
+        status: "APPLIED",
+      }),
+    });
+  }
+  if (url === "/api/swarm/tasks/4/diff" && method === "GET") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      text: async () => "diff --git a/app.py b/app.py\\n+print('ok')",
+    });
+  }
+  if (url === "/api/swarm/promote") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ run_id: "sw-1", target_branch: "main", merged_commit: "abcdef123456", strategy: "ff-only" }),
+    });
+  }
+  if (url === "/api/swarm/clean") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ removed_worktrees: 2, removed_branches: 1, pruned_logs: 3, cleaned_runs: 1, warnings: [] }),
+    });
+  }
+  return Promise.reject(new Error("Unexpected fetch: " + method + " " + url));
+};
+
+const context = {
+  document,
+  window: { matchMedia: () => ({ matches: false, addEventListener() {} }), innerWidth: 1280 },
+  EventSource: FakeEventSource,
+  fetch,
+  Date,
+  JSON,
+  String,
+  Number,
+  Array,
+  Object,
+  Promise,
+  encodeURIComponent,
+};
+
+vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), context);
+
+function collectByClass(root, cls) {
+  const out = [];
+  if (root.classList && root.classList.contains(cls)) out.push(root);
+  for (const ch of root.childNodes || []) {
+    out.push(...collectByClass(ch, cls));
+  }
+  return out;
+}
+
+function collectByTag(root, tag) {
+  const out = [];
+  if (root.tagName === tag.toUpperCase()) out.push(root);
+  for (const ch of root.childNodes || []) {
+    out.push(...collectByTag(ch, tag));
+  }
+  return out;
+}
+
+function assertCleanFeedback(expectedSubstring, expectedClass) {
+  const banner = elements["action-feedback"];
+  assert.ok(banner.textContent.includes(expectedSubstring), "Expected '" + expectedSubstring + "' in '" + banner.textContent + "'");
+  assert.ok(!banner.textContent.includes("{") && !banner.textContent.includes("}"), "Braces leaked: " + banner.textContent);
+  assert.strictEqual(banner.childNodes.length, 0);
+  assert.strictEqual(banner.classList.contains(expectedClass), true);
+  assert.strictEqual(banner.classList.contains("feedback-warn"), false);
+}
+
+(async () => {
+  for (const fn of docListeners["DOMContentLoaded"] || []) fn();
+  await new Promise((r) => setTimeout(r, 20));
+
+  // 1) Initial fetch includes /api/swarm alongside /api/state; defaults to council when run === null.
+  assert.ok(fetchCalls.some((c) => c.url === "/api/state" && c.method === "GET"));
+  assert.ok(fetchCalls.some((c) => c.url === "/api/swarm" && c.method === "GET"));
+  assert.strictEqual(elements["cyber-dojo-stage"].classList.contains("hidden"), false);
+  assert.strictEqual(elements["swarm-cockpit"].classList.contains("hidden"), true);
+  assert.strictEqual(elements["swarm-orchestrator-select"].children.length >= 2, true);
+  assert.strictEqual(elements["swarm-verifier-select"].children.length >= 2, true);
+
+  // 2) 6-tab navigation: Bake-Off -> Swarm -> Decisions -> History, Home -> Artifacts, End -> Brief
+  elements["tab-bakeoff"].dispatchEvent("click");
+  assert.strictEqual(elements["panel-bakeoff"].classList.contains("hidden"), false);
+  elements["tab-bakeoff"].dispatchEvent("keydown", { key: "ArrowRight" });
+  assert.strictEqual(elements["tab-swarm"].getAttribute("aria-selected"), "true");
+  assert.strictEqual(elements["panel-swarm"].classList.contains("hidden"), false);
+  elements["tab-swarm"].dispatchEvent("keydown", { key: "ArrowRight" });
+  assert.strictEqual(elements["tab-decisions"].getAttribute("aria-selected"), "true");
+  elements["tab-decisions"].dispatchEvent("keydown", { key: "ArrowRight" });
+  assert.strictEqual(elements["tab-history"].getAttribute("aria-selected"), "true");
+  elements["tab-history"].dispatchEvent("keydown", { key: "Home" });
+  assert.strictEqual(elements["tab-artifacts"].getAttribute("aria-selected"), "true");
+  elements["tab-artifacts"].dispatchEvent("keydown", { key: "End" });
+  assert.strictEqual(elements["tab-brief"].getAttribute("aria-selected"), "true");
+
+  // 3) Swarm SSE auto-switches once to "swarm" on RUNNING, and manual #stage-mode-toggle-btn is sticky across 1 Hz SSE!
+  const runningSwarm = {
+    run: {
+      id: "sw-1",
+      status: "RUNNING",
+      goal_md: "Ship Option C cockpit",
+      base_branch: "main",
+      integration_branch: "rika/swarm/sw-1/integration",
+      orchestrator_agent: "agy",
+      verifier_agent: "codex",
+      max_total_workers: 3,
+      cycle_count: 1,
+      no_progress_count: 0,
+      total_tasks: 4,
+      total_llm_turns: 3,
+      cleaned_at: null,
+      promoted_at: null,
+    },
+    tasks: [
+      {
+        id: 1,
+        task_key: "t1",
+        priority: 10,
+        title: "Task One",
+        description: "Worker active task",
+        allowed_paths: ["src/worker.py"],
+        depends_on: [],
+        preferred_agent: "agy",
+        assigned_agent: "agy",
+        verifier_agent: null,
+        cross_cli_verified: null,
+        status: "RUNNING",
+        retry_count: 0,
+        rate_limit_count: 0,
+        last_feedback: null,
+        last_diff_path: null,
+      },
+      {
+        id: 2,
+        task_key: "t2",
+        priority: 20,
+        title: "Task Two",
+        description: "Queued task desc",
+        allowed_paths: ["src/queue.py"],
+        depends_on: ["t1"],
+        preferred_agent: "codex",
+        assigned_agent: null,
+        verifier_agent: null,
+        cross_cli_verified: null,
+        status: "QUEUED",
+        retry_count: 0,
+        rate_limit_count: 0,
+        last_feedback: null,
+        last_diff_path: null,
+      },
+      {
+        id: 3,
+        task_key: "t3",
+        priority: 30,
+        title: "Task Three",
+        description: "Redo task desc",
+        allowed_paths: ["src/redo.py"],
+        depends_on: [],
+        preferred_agent: null,
+        assigned_agent: "codex",
+        verifier_agent: "agy",
+        cross_cli_verified: 1,
+        status: "REDO",
+        retry_count: 1,
+        rate_limit_count: 0,
+        last_feedback: "Fix edge case",
+        last_diff_path: ".rika/artifacts/swarm_sw-1_t3_a1.diff",
+      },
+      {
+        id: 4,
+        task_key: "t4",
+        priority: 40,
+        title: "Task Four",
+        description: "Self verified finished task",
+        allowed_paths: ["src/done.py"],
+        depends_on: [],
+        preferred_agent: "agy",
+        assigned_agent: "agy",
+        verifier_agent: "agy",
+        cross_cli_verified: 0,
+        status: "FINISHED",
+        retry_count: 0,
+        rate_limit_count: 0,
+        last_feedback: "[SELF_VERIFIED] looks good",
+        last_diff_path: ".rika/artifacts/swarm_sw-1_t4_a1.diff",
+      },
+    ],
+    controls: [{ id: 1, command: "INJECT", status: "PENDING" }],
+    attempts: [
+      {
+        id: 101,
+        task_id: 4,
+        attempt_no: 1,
+        worker_agent: "agy",
+        verifier_agent: "agy",
+        tier1_checks_configured: 0,
+        tier1_status: "NONE_CONFIGURED",
+        tier1_summary: "No Tier 1 checks configured",
+        tier2_verdict: "FINISHED",
+        tier2_summary: "Verified cleanly",
+        diff_path: ".rika/artifacts/swarm_sw-1_t4_a1.diff",
+        outcome: "OK",
+      },
+    ],
+    board_md: "# Swarm Board\\n- **Tier 1 Checks:** `NONE_CONFIGURED`\\n- #4 `t4` [FINISHED] [SELF_VERIFIED]",
+  };
+  currentSwarmState = JSON.parse(JSON.stringify(runningSwarm));
+  latestEventSource.emit("swarm", { data: JSON.stringify(currentSwarmState) });
+
+  assert.strictEqual(elements["swarm-cockpit"].classList.contains("hidden"), false);
+  assert.strictEqual(elements["cyber-dojo-stage"].classList.contains("hidden"), true);
+  assert.strictEqual(elements["swarm-controls-bar"].classList.contains("hidden"), false);
+
+  // User clicks toggle -> switches to council and stays there across 1 Hz RUNNING swarm SSE!
+  elements["stage-mode-toggle-btn"].dispatchEvent("click");
+  assert.strictEqual(elements["cyber-dojo-stage"].classList.contains("hidden"), false);
+  assert.strictEqual(elements["swarm-cockpit"].classList.contains("hidden"), true);
+
+  latestEventSource.emit("swarm", { data: JSON.stringify(currentSwarmState) });
+  assert.strictEqual(elements["cyber-dojo-stage"].classList.contains("hidden"), false, "1 Hz SSE snapped back against manual stage selection");
+  assert.strictEqual(elements["swarm-cockpit"].classList.contains("hidden"), true);
+
+  // Toggle back to swarm
+  elements["stage-mode-toggle-btn"].dispatchEvent("click");
+  assert.strictEqual(elements["swarm-cockpit"].classList.contains("hidden"), false);
+
+  // 4) Active room lease disables button[data-action] while keeping button[data-swarm-action] enabled!
+  const leasedState = JSON.parse(JSON.stringify(currentState));
+  leasedState.lease_active = true;
+  latestEventSource.emit("snapshot", { data: JSON.stringify(leasedState) });
+
+  for (const a of ["council", "critique", "retry", "lock", "bakeoff", "clean"]) {
+    assert.strictEqual(actionButtons[a].disabled, true);
+    assert.strictEqual(actionButtons[a].title, "Domain lease active");
+  }
+  for (const btnId of ["swarm-pause-btn", "swarm-pause-now-btn", "swarm-cancel-btn", "swarm-inject-open-btn"]) {
+    assert.strictEqual(elements[btnId].disabled, false, btnId + " must NOT lock on active lease");
+  }
+
+  const taskRows = elements["swarm-tasks-list"].children;
+  assert.strictEqual(taskRows.length, 4);
+  const rowByTaskId = {};
+  for (const row of taskRows) {
+    rowByTaskId[row.dataset.taskId] = row;
+  }
+  const t1Btns = collectByTag(rowByTaskId["1"], "button");
+  const t2Btns = collectByTag(rowByTaskId["2"], "button");
+  const t3Btns = collectByTag(rowByTaskId["3"], "button");
+  const t4Btns = collectByTag(rowByTaskId["4"], "button");
+  assert.strictEqual(t1Btns.find((b) => b.dataset.swarmAction === "edit").disabled, true);
+  assert.strictEqual(t1Btns.find((b) => b.dataset.swarmAction === "override").disabled, true);
+  assert.strictEqual(t2Btns.find((b) => b.dataset.swarmAction === "edit").disabled, false);
+  assert.strictEqual(t2Btns.find((b) => b.dataset.swarmAction === "override").disabled, false);
+  assert.strictEqual(t3Btns.find((b) => b.dataset.swarmAction === "edit").disabled, false);
+  assert.strictEqual(t4Btns.find((b) => b.dataset.swarmAction === "diff").disabled, false);
+
+  // 5) Role+task_id telemetry isolation: agy orchestrator vs agy worker(task 1) vs non-swarm agy
+  const runningCouncilSnap = JSON.parse(JSON.stringify(leasedState));
+  runningCouncilSnap.agents[0].is_running = true;
+  latestEventSource.emit("snapshot", { data: JSON.stringify(runningCouncilSnap) });
+
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "agy",
+      role: "orchestrator",
+      kind: "status",
+      text: "Planning",
+      timestamp: "2026-12-16T00:00:01Z",
+      activity: "thinking",
+      detail: "Planning cycle 1",
+      replay: false,
+    }),
+  });
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "agy",
+      role: "worker",
+      task_id: 1,
+      kind: "tool",
+      text: "edit_file",
+      timestamp: "2026-12-16T00:00:02Z",
+      activity: "coding",
+      detail: "Editing worker.py",
+      replay: false,
+    }),
+  });
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "agy",
+      kind: "tool",
+      text: "read_file",
+      timestamp: "2026-12-16T00:00:03Z",
+      activity: "reading",
+      detail: "Council read",
+      replay: false,
+    }),
+  });
+
+  const orchNode = collectByClass(elements["swarm-topology"], "swarm-node-orchestrator")[0];
+  const workerCard1 = collectByClass(elements["swarm-topology"], "swarm-worker-card").find(
+    (el) => el.dataset.taskId === "1"
+  );
+  const councilAgyCard = collectByClass(elements["cyber-dojo-stage"], "cyber-card").find(
+    (el) => el.dataset.agent === "agy"
+  );
+  assert.ok(orchNode && orchNode.textContent.includes("Planning cycle 1"), "Orchestrator telemetry clobbered");
+  assert.ok(!orchNode.textContent.includes("Editing worker.py"), "Worker leaked into orchestrator");
+  assert.ok(workerCard1 && workerCard1.textContent.includes("Editing worker.py"));
+  assert.ok(councilAgyCard && councilAgyCard.textContent.includes("Council read"));
+
+  // 6) SELF_VERIFIED, NONE_CONFIGURED, REDO SVG arc .rika-anim + Pause Motion, and queue filter chips
+  assert.ok(elements["swarm-topology"].textContent.includes("NONE_CONFIGURED"));
+  assert.ok(elements["swarm-topology"].textContent.includes("SELF_VERIFIED"));
+  assert.ok(rowByTaskId["4"].textContent.includes("SELF_VERIFIED"));
+  assert.ok(elements["swarm-attempts-list"].textContent.includes("NONE_CONFIGURED"));
+  assert.ok(elements["swarm-attempts-list"].textContent.includes("SELF_VERIFIED"));
+
+  const redoPacket = collectByClass(elements["swarm-topology"], "swarm-redo-packet")[0];
+  assert.ok(redoPacket && redoPacket.classList.contains("rika-anim"), "RE-DO arc packet must carry .rika-anim");
+  elements["motion-toggle-btn"].dispatchEvent("click");
+  assert.strictEqual(bodyEl.classList.contains("motion-paused"), true);
+  elements["motion-toggle-btn"].dispatchEvent("click");
+  assert.strictEqual(bodyEl.classList.contains("motion-paused"), false);
+
+  elements["swarm-filter-redo"].dispatchEvent("click");
+  assert.deepStrictEqual(elements["swarm-tasks-list"].children.map((c) => c.dataset.taskId), ["3"]);
+  elements["swarm-filter-queued"].dispatchEvent("click");
+  assert.deepStrictEqual(elements["swarm-tasks-list"].children.map((c) => c.dataset.taskId), ["2"]);
+  elements["swarm-filter-done"].dispatchEvent("click");
+  assert.deepStrictEqual(elements["swarm-tasks-list"].children.map((c) => c.dataset.taskId), ["4"]);
+  elements["swarm-filter-active"].dispatchEvent("click");
+  assert.deepStrictEqual(elements["swarm-tasks-list"].children.map((c) => c.dataset.taskId), ["1"]);
+  elements["swarm-filter-all"].dispatchEvent("click");
+  assert.strictEqual(elements["swarm-tasks-list"].children.length, 4);
+
+  // 7) Persistent <dialog> modals + draft preservation across 1 Hz SSE swarm updates
+  const injectDlg = elements["swarm-inject-dialog"];
+  elements["swarm-inject-open-btn"].dispatchEvent("click");
+  assert.strictEqual(injectDlg.open, true);
+  assert.strictEqual(injectDlg.classList.contains("hidden"), false);
+  elements["swarm-inject-title"].value = "Draft inject title";
+  elements["swarm-inject-desc"].value = "Draft inject desc";
+  elements["swarm-inject-paths"].value = "src/new.py, tests/test_new.py";
+  elements["swarm-inject-deps"].value = "t1";
+  elements["swarm-inject-preferred"].value = "codex";
+  latestEventSource.emit("swarm", { data: JSON.stringify(currentSwarmState) });
+  assert.strictEqual(injectDlg.open, true);
+  assert.strictEqual(elements["swarm-inject-title"].value, "Draft inject title");
+  assert.strictEqual(elements["swarm-inject-paths"].value, "src/new.py, tests/test_new.py");
+  assert.strictEqual(elements["swarm-inject-preferred"].value, "codex");
+
+  elements["swarm-inject-form"].dispatchEvent("submit");
+  await new Promise((r) => setTimeout(r, 15));
+  const injectCall = fetchCalls.find((c) => c.url === "/api/swarm/tasks" && c.method === "POST");
+  assert.ok(injectCall);
+  assert.deepStrictEqual(injectCall.body.allowed_paths, ["src/new.py", "tests/test_new.py"]);
+  assert.deepStrictEqual(injectCall.body.depends_on, ["t1"]);
+  assert.strictEqual(injectDlg.open, false);
+  assertCleanFeedback("queued", "feedback-info");
+
+  // Edit dialog draft preservation & PATCH
+  const editDlg = elements["swarm-edit-dialog"];
+  t2Btns.find((b) => b.dataset.swarmAction === "edit").dispatchEvent("click");
+  assert.strictEqual(editDlg.open, true);
+  assert.strictEqual(elements["swarm-edit-task-id"].value, "2");
+  elements["swarm-edit-title"].value = "Updated Task Two";
+  elements["swarm-edit-priority"].value = "5";
+  latestEventSource.emit("swarm", { data: JSON.stringify(currentSwarmState) });
+  assert.strictEqual(editDlg.open, true);
+  assert.strictEqual(elements["swarm-edit-title"].value, "Updated Task Two");
+  assert.strictEqual(elements["swarm-edit-priority"].value, "5");
+  elements["swarm-edit-form"].dispatchEvent("submit");
+  await new Promise((r) => setTimeout(r, 15));
+  const patchCall = fetchCalls.find((c) => c.url === "/api/swarm/tasks/2" && c.method === "PATCH");
+  assert.ok(patchCall && patchCall.body.title === "Updated Task Two" && patchCall.body.priority === 5);
+  assert.strictEqual(editDlg.open, false);
+  assertCleanFeedback("Updated Task Two", "feedback-ok");
+
+  // Override dialog draft preservation & POST
+  const ovrDlg = elements["swarm-override-dialog"];
+  t3Btns.find((b) => b.dataset.swarmAction === "override").dispatchEvent("click");
+  assert.strictEqual(ovrDlg.open, true);
+  elements["swarm-override-status"].value = "FINISHED";
+  elements["swarm-override-reason"].value = "Human checked";
+  elements["swarm-override-approve"].checked = true;
+  latestEventSource.emit("swarm", { data: JSON.stringify(currentSwarmState) });
+  assert.strictEqual(ovrDlg.open, true);
+  assert.strictEqual(elements["swarm-override-reason"].value, "Human checked");
+  assert.strictEqual(elements["swarm-override-approve"].checked, true);
+  elements["swarm-override-form"].dispatchEvent("submit");
+  await new Promise((r) => setTimeout(r, 15));
+  const ovrCall = fetchCalls.find((c) => c.url === "/api/swarm/tasks/3/override");
+  assert.ok(ovrCall && ovrCall.body.to_status === "FINISHED" && ovrCall.body.approve_external === true);
+  assert.strictEqual(ovrDlg.open, false);
+  assertCleanFeedback("overridden", "feedback-ok");
+
+  // 8) Diff Inspector + Pause / Pause Now / Resume (202) / Cancel / Config / Promote / Clean / Start (202)
+  t4Btns.find((b) => b.dataset.swarmAction === "diff").dispatchEvent("click");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(elements["inspector-output"].textContent.includes("print('ok')"));
+
+  elements["swarm-pause-btn"].dispatchEvent("click");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(fetchCalls.some((c) => c.url === "/api/swarm/pause" && c.body.immediate === false));
+  assertCleanFeedback("PAUSING", "feedback-info");
+
+  elements["swarm-pause-now-btn"].dispatchEvent("click");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(fetchCalls.some((c) => c.url === "/api/swarm/pause" && c.body.immediate === true));
+  assertCleanFeedback("PAUSED", "feedback-ok");
+
+  currentSwarmState.run.status = "PAUSED";
+  latestEventSource.emit("swarm", { data: JSON.stringify(currentSwarmState) });
+  elements["swarm-resume-btn"].dispatchEvent("click");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(fetchCalls.some((c) => c.url === "/api/swarm/resume"));
+  assertCleanFeedback("RUNNING", "feedback-ok");
+
+  elements["swarm-cancel-btn"].dispatchEvent("click");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(fetchCalls.some((c) => c.url === "/api/swarm/cancel"));
+
+  currentSwarmState.run.status = "COMPLETED";
+  latestEventSource.emit("swarm", { data: JSON.stringify(currentSwarmState) });
+  elements["swarm-config-btn"].dispatchEvent("click");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(fetchCalls.some((c) => c.url === "/api/swarm/config"));
+
+  elements["swarm-promote-btn"].dispatchEvent("click");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(fetchCalls.some((c) => c.url === "/api/swarm/promote"));
+  assertCleanFeedback("Promoted", "feedback-ok");
+
+  elements["swarm-clean-btn"].dispatchEvent("click");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.ok(fetchCalls.some((c) => c.url === "/api/swarm/clean"));
+  assertCleanFeedback("Swarm cleanup", "feedback-ok");
+
+  elements["swarm-goal"].value = "Build next feature";
+  elements["swarm-review-plan"].checked = true;
+  elements["swarm-form"].dispatchEvent("submit");
+  await new Promise((r) => setTimeout(r, 15));
+  const startCall = fetchCalls.find((c) => c.url === "/api/swarm/start");
+  assert.ok(startCall && startCall.body.goal === "Build next feature" && startCall.body.review_plan === true);
+  assertCleanFeedback("RUNNING", "feedback-ok");
+
+  console.log("PASS");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    _run_app_js_in_node(node_script)

@@ -12,6 +12,24 @@
     "Other",
   ];
   const DEFAULT_TAB_ID = "tab-artifacts";
+  const SWARM_AUTO_STATUSES = {
+    RUNNING: true,
+    PAUSING: true,
+    PAUSED: true,
+    INTERRUPTED: true,
+  };
+  const SWARM_EDITABLE_STATUSES = {
+    QUEUED: true,
+    REDO: true,
+    UNFINISHED: true,
+    INTERRUPTED: true,
+  };
+  const SWARM_FILTER_GROUPS = {
+    ACTIVE: { RUNNING: true, VERIFYING: true },
+    REDO: { REDO: true, UNFINISHED: true, INTERRUPTED: true },
+    QUEUED: { QUEUED: true },
+    DONE: { FINISHED: true, INVALID: true, CANCELLED: true },
+  };
   const ANIMATED_WORK_STATES = {
     thinking: true,
     reading: true,
@@ -56,6 +74,13 @@
   let renderedPickerKeys = Object.create(null);
   let renderedEffortKeys = Object.create(null);
   let liveActivity = Object.create(null);
+  let lastSwarmState = null;
+  let swarmActivity = Object.create(null);
+  let manualStageMode = null;
+  let autoSwitchedSwarm = false;
+  let swarmQueueFilter = "ALL";
+  let swarmRoleSelectSig = "";
+  let swarmInjectPreferredSig = "";
 
   function byId(id) {
     return document.getElementById(id);
@@ -113,7 +138,12 @@
       normalized === "READY" ||
       normalized === "PASSED" ||
       normalized === "COMPLETED" ||
-      normalized === "CONNECTED"
+      normalized === "CONNECTED" ||
+      normalized === "FINISHED" ||
+      normalized === "OK" ||
+      normalized === "APPLIED" ||
+      normalized === "CONFIGURED" ||
+      normalized === "CROSS_CLI"
     ) {
       return "badge-ok";
     }
@@ -122,14 +152,26 @@
       normalized === "PARTIAL_OK" ||
       normalized === "RUNNING" ||
       normalized === "ACTIVE" ||
-      normalized === "CONNECTING"
+      normalized === "CONNECTING" ||
+      normalized === "PAUSING" ||
+      normalized === "PAUSED" ||
+      normalized === "VERIFYING" ||
+      normalized === "REDO" ||
+      normalized === "PENDING" ||
+      normalized === "NONE_CONFIGURED" ||
+      normalized === "SELF_VERIFIED"
     ) {
       return "badge-warn";
     }
     if (
       normalized === "ERROR" ||
       normalized === "FAILED" ||
-      normalized === "QUORUM_NOT_MET"
+      normalized === "QUORUM_NOT_MET" ||
+      normalized === "INTERRUPTED" ||
+      normalized === "INVALID" ||
+      normalized === "REJECTED" ||
+      normalized === "TIMEOUT" ||
+      normalized === "CONFLICT"
     ) {
       return "badge-err";
     }
@@ -333,6 +375,155 @@
       }
       return {
         text: truncateFeedbackText(safeLabel + " completed."),
+        kind: "ok",
+      };
+    }
+
+    if (endpoint === "/api/swarm/start") {
+      const runId = data.run_id ? String(data.run_id) : "swarm";
+      const status = data.status ? String(data.status) : "RUNNING";
+      return {
+        text: truncateFeedbackText(
+          "Swarm started (" + runId + "): " + status + "."
+        ),
+        kind: "ok",
+      };
+    }
+
+    if (endpoint === "/api/swarm/pause") {
+      const runId = data.run_id ? String(data.run_id) : "swarm";
+      const status = data.status ? String(data.status) : "PAUSING";
+      const qSuffix = data.queued ? " (queued)" : "";
+      return {
+        text: truncateFeedbackText(
+          "Swarm pause (" + runId + "): " + status + qSuffix + "."
+        ),
+        kind: status === "PAUSING" ? "info" : "ok",
+      };
+    }
+
+    if (endpoint === "/api/swarm/resume") {
+      const runId = data.run_id ? String(data.run_id) : "swarm";
+      const status = data.status ? String(data.status) : "RUNNING";
+      return {
+        text: truncateFeedbackText(
+          "Swarm resumed (" + runId + "): " + status + "."
+        ),
+        kind: "ok",
+      };
+    }
+
+    if (endpoint === "/api/swarm/cancel") {
+      const runId = data.run_id ? String(data.run_id) : "swarm";
+      const status = data.status ? String(data.status) : "CANCELLED";
+      const qSuffix = data.queued ? " (queued)" : "";
+      return {
+        text: truncateFeedbackText(
+          "Swarm cancel (" + runId + "): " + status + qSuffix + "."
+        ),
+        kind: data.queued ? "info" : "ok",
+      };
+    }
+
+    if (endpoint === "/api/swarm/config") {
+      const orch = data.orchestrator_agent ? String(data.orchestrator_agent) : "-";
+      const ver = data.verifier_agent ? String(data.verifier_agent) : "-";
+      return {
+        text: truncateFeedbackText(
+          "Swarm config saved (orchestrator: " + orch + ", verifier: " + ver + ")."
+        ),
+        kind: "ok",
+      };
+    }
+
+    if (endpoint.indexOf("/api/swarm/tasks") === 0) {
+      if (endpoint.indexOf("/override") !== -1) {
+        if (data.queued) {
+          return {
+            text: truncateFeedbackText(
+              "Override queued (control #" + String(data.control_id || "?") + ")."
+            ),
+            kind: "info",
+          };
+        }
+        if (data.task) {
+          return {
+            text: truncateFeedbackText(
+              "Task #" +
+                String(data.task.id || "?") +
+                " overridden to " +
+                String(data.task.status || "UPDATED") +
+                "."
+            ),
+            kind: "ok",
+          };
+        }
+      } else {
+        if (data.queued) {
+          return {
+            text: truncateFeedbackText(
+              safeLabel + " queued (control #" + String(data.control_id || "?") + ")."
+            ),
+            kind: "info",
+          };
+        }
+        if (data.task) {
+          return {
+            text: truncateFeedbackText(
+              safeLabel +
+                " applied: #" +
+                String(data.task.id || "?") +
+                " " +
+                String(data.task.title || "") +
+                "."
+            ),
+            kind: "ok",
+          };
+        }
+      }
+      return {
+        text: truncateFeedbackText(safeLabel + " completed."),
+        kind: "ok",
+      };
+    }
+
+    if (endpoint === "/api/swarm/promote") {
+      const runId = data.run_id ? String(data.run_id) : "swarm";
+      const branch = data.target_branch ? String(data.target_branch) : "target";
+      const strategy = data.strategy ? String(data.strategy) : "ff-only";
+      const sha = data.merged_commit ? String(data.merged_commit).slice(0, 8) : "";
+      return {
+        text: truncateFeedbackText(
+          "Promoted swarm " +
+            runId +
+            " to " +
+            branch +
+            " via " +
+            strategy +
+            (sha ? " (" + sha + ")" : "") +
+            "."
+        ),
+        kind: "ok",
+      };
+    }
+
+    if (endpoint === "/api/swarm/clean") {
+      const wt = Number(data.removed_worktrees || 0);
+      const br = Number(data.removed_branches || 0);
+      const logs = Number(data.pruned_logs || 0);
+      const runs = Number(data.cleaned_runs || 0);
+      return {
+        text: truncateFeedbackText(
+          "Swarm cleanup done: " +
+            String(wt) +
+            " worktrees, " +
+            String(br) +
+            " branches, " +
+            String(logs) +
+            " logs, " +
+            String(runs) +
+            " runs."
+        ),
         kind: "ok",
       };
     }
@@ -2133,9 +2324,11 @@
     const model = deriveStageModel(snapshot, liveActivity);
     const phase = normalizeStagePhase(model.brief.phase);
     const phaseClass = "phase-" + phase.toLowerCase();
-    stageEl.className = "cyber-dojo-stage " + phaseClass;
+    const inSwarmMode = getEffectiveStageMode() === "swarm";
+    stageEl.className =
+      "cyber-dojo-stage " + phaseClass + (inSwarmMode ? " hidden" : "");
     const phaseBanner = byId("stage-phase-banner");
-    if (phaseBanner) {
+    if (phaseBanner && (!inSwarmMode || !lastSwarmState || !lastSwarmState.run)) {
       phaseBanner.className = "stage-phase-banner " + phaseClass;
       phaseBanner.textContent = PHASE_BANNER_COPY[phase];
     }
@@ -2552,6 +2745,1401 @@
     }
   }
 
+  function isSwarmDialogOpen(dlg) {
+    if (!dlg) {
+      return false;
+    }
+    if (dlg.open === true) {
+      return true;
+    }
+    if (typeof dlg.hasAttribute === "function") {
+      return dlg.hasAttribute("open");
+    }
+    return typeof dlg.getAttribute === "function" && dlg.getAttribute("open") !== null;
+  }
+
+  function openSwarmDialog(dlg) {
+    if (!dlg) {
+      return;
+    }
+    if (typeof dlg.showModal === "function") {
+      if (!dlg.open) {
+        dlg.showModal();
+      }
+    } else {
+      dlg.setAttribute("open", "");
+    }
+  }
+
+  function closeSwarmDialog(dlg) {
+    if (!dlg) {
+      return;
+    }
+    if (typeof dlg.close === "function") {
+      if (dlg.open) {
+        dlg.close();
+      }
+    } else {
+      dlg.removeAttribute("open");
+    }
+  }
+
+  function parseCommaSeparatedList(raw) {
+    const parts = String(raw || "").split(",");
+    const out = [];
+    for (let i = 0; i < parts.length; i += 1) {
+      const cleaned = parts[i].trim();
+      if (cleaned) {
+        out.push(cleaned);
+      }
+    }
+    return out;
+  }
+
+  function makeSwarmActivityKey(role, taskId, agentName) {
+    const safeRole = role ? String(role) : "worker";
+    const safeTask =
+      taskId !== null && taskId !== undefined && Number(taskId) > 0
+        ? String(Number(taskId))
+        : "0";
+    const safeAgent = agentName ? String(agentName) : "unknown";
+    return safeRole + ":" + safeTask + ":" + safeAgent;
+  }
+
+  function findSwarmTask(swarmState, taskId) {
+    const tasks = swarmState && Array.isArray(swarmState.tasks) ? swarmState.tasks : [];
+    const targetId = Number(taskId);
+    for (let i = 0; i < tasks.length; i += 1) {
+      if (tasks[i] && Number(tasks[i].id) === targetId) {
+        return tasks[i];
+      }
+    }
+    return null;
+  }
+
+  function isSwarmEntryActive(roleKey, taskIdNum, swarmState) {
+    const run = swarmState && swarmState.run;
+    if (!run || !run.status) {
+      return false;
+    }
+    const runStatus = String(run.status).toUpperCase();
+    if (runStatus !== "RUNNING" && runStatus !== "PAUSING") {
+      return false;
+    }
+    if (taskIdNum > 0) {
+      const task = findSwarmTask(swarmState, taskIdNum);
+      if (!task) {
+        return false;
+      }
+      const tst = String(task.status || "").toUpperCase();
+      return tst === "RUNNING" || tst === "VERIFYING";
+    }
+    return roleKey === "orchestrator" && (runStatus === "RUNNING" || runStatus === "PAUSING");
+  }
+
+  function getEffectiveStageMode() {
+    if (manualStageMode === "council" || manualStageMode === "swarm") {
+      return manualStageMode;
+    }
+    if (autoSwitchedSwarm && lastSwarmState && lastSwarmState.run) {
+      return "swarm";
+    }
+    return "council";
+  }
+
+  function syncStageMode(swarmState) {
+    const run = swarmState && swarmState.run ? swarmState.run : null;
+    const runStatus = run && run.status ? String(run.status).toUpperCase() : "";
+    if (!run) {
+      autoSwitchedSwarm = false;
+    } else if (
+      manualStageMode === null &&
+      !autoSwitchedSwarm &&
+      SWARM_AUTO_STATUSES[runStatus]
+    ) {
+      autoSwitchedSwarm = true;
+    }
+
+    const activeMode = getEffectiveStageMode();
+    const isSwarm = activeMode === "swarm";
+    const stageEl = byId("cyber-dojo-stage");
+    const cockpitEl = byId("swarm-cockpit");
+    const controlsBar = byId("swarm-controls-bar");
+    const toggleBtn = byId("stage-mode-toggle-btn");
+    const headingEl = byId("stage-heading");
+
+    if (stageEl) {
+      stageEl.classList.toggle("hidden", isSwarm);
+    }
+    if (cockpitEl) {
+      cockpitEl.classList.toggle("hidden", !isSwarm);
+    }
+    if (controlsBar) {
+      controlsBar.classList.toggle("hidden", !isSwarm && !run);
+    }
+    if (toggleBtn) {
+      toggleBtn.textContent = isSwarm ? "Show Council Stage" : "Show Swarm Cockpit";
+    }
+    if (headingEl) {
+      headingEl.textContent = isSwarm
+        ? "Swarm Cockpit (Option C)"
+        : "Cyber-Dojo Stage";
+    }
+
+    syncStageBanner(lastSnapshot, swarmState, activeMode);
+    return activeMode;
+  }
+
+  function syncStageBanner(snapshot, swarmState, activeMode) {
+    const phaseBanner = byId("stage-phase-banner");
+    if (!phaseBanner) {
+      return;
+    }
+    const run = swarmState && swarmState.run ? swarmState.run : null;
+    if (activeMode === "swarm" && run) {
+      const st = String(run.status || "RUNNING").toUpperCase();
+      const tasks = Array.isArray(swarmState.tasks) ? swarmState.tasks : [];
+      let done = 0;
+      for (let i = 0; i < tasks.length; i += 1) {
+        if (tasks[i] && String(tasks[i].status || "").toUpperCase() === "FINISHED") {
+          done += 1;
+        }
+      }
+      const bannerPhaseClass =
+        st === "COMPLETED"
+          ? "phase-bakeoff"
+          : st === "PAUSED" || st === "PAUSING"
+            ? "phase-locked"
+            : st === "FAILED" || st === "INTERRUPTED" || st === "CANCELLED"
+              ? "phase-critique"
+              : "phase-council";
+      phaseBanner.className = "stage-phase-banner " + bannerPhaseClass;
+      phaseBanner.textContent =
+        "SWARM " +
+        st +
+        ": Run " +
+        String(run.id || "-") +
+        " | Cycle " +
+        String(run.cycle_count || 0) +
+        " | " +
+        String(done) +
+        "/" +
+        String(tasks.length) +
+        " finished";
+      return;
+    }
+
+    const room = snapshot && snapshot.room ? snapshot.room : {};
+    const phase = normalizeStagePhase(room.phase);
+    const phaseClass = "phase-" + phase.toLowerCase();
+    phaseBanner.className = "stage-phase-banner " + phaseClass;
+    phaseBanner.textContent = PHASE_BANNER_COPY[phase];
+  }
+
+  function deriveTier1StatusBadge(swarmState) {
+    const attempts =
+      swarmState && Array.isArray(swarmState.attempts) ? swarmState.attempts : [];
+    for (let i = attempts.length - 1; i >= 0; i -= 1) {
+      const att = attempts[i];
+      if (!att) {
+        continue;
+      }
+      const t1 = att.tier1_status ? String(att.tier1_status).toUpperCase() : "";
+      if (t1 === "NONE_CONFIGURED" || att.tier1_checks_configured === 0) {
+        return { text: "NONE_CONFIGURED", variant: "badge-warn" };
+      }
+      if (t1 === "PASSED" || t1 === "FAILED" || att.tier1_checks_configured === 1) {
+        return { text: "CONFIGURED", variant: "badge-ok" };
+      }
+    }
+    const boardMd =
+      swarmState && typeof swarmState.board_md === "string" ? swarmState.board_md : "";
+    if (boardMd.indexOf("NONE_CONFIGURED") !== -1) {
+      return { text: "NONE_CONFIGURED", variant: "badge-warn" };
+    }
+    if (boardMd.indexOf("CONFIGURED") !== -1) {
+      return { text: "CONFIGURED", variant: "badge-ok" };
+    }
+    return { text: "-", variant: "badge-neutral" };
+  }
+
+  function deriveCrossCliSummary(swarmState) {
+    const tasks = swarmState && Array.isArray(swarmState.tasks) ? swarmState.tasks : [];
+    let hasSelf = false;
+    let hasCross = false;
+    for (let i = 0; i < tasks.length; i += 1) {
+      const t = tasks[i];
+      if (!t) {
+        continue;
+      }
+      if (t.cross_cli_verified === 0 || t.cross_cli_verified === false) {
+        hasSelf = true;
+      } else if (t.cross_cli_verified === 1 || t.cross_cli_verified === true) {
+        hasCross = true;
+      }
+    }
+    const attempts =
+      swarmState && Array.isArray(swarmState.attempts) ? swarmState.attempts : [];
+    for (let i = 0; i < attempts.length; i += 1) {
+      const att = attempts[i];
+      if (att && att.verifier_agent && att.worker_agent) {
+        if (att.verifier_agent === att.worker_agent) {
+          hasSelf = true;
+        } else {
+          hasCross = true;
+        }
+      }
+    }
+    if (hasSelf) {
+      return { text: "SELF_VERIFIED", variant: "badge-warn" };
+    }
+    if (hasCross) {
+      return { text: "CROSS_CLI", variant: "badge-ok" };
+    }
+    return null;
+  }
+
+  function countEnabledAgents(state) {
+    const agents = state && Array.isArray(state.agents) ? state.agents : [];
+    let count = 0;
+    for (let i = 0; i < agents.length; i += 1) {
+      if (agents[i] && agents[i].enabled) {
+        count += 1;
+      }
+    }
+    return count;
+  }
+
+  function renderSwarmRoleSelects(state) {
+    const agents = state && Array.isArray(state.agents) ? state.agents : [];
+    const names = [];
+    for (let i = 0; i < agents.length; i += 1) {
+      if (agents[i] && agents[i].name) {
+        names.push(String(agents[i].name));
+      }
+    }
+    const sig = names.join(",");
+    const orchSel = byId("swarm-orchestrator-select");
+    const verSel = byId("swarm-verifier-select");
+
+    if (orchSel && verSel && swarmRoleSelectSig !== sig) {
+      swarmRoleSelectSig = sig;
+      const prevOrch = String(orchSel.value || "");
+      const prevVer = String(verSel.value || "");
+      const selects = [
+        { el: orchSel, prev: prevOrch, fallbackIdx: 0 },
+        { el: verSel, prev: prevVer, fallbackIdx: names.length > 1 ? 1 : 0 },
+      ];
+      for (let s = 0; s < selects.length; s += 1) {
+        const cfg = selects[s];
+        clearChildren(cfg.el);
+        for (let i = 0; i < names.length; i += 1) {
+          const opt = document.createElement("option");
+          opt.value = names[i];
+          opt.textContent = names[i];
+          cfg.el.appendChild(opt);
+        }
+        if (cfg.prev && names.indexOf(cfg.prev) !== -1) {
+          cfg.el.value = cfg.prev;
+        } else if (names.length > 0) {
+          cfg.el.value = names[cfg.fallbackIdx] || names[0];
+        } else {
+          cfg.el.value = "";
+        }
+      }
+    }
+
+    const injectDlg = byId("swarm-inject-dialog");
+    const prefSel = byId("swarm-inject-preferred");
+    if (
+      prefSel &&
+      !isSwarmDialogOpen(injectDlg) &&
+      swarmInjectPreferredSig !== sig
+    ) {
+      swarmInjectPreferredSig = sig;
+      const prevPref = String(prefSel.value || "");
+      clearChildren(prefSel);
+      const autoOpt = document.createElement("option");
+      autoOpt.value = "";
+      autoOpt.textContent = "Auto (any enabled)";
+      prefSel.appendChild(autoOpt);
+      for (let i = 0; i < names.length; i += 1) {
+        const opt = document.createElement("option");
+        opt.value = names[i];
+        opt.textContent = names[i];
+        prefSel.appendChild(opt);
+      }
+      prefSel.value = prevPref && names.indexOf(prevPref) !== -1 ? prevPref : "";
+    }
+  }
+
+  function reconcileSwarmActivityWithState(swarmState) {
+    const run = swarmState && swarmState.run ? swarmState.run : null;
+    if (!run) {
+      swarmActivity = Object.create(null);
+      return;
+    }
+    const runStatus = String(run.status || "").toUpperCase();
+    const isLiveRun = runStatus === "RUNNING" || runStatus === "PAUSING";
+    const taskById = Object.create(null);
+    const tasks = Array.isArray(swarmState.tasks) ? swarmState.tasks : [];
+    for (let i = 0; i < tasks.length; i += 1) {
+      if (tasks[i] && tasks[i].id !== undefined && tasks[i].id !== null) {
+        taskById[String(tasks[i].id)] = tasks[i];
+      }
+    }
+
+    const keys = Object.keys(swarmActivity);
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      const rec = swarmActivity[k];
+      if (!rec) {
+        continue;
+      }
+      if (!isLiveRun) {
+        rec.settled = true;
+        if (rec.role === "orchestrator") {
+          rec.activity =
+            runStatus === "COMPLETED"
+              ? "done"
+              : runStatus === "FAILED" || runStatus === "INTERRUPTED"
+                ? "error"
+                : "idle";
+        } else {
+          const t = taskById[String(rec.taskId)];
+          const tst = t ? String(t.status || "").toUpperCase() : "";
+          rec.activity =
+            tst === "FINISHED"
+              ? "done"
+              : tst === "REDO" || tst === "INVALID" || tst === "UNFINISHED" || tst === "INTERRUPTED"
+                ? "error"
+                : "idle";
+        }
+        continue;
+      }
+      if (rec.taskId > 0) {
+        const t = taskById[String(rec.taskId)];
+        const tst = t ? String(t.status || "").toUpperCase() : "";
+        if (tst !== "RUNNING" && tst !== "VERIFYING") {
+          rec.settled = true;
+          rec.activity = tst === "FINISHED" ? "done" : tst === "REDO" ? "error" : "idle";
+        }
+      }
+    }
+  }
+
+  function evaluateSwarmButton(action, btn, state, swarmState) {
+    const run = swarmState && swarmState.run ? swarmState.run : null;
+    const runStatus = run && run.status ? String(run.status).toUpperCase() : "";
+    const isLiveRun = runStatus === "RUNNING" || runStatus === "PAUSING";
+    const isTerminalRun =
+      runStatus === "COMPLETED" ||
+      runStatus === "FAILED" ||
+      runStatus === "CANCELLED";
+    const isCleaned = Boolean(run && run.cleaned_at);
+    const isPromoted = Boolean(run && run.promoted_at);
+    const tasks = swarmState && Array.isArray(swarmState.tasks) ? swarmState.tasks : [];
+    let finishedCount = 0;
+    for (let i = 0; i < tasks.length; i += 1) {
+      if (tasks[i] && String(tasks[i].status || "").toUpperCase() === "FINISHED") {
+        finishedCount += 1;
+      }
+    }
+    const enabledAgents = countEnabledAgents(state);
+
+    if (action === "start") {
+      if (enabledAgents < 1) {
+        return { enabled: false, hint: "Enable at least one agent" };
+      }
+      if (run && isLiveRun) {
+        return { enabled: false, hint: "Swarm run is currently " + runStatus };
+      }
+      if (run && !isTerminalRun && !isCleaned && !isPromoted) {
+        return {
+          enabled: false,
+          hint: "Resume, promote, or clean existing " + runStatus + " swarm first",
+        };
+      }
+      return { enabled: true, hint: "" };
+    }
+
+    if (action === "config") {
+      if (enabledAgents < 1) {
+        return { enabled: false, hint: "Enable at least one agent" };
+      }
+      if (run && isLiveRun) {
+        return { enabled: false, hint: "Cannot update swarm roles while " + runStatus };
+      }
+      return { enabled: true, hint: "" };
+    }
+
+    if (action === "pause") {
+      const ok = Boolean(run && runStatus === "RUNNING");
+      return { enabled: ok, hint: ok ? "" : "Requires RUNNING swarm" };
+    }
+
+    if (action === "pause_immediate") {
+      const ok = Boolean(run && isLiveRun);
+      return { enabled: ok, hint: ok ? "" : "Requires RUNNING or PAUSING swarm" };
+    }
+
+    if (action === "resume") {
+      const ok = Boolean(
+        run &&
+          !isCleaned &&
+          (runStatus === "PAUSING" ||
+            runStatus === "PAUSED" ||
+            runStatus === "INTERRUPTED")
+      );
+      return {
+        enabled: ok,
+        hint: ok ? "" : "Requires PAUSING, PAUSED, or INTERRUPTED swarm",
+      };
+    }
+
+    if (action === "cancel") {
+      const ok = Boolean(
+        run &&
+          !isCleaned &&
+          (isLiveRun || runStatus === "PAUSED" || runStatus === "INTERRUPTED")
+      );
+      return {
+        enabled: ok,
+        hint: ok ? "" : "Requires active, paused, or interrupted swarm",
+      };
+    }
+
+    if (action === "inject" || action === "inject-submit") {
+      const ok = Boolean(
+        run &&
+          !isCleaned &&
+          (isLiveRun || runStatus === "PAUSED" || runStatus === "INTERRUPTED")
+      );
+      return {
+        enabled: ok,
+        hint: ok ? "" : "Requires active, paused, or interrupted swarm",
+      };
+    }
+
+    if (action === "edit" || action === "override" || action === "task-cancel") {
+      if (!run || isCleaned || isTerminalRun) {
+        return { enabled: false, hint: "Swarm run is inactive or terminal" };
+      }
+      const tid = Number(
+        (btn.dataset && btn.dataset.taskId) ||
+          (typeof btn.getAttribute === "function" ? btn.getAttribute("data-task-id") : 0) ||
+          0
+      );
+      const task = findSwarmTask(swarmState, tid);
+      if (!task) {
+        return { enabled: false, hint: "Task not found" };
+      }
+      const tst = String(task.status || "").toUpperCase();
+      if (action === "edit") {
+        const ok = Boolean(SWARM_EDITABLE_STATUSES[tst]);
+        return {
+          enabled: ok,
+          hint: ok ? "" : "Cannot edit task in status " + tst,
+        };
+      }
+      const ok = tst !== "RUNNING" && tst !== "VERIFYING" && tst !== "FINISHED";
+      return {
+        enabled: ok,
+        hint: ok ? "" : "Cannot override task in status " + tst,
+      };
+    }
+
+    if (action === "edit-submit" || action === "override-submit") {
+      const ok = Boolean(run && !isCleaned && !isTerminalRun);
+      return { enabled: ok, hint: ok ? "" : "Swarm run is terminal" };
+    }
+
+    if (action === "diff") {
+      const hasDiff =
+        (btn.dataset && btn.dataset.hasDiff === "1") ||
+        (typeof btn.getAttribute === "function" && btn.getAttribute("data-has-diff") === "1");
+      return { enabled: Boolean(hasDiff), hint: hasDiff ? "" : "No task diff recorded yet" };
+    }
+
+    if (action === "promote") {
+      if (!run || isCleaned) {
+        return { enabled: false, hint: "No uncleaned swarm run to promote" };
+      }
+      if (isLiveRun) {
+        return { enabled: false, hint: "Pause or finish swarm before promoting" };
+      }
+      if (finishedCount < 1) {
+        return { enabled: false, hint: "No FINISHED tasks to promote" };
+      }
+      return { enabled: true, hint: "" };
+    }
+
+    if (action === "clean") {
+      if (run && isLiveRun) {
+        return { enabled: false, hint: "Pause or cancel swarm before cleaning" };
+      }
+      return { enabled: true, hint: "" };
+    }
+
+    return null;
+  }
+
+  function updateSwarmAvailability(state, swarmState) {
+    const buttons = document.querySelectorAll("button[data-swarm-action]");
+    if (!buttons || buttons.length === 0) {
+      return;
+    }
+    for (let i = 0; i < buttons.length; i += 1) {
+      const btn = buttons[i];
+      const action =
+        (btn.dataset && btn.dataset.swarmAction) ||
+        (typeof btn.getAttribute === "function"
+          ? btn.getAttribute("data-swarm-action")
+          : "") ||
+        "";
+      const res = evaluateSwarmButton(action, btn, state, swarmState);
+      if (res) {
+        setActionButtonState(btn, res.enabled, res.hint);
+      }
+    }
+  }
+
+  function buildSwarmRedoArc(redoCount, pendingControlCount) {
+    const row = document.createElement("div");
+    const isActive = redoCount > 0 || pendingControlCount > 0;
+    row.className = "swarm-redo-arc-row" + (isActive ? " is-active" : "");
+
+    const label = document.createElement("span");
+    label.className = "swarm-redo-label";
+    label.textContent =
+      "RE-DO / +TASK (redo: " +
+      String(redoCount) +
+      " | pending: " +
+      String(pendingControlCount) +
+      ")";
+    row.appendChild(label);
+
+    const svg = createSvgEl("svg");
+    svg.setAttribute("class", "swarm-redo-arc-svg");
+    svg.setAttribute("viewBox", "0 0 600 36");
+    svg.setAttribute("aria-hidden", "true");
+
+    const arcPath = createSvgEl("path");
+    arcPath.setAttribute("class", "swarm-redo-arc-path");
+    arcPath.setAttribute("d", "M 560 20 Q 300 4 40 20");
+    svg.appendChild(arcPath);
+
+    const packet = createSvgEl("circle");
+    packet.setAttribute("class", "rika-anim swarm-redo-packet");
+    packet.setAttribute("cx", "560");
+    packet.setAttribute("cy", "20");
+    packet.setAttribute("r", "4");
+    svg.appendChild(packet);
+
+    row.appendChild(svg);
+    return row;
+  }
+
+  function renderSwarmControlsMeta(swarmState) {
+    const metaEl = byId("swarm-run-meta");
+    if (!metaEl) {
+      return;
+    }
+    const run = swarmState && swarmState.run ? swarmState.run : null;
+    clearChildren(metaEl);
+    if (!run) {
+      metaEl.textContent = "No active swarm run.";
+      return;
+    }
+    const status = String(run.status || "IDLE").toUpperCase();
+    metaEl.appendChild(makeBadge(status, statusBadgeVariant(status)));
+    const info = document.createElement("span");
+    info.textContent =
+      "Run " +
+      String(run.id || "-") +
+      " | Cycle " +
+      String(run.cycle_count || 0) +
+      " | Turns " +
+      String(run.total_llm_turns || 0);
+    metaEl.appendChild(info);
+
+    const tier1 = deriveTier1StatusBadge(swarmState);
+    if (tier1.text !== "-") {
+      metaEl.appendChild(makeBadge("Tier 1: " + tier1.text, tier1.variant));
+    }
+    const crossCli = deriveCrossCliSummary(swarmState);
+    if (crossCli) {
+      metaEl.appendChild(makeBadge(crossCli.text, crossCli.variant));
+    }
+  }
+
+  function resolveSwarmRoleActivity(role, taskId, agentName, fallbackActivity, fallbackDetail) {
+    const key = makeSwarmActivityKey(role, taskId, agentName);
+    const rec = swarmActivity[key];
+    if (rec && rec.activity) {
+      return {
+        activity: rec.activity,
+        detail: rec.detail || fallbackDetail,
+        subActivity: rec.subActivity || "",
+        active: !rec.settled && Boolean(ANIMATED_WORK_STATES[rec.activity]),
+      };
+    }
+    return {
+      activity: fallbackActivity,
+      detail: fallbackDetail,
+      subActivity: "",
+      active: Boolean(ANIMATED_WORK_STATES[fallbackActivity]),
+    };
+  }
+
+  function renderSwarmTopology(swarmState) {
+    const topoEl = byId("swarm-topology");
+    if (!topoEl) {
+      return;
+    }
+    clearChildren(topoEl);
+
+    const run = swarmState && swarmState.run ? swarmState.run : null;
+    const tasks = swarmState && Array.isArray(swarmState.tasks) ? swarmState.tasks : [];
+    const controls =
+      swarmState && Array.isArray(swarmState.controls) ? swarmState.controls : [];
+
+    const runStatus = run && run.status ? String(run.status).toUpperCase() : "IDLE";
+    const isLiveRun = runStatus === "RUNNING" || runStatus === "PAUSING";
+    const orchAgent =
+      (run && run.orchestrator_agent) ||
+      (byId("swarm-orchestrator-select") && byId("swarm-orchestrator-select").value) ||
+      "agy";
+    const verAgent =
+      (run && run.verifier_agent) ||
+      (byId("swarm-verifier-select") && byId("swarm-verifier-select").value) ||
+      "codex";
+
+    let activeTasks = [];
+    let finishedCount = 0;
+    let redoCount = 0;
+    let verifyingCount = 0;
+    for (let i = 0; i < tasks.length; i += 1) {
+      const t = tasks[i];
+      if (!t) {
+        continue;
+      }
+      const st = String(t.status || "").toUpperCase();
+      if (st === "RUNNING" || st === "VERIFYING") {
+        activeTasks.push(t);
+      }
+      if (st === "VERIFYING") {
+        verifyingCount += 1;
+      } else if (st === "REDO") {
+        redoCount += 1;
+      } else if (st === "FINISHED") {
+        finishedCount += 1;
+      }
+    }
+    let pendingControls = 0;
+    for (let i = 0; i < controls.length; i += 1) {
+      if (controls[i] && String(controls[i].status || "").toUpperCase() === "PENDING") {
+        pendingControls += 1;
+      }
+    }
+
+    const grid = document.createElement("div");
+    grid.className = "swarm-topology-grid";
+
+    // Left: Orchestrator node
+    const orchDefaultAct =
+      runStatus === "RUNNING" && activeTasks.length === 0
+        ? "thinking"
+        : runStatus === "COMPLETED"
+          ? "done"
+          : runStatus === "FAILED" || runStatus === "INTERRUPTED"
+            ? "error"
+            : "idle";
+    const orchDefaultDetail = run
+      ? runStatus === "RUNNING"
+        ? "Orchestrating cycle " + String(run.cycle_count || 0)
+        : "Status: " + runStatus
+      : "Ready to plan swarm";
+    const orchLive = resolveSwarmRoleActivity(
+      "orchestrator",
+      0,
+      orchAgent,
+      orchDefaultAct,
+      orchDefaultDetail
+    );
+
+    const orchNode = document.createElement("article");
+    orchNode.className =
+      "swarm-node swarm-node-orchestrator state-" +
+      orchLive.activity +
+      (orchLive.active ? " card-active" : "");
+    const orchHeader = document.createElement("div");
+    orchHeader.className = "swarm-node-header";
+    const orchTitle = document.createElement("h3");
+    orchTitle.className = "stage-node-title";
+    orchTitle.textContent = "Orchestrator";
+    orchHeader.appendChild(orchTitle);
+    orchHeader.appendChild(makeBadge(orchAgent, "badge-neutral"));
+    orchNode.appendChild(orchHeader);
+    orchNode.appendChild(buildMechaOrbSvg());
+
+    const orchTicker = document.createElement("div");
+    orchTicker.className = "stage-activity-ticker swarm-activity-ticker";
+    orchTicker.textContent = orchLive.detail;
+    orchNode.appendChild(orchTicker);
+
+    const orchMeta = document.createElement("div");
+    orchMeta.className = "stage-node-sub";
+    orchMeta.textContent = run
+      ? "Cycle " +
+        String(run.cycle_count || 0) +
+        " | Turns " +
+        String(run.total_llm_turns || 0)
+      : "Select roles and click Run Swarm";
+    orchNode.appendChild(orchMeta);
+
+    // Conduit 1
+    const conduit1 = buildConduitNode();
+    conduit1.classList.toggle("conduit-active", isLiveRun);
+
+    // Center: Multi-CLI Worker Pool
+    const pool = document.createElement("div");
+    pool.className = "swarm-worker-pool";
+    if (activeTasks.length === 0) {
+      const standby = document.createElement("article");
+      standby.className = "swarm-worker-card state-" + (run ? "idle" : "idle");
+      const standbyTitle = document.createElement("div");
+      standbyTitle.className = "cyber-card-name";
+      standbyTitle.textContent = "Multi-CLI Worker Pool";
+      standby.appendChild(standbyTitle);
+      standby.appendChild(buildMechaOrbSvg());
+      const standbyNote = document.createElement("div");
+      standbyNote.className = "stage-activity-ticker";
+      standbyNote.textContent = run
+        ? "No active worker turns (" + String(tasks.length) + " tasks)"
+        : "No swarm tasks queued yet";
+      standby.appendChild(standbyNote);
+      pool.appendChild(standby);
+    } else {
+      for (let i = 0; i < activeTasks.length; i += 1) {
+        const task = activeTasks[i];
+        const tst = String(task.status || "").toUpperCase();
+        const isVerifying = tst === "VERIFYING";
+        const roleName = isVerifying ? "verifier" : "worker";
+        const agentName = isVerifying
+          ? String(task.verifier_agent || verAgent)
+          : String(task.assigned_agent || task.preferred_agent || "worker");
+        const actDefault = isVerifying ? "validating" : "coding";
+        const detailDefault = isVerifying
+          ? "Verifying #" + String(task.id)
+          : "Working on #" + String(task.id);
+        const live = resolveSwarmRoleActivity(
+          roleName,
+          task.id,
+          agentName,
+          actDefault,
+          detailDefault
+        );
+
+        const card = document.createElement("article");
+        card.className =
+          "swarm-worker-card state-" +
+          live.activity +
+          (live.active ? " card-active" : "");
+        card.dataset.taskId = String(task.id);
+        card.setAttribute("data-task-id", String(task.id));
+
+        const hdr = document.createElement("div");
+        hdr.className = "swarm-node-header";
+        const cardTitle = document.createElement("span");
+        cardTitle.className = "cyber-card-name";
+        cardTitle.textContent =
+          "#" + String(task.id) + " " + String(task.task_key || "");
+        hdr.appendChild(cardTitle);
+        hdr.appendChild(makeBadge(tst, statusBadgeVariant(tst)));
+        card.appendChild(hdr);
+
+        card.appendChild(buildMechaOrbSvg());
+
+        const ticker = document.createElement("div");
+        ticker.className = "stage-activity-ticker";
+        ticker.textContent = live.detail;
+        card.appendChild(ticker);
+
+        const meta = document.createElement("div");
+        meta.className = "stage-model-meta";
+        const pathsText = Array.isArray(task.allowed_paths)
+          ? task.allowed_paths.join(", ")
+          : "*";
+        meta.textContent =
+          roleName + ": " + agentName + " | paths: " + pathsText;
+        card.appendChild(meta);
+        pool.appendChild(card);
+      }
+    }
+
+    // Conduit 2
+    const conduit2 = buildConduitNode();
+    conduit2.classList.toggle("conduit-active", verifyingCount > 0 || (isLiveRun && finishedCount > 0));
+
+    // Right: 2-Tier Verifier & Integration Branch node
+    const verNode = document.createElement("article");
+    verNode.className =
+      "swarm-node swarm-node-verifier state-" +
+      (verifyingCount > 0 ? "validating card-active" : finishedCount > 0 ? "done" : "idle");
+
+    const verHeader = document.createElement("div");
+    verHeader.className = "swarm-node-header";
+    const verTitle = document.createElement("h3");
+    verTitle.className = "stage-node-title";
+    verTitle.textContent = "Verifier & Branch";
+    verHeader.appendChild(verTitle);
+    verHeader.appendChild(makeBadge(verAgent, "badge-neutral"));
+    verNode.appendChild(verHeader);
+
+    const tier1 = deriveTier1StatusBadge(swarmState);
+    const crossCli = deriveCrossCliSummary(swarmState);
+    const verBadges = document.createElement("div");
+    verBadges.className = "swarm-node-badges";
+    verBadges.appendChild(makeBadge("Tier 1: " + tier1.text, tier1.variant));
+    if (crossCli) {
+      verBadges.appendChild(makeBadge(crossCli.text, crossCli.variant));
+    }
+    verNode.appendChild(verBadges);
+
+    const verMeta = document.createElement("div");
+    verMeta.className = "stage-node-meta";
+    verMeta.textContent =
+      "Finished: " + String(finishedCount) + " / " + String(tasks.length);
+    verNode.appendChild(verMeta);
+
+    const verSub = document.createElement("div");
+    verSub.className = "stage-node-sub";
+    verSub.textContent =
+      run && run.integration_branch
+        ? String(run.integration_branch)
+        : "Integration branch pending";
+    verNode.appendChild(verSub);
+
+    grid.appendChild(orchNode);
+    grid.appendChild(conduit1);
+    grid.appendChild(pool);
+    grid.appendChild(conduit2);
+    grid.appendChild(verNode);
+
+    topoEl.appendChild(grid);
+    topoEl.appendChild(buildSwarmRedoArc(redoCount, pendingControls));
+  }
+
+  function taskMatchesQueueFilter(task, filterKey) {
+    if (!task) {
+      return false;
+    }
+    if (filterKey === "ALL") {
+      return true;
+    }
+    const st = String(task.status || "").toUpperCase();
+    const group = SWARM_FILTER_GROUPS[filterKey];
+    return Boolean(group && group[st]);
+  }
+
+  function syncQueueFilterChips(tasks) {
+    const counts = {
+      ALL: tasks.length,
+      ACTIVE: 0,
+      REDO: 0,
+      QUEUED: 0,
+      DONE: 0,
+    };
+    for (let i = 0; i < tasks.length; i += 1) {
+      const t = tasks[i];
+      if (taskMatchesQueueFilter(t, "ACTIVE")) counts.ACTIVE += 1;
+      if (taskMatchesQueueFilter(t, "REDO")) counts.REDO += 1;
+      if (taskMatchesQueueFilter(t, "QUEUED")) counts.QUEUED += 1;
+      if (taskMatchesQueueFilter(t, "DONE")) counts.DONE += 1;
+    }
+    const chips = [
+      { id: "swarm-filter-all", key: "ALL", label: "All" },
+      { id: "swarm-filter-active", key: "ACTIVE", label: "Active" },
+      { id: "swarm-filter-redo", key: "REDO", label: "Re-Do" },
+      { id: "swarm-filter-queued", key: "QUEUED", label: "Queued" },
+      { id: "swarm-filter-done", key: "DONE", label: "Done" },
+    ];
+    for (let i = 0; i < chips.length; i += 1) {
+      const c = chips[i];
+      const el = byId(c.id);
+      if (!el) {
+        continue;
+      }
+      const active = swarmQueueFilter === c.key;
+      el.classList.toggle("is-active", active);
+      el.setAttribute("aria-pressed", active ? "true" : "false");
+      el.textContent = c.label + " (" + String(counts[c.key]) + ")";
+    }
+  }
+
+  function findTaskDiffPath(task, attempts) {
+    if (task && typeof task.last_diff_path === "string" && task.last_diff_path.trim()) {
+      return task.last_diff_path.trim();
+    }
+    if (task && Array.isArray(attempts)) {
+      for (let i = attempts.length - 1; i >= 0; i -= 1) {
+        const att = attempts[i];
+        if (
+          att &&
+          Number(att.task_id) === Number(task.id) &&
+          typeof att.diff_path === "string" &&
+          att.diff_path.trim()
+        ) {
+          return att.diff_path.trim();
+        }
+      }
+    }
+    return "";
+  }
+
+  function openEditDialogForTask(task) {
+    const dlg = byId("swarm-edit-dialog");
+    if (!dlg || !task) {
+      return;
+    }
+    if (!isSwarmDialogOpen(dlg)) {
+      const idEl = byId("swarm-edit-task-id");
+      const titleEl = byId("swarm-edit-title");
+      const descEl = byId("swarm-edit-desc");
+      const pathsEl = byId("swarm-edit-paths");
+      const prioEl = byId("swarm-edit-priority");
+      if (idEl) idEl.value = String(task.id);
+      if (titleEl) titleEl.value = String(task.title || "");
+      if (descEl) descEl.value = String(task.description || "");
+      if (pathsEl) {
+        pathsEl.value = Array.isArray(task.allowed_paths)
+          ? task.allowed_paths.join(", ")
+          : "*";
+      }
+      if (prioEl) {
+        prioEl.value = String(
+          task.priority !== undefined && task.priority !== null ? task.priority : 100
+        );
+      }
+    }
+    openSwarmDialog(dlg);
+  }
+
+  function openOverrideDialogForTask(task) {
+    const dlg = byId("swarm-override-dialog");
+    if (!dlg || !task) {
+      return;
+    }
+    if (!isSwarmDialogOpen(dlg)) {
+      const idEl = byId("swarm-override-task-id");
+      const statusEl = byId("swarm-override-status");
+      const reasonEl = byId("swarm-override-reason");
+      const approveEl = byId("swarm-override-approve");
+      if (idEl) idEl.value = String(task.id);
+      if (statusEl) statusEl.value = "QUEUED";
+      if (reasonEl) reasonEl.value = "";
+      if (approveEl) approveEl.checked = false;
+    }
+    openSwarmDialog(dlg);
+  }
+
+  function buildSwarmTaskRow(task, attempts) {
+    const li = document.createElement("li");
+    li.className = "list-item swarm-task-card";
+    li.dataset.taskId = String(task.id);
+    li.setAttribute("data-task-id", String(task.id));
+
+    const headerRow = document.createElement("div");
+    headerRow.className = "list-item-row";
+
+    const titleEl = document.createElement("span");
+    titleEl.className = "list-item-title";
+    titleEl.textContent =
+      "#" +
+      String(task.id) +
+      " " +
+      String(task.task_key || "") +
+      ": " +
+      String(task.title || "");
+    headerRow.appendChild(titleEl);
+
+    const badgesWrap = document.createElement("div");
+    badgesWrap.className = "agent-pill-badges";
+    const st = String(task.status || "QUEUED").toUpperCase();
+    const statusBadge = makeBadge(st, statusBadgeVariant(st));
+    badgesWrap.appendChild(statusBadge);
+
+    const verifyBadge = makeBadge("", "badge-neutral");
+    badgesWrap.appendChild(verifyBadge);
+    headerRow.appendChild(badgesWrap);
+    li.appendChild(headerRow);
+
+    const metaEl = document.createElement("div");
+    metaEl.className = "list-item-meta";
+    li.appendChild(metaEl);
+
+    const fbEl = document.createElement("div");
+    fbEl.className = "list-item-body hidden";
+    li.appendChild(fbEl);
+
+    const actionsRow = document.createElement("div");
+    actionsRow.className = "swarm-task-actions";
+
+    const diffBtn = document.createElement("button");
+    diffBtn.type = "button";
+    diffBtn.className = "btn btn-small btn-secondary";
+    diffBtn.textContent = "Diff";
+    diffBtn.dataset.swarmAction = "diff";
+    diffBtn.setAttribute("data-swarm-action", "diff");
+
+    const editBtn = document.createElement("button");
+    editBtn.type = "button";
+    editBtn.className = "btn btn-small btn-secondary";
+    editBtn.textContent = "Edit";
+    editBtn.dataset.swarmAction = "edit";
+    editBtn.setAttribute("data-swarm-action", "edit");
+
+    const overrideBtn = document.createElement("button");
+    overrideBtn.type = "button";
+    overrideBtn.className = "btn btn-small btn-secondary";
+    overrideBtn.textContent = "Override";
+    overrideBtn.dataset.swarmAction = "override";
+    overrideBtn.setAttribute("data-swarm-action", "override");
+
+    const cancelBtn = document.createElement("button");
+    cancelBtn.type = "button";
+    cancelBtn.className = "btn btn-small btn-danger";
+    cancelBtn.textContent = "Cancel";
+    cancelBtn.dataset.swarmAction = "task-cancel";
+    cancelBtn.setAttribute("data-swarm-action", "task-cancel");
+
+    actionsRow.appendChild(diffBtn);
+    actionsRow.appendChild(editBtn);
+    actionsRow.appendChild(overrideBtn);
+    actionsRow.appendChild(cancelBtn);
+    li.appendChild(actionsRow);
+
+    li._swarmTaskRefs = {
+      titleEl: titleEl,
+      statusBadge: statusBadge,
+      verifyBadge: verifyBadge,
+      metaEl: metaEl,
+      fbEl: fbEl,
+      diffBtn: diffBtn,
+      editBtn: editBtn,
+      overrideBtn: overrideBtn,
+      cancelBtn: cancelBtn,
+    };
+
+    diffBtn.addEventListener("click", function () {
+      const current = li._swarmTask;
+      if (current) {
+        loadSwarmTaskDiff(current.id, current.task_key);
+      }
+    });
+    editBtn.addEventListener("click", function () {
+      if (li._swarmTask) {
+        openEditDialogForTask(li._swarmTask);
+      }
+    });
+    overrideBtn.addEventListener("click", function () {
+      if (li._swarmTask) {
+        openOverrideDialogForTask(li._swarmTask);
+      }
+    });
+    cancelBtn.addEventListener("click", function () {
+      const current = li._swarmTask;
+      if (current) {
+        postSwarmAction(
+          "/api/swarm/tasks/" + encodeURIComponent(String(current.id)) + "/override",
+          "Cancel Task",
+          {
+            method: "POST",
+            payload: {
+              to_status: "CANCELLED",
+              reason: "Cancelled via cockpit",
+              approve_external: false,
+            },
+          }
+        );
+      }
+    });
+
+    updateSwarmTaskRow(li, task, attempts);
+    return li;
+  }
+
+  function updateSwarmTaskRow(li, task, attempts) {
+    li._swarmTask = task;
+    const refs = li._swarmTaskRefs;
+    const tidStr = String(task.id);
+    const st = String(task.status || "QUEUED").toUpperCase();
+
+    refs.titleEl.textContent =
+      "#" + tidStr + " " + String(task.task_key || "") + ": " + String(task.title || "");
+    refs.statusBadge.className = "badge " + statusBadgeVariant(st);
+    refs.statusBadge.textContent = st;
+
+    if (task.cross_cli_verified === 0 || task.cross_cli_verified === false) {
+      refs.verifyBadge.className = "badge badge-warn";
+      refs.verifyBadge.textContent = "SELF_VERIFIED";
+    } else if (task.cross_cli_verified === 1 || task.cross_cli_verified === true) {
+      refs.verifyBadge.className = "badge badge-ok";
+      refs.verifyBadge.textContent = "CROSS_CLI";
+    } else {
+      refs.verifyBadge.className = "badge badge-neutral hidden";
+      refs.verifyBadge.textContent = "";
+    }
+
+    const pathsText = Array.isArray(task.allowed_paths) && task.allowed_paths.length > 0
+      ? task.allowed_paths.join(", ")
+      : "*";
+    const depsText = Array.isArray(task.depends_on) && task.depends_on.length > 0
+      ? task.depends_on.join(", ")
+      : "none";
+    refs.metaEl.textContent =
+      "paths: " +
+      pathsText +
+      " | deps: " +
+      depsText +
+      " | worker: " +
+      String(task.assigned_agent || task.preferred_agent || "auto") +
+      " | verifier: " +
+      String(task.verifier_agent || "-") +
+      " | p=" +
+      String(task.priority !== undefined ? task.priority : 100) +
+      " | retries=" +
+      String(task.retry_count || 0) +
+      " | 429=" +
+      String(task.rate_limit_count || 0);
+
+    if (task.last_feedback && String(task.last_feedback).trim()) {
+      refs.fbEl.textContent = String(task.last_feedback).trim();
+      refs.fbEl.classList.remove("hidden");
+    } else {
+      refs.fbEl.textContent = "";
+      refs.fbEl.classList.add("hidden");
+    }
+
+    const hasDiff = Boolean(findTaskDiffPath(task, attempts));
+    const btns = [refs.diffBtn, refs.editBtn, refs.overrideBtn, refs.cancelBtn];
+    for (let i = 0; i < btns.length; i += 1) {
+      btns[i].dataset.taskId = tidStr;
+      btns[i].setAttribute("data-task-id", tidStr);
+    }
+    refs.diffBtn.dataset.hasDiff = hasDiff ? "1" : "0";
+    refs.diffBtn.setAttribute("data-has-diff", hasDiff ? "1" : "0");
+  }
+
+  function renderSwarmQueueRail(swarmState) {
+    const listEl = byId("swarm-tasks-list");
+    if (!listEl) {
+      return;
+    }
+    const tasks = swarmState && Array.isArray(swarmState.tasks) ? swarmState.tasks : [];
+    const attempts =
+      swarmState && Array.isArray(swarmState.attempts) ? swarmState.attempts : [];
+
+    syncQueueFilterChips(tasks);
+
+    const visibleTasks = [];
+    for (let i = 0; i < tasks.length; i += 1) {
+      if (taskMatchesQueueFilter(tasks[i], swarmQueueFilter)) {
+        visibleTasks.push(tasks[i]);
+      }
+    }
+
+    if (visibleTasks.length === 0) {
+      clearChildren(listEl);
+      const empty = document.createElement("li");
+      empty.className = "empty-note";
+      empty.textContent =
+        tasks.length === 0
+          ? "No swarm tasks planned yet."
+          : "No tasks match filter " + swarmQueueFilter + ".";
+      listEl.appendChild(empty);
+      return;
+    }
+
+    const existing = listEl.children;
+    let canReconcile = existing && existing.length === visibleTasks.length;
+    if (canReconcile) {
+      for (let i = 0; i < visibleTasks.length; i += 1) {
+        const li = existing[i];
+        if (
+          !li ||
+          !li.dataset ||
+          li.dataset.taskId !== String(visibleTasks[i].id) ||
+          !li._swarmTaskRefs
+        ) {
+          canReconcile = false;
+          break;
+        }
+      }
+    }
+
+    if (canReconcile) {
+      for (let i = 0; i < visibleTasks.length; i += 1) {
+        updateSwarmTaskRow(existing[i], visibleTasks[i], attempts);
+      }
+      return;
+    }
+
+    const existingById = Object.create(null);
+    for (let i = 0; i < existing.length; i += 1) {
+      const li = existing[i];
+      if (li && li.dataset && li.dataset.taskId && li._swarmTaskRefs) {
+        existingById[li.dataset.taskId] = li;
+      }
+    }
+
+    clearChildren(listEl);
+    for (let i = 0; i < visibleTasks.length; i += 1) {
+      const task = visibleTasks[i];
+      const existingRow = existingById[String(task.id)];
+      if (existingRow) {
+        updateSwarmTaskRow(existingRow, task, attempts);
+        listEl.appendChild(existingRow);
+      } else {
+        listEl.appendChild(buildSwarmTaskRow(task, attempts));
+      }
+    }
+  }
+
+  function renderSwarmPanel(swarmState) {
+    const tier1Badge = byId("swarm-tier1-badge");
+    if (tier1Badge) {
+      const t1 = deriveTier1StatusBadge(swarmState);
+      tier1Badge.className = "badge " + t1.variant;
+      tier1Badge.textContent = "Tier 1: " + t1.text;
+    }
+
+    const boardPre = byId("swarm-board-pre");
+    if (boardPre) {
+      const boardMd =
+        swarmState && typeof swarmState.board_md === "string"
+          ? swarmState.board_md
+          : "";
+      boardPre.textContent = boardMd.trim() ? boardMd : "No swarm board yet.";
+    }
+
+    const attList = byId("swarm-attempts-list");
+    if (!attList) {
+      return;
+    }
+    clearChildren(attList);
+    const attempts =
+      swarmState && Array.isArray(swarmState.attempts) ? swarmState.attempts : [];
+    if (attempts.length === 0) {
+      const empty = document.createElement("li");
+      empty.className = "empty-note";
+      empty.textContent = "No swarm task attempts yet.";
+      attList.appendChild(empty);
+      return;
+    }
+
+    for (let i = attempts.length - 1; i >= 0; i -= 1) {
+      const att = attempts[i];
+      if (!att) {
+        continue;
+      }
+      const li = document.createElement("li");
+      li.className = "list-item";
+
+      const row = document.createElement("div");
+      row.className = "list-item-row";
+
+      const title = document.createElement("span");
+      title.className = "list-item-title";
+      title.textContent =
+        "Task #" +
+        String(att.task_id) +
+        " Attempt #" +
+        String(att.attempt_no || 1) +
+        " (" +
+        String(att.worker_agent || "-") +
+        ")";
+      row.appendChild(title);
+
+      const badges = document.createElement("div");
+      badges.className = "agent-pill-badges";
+      const outcome = String(att.outcome || "RUNNING").toUpperCase();
+      badges.appendChild(makeBadge(outcome, statusBadgeVariant(outcome)));
+      if (att.tier1_status) {
+        const t1St = String(att.tier1_status).toUpperCase();
+        badges.appendChild(makeBadge("Tier 1: " + t1St, statusBadgeVariant(t1St)));
+      } else if (att.tier1_checks_configured === 0) {
+        badges.appendChild(makeBadge("NONE_CONFIGURED", "badge-warn"));
+      }
+      const taskRow = findSwarmTask(swarmState, att.task_id);
+      if (
+        (att.verifier_agent && att.verifier_agent === att.worker_agent) ||
+        (taskRow && (taskRow.cross_cli_verified === 0 || taskRow.cross_cli_verified === false))
+      ) {
+        badges.appendChild(makeBadge("SELF_VERIFIED", "badge-warn"));
+      } else if (att.verifier_agent) {
+        badges.appendChild(makeBadge("CROSS_CLI", "badge-ok"));
+      }
+      row.appendChild(badges);
+      li.appendChild(row);
+
+      const meta = document.createElement("div");
+      meta.className = "list-item-meta";
+      meta.textContent =
+        "verifier: " +
+        String(att.verifier_agent || "-") +
+        " | verdict: " +
+        String(att.tier2_verdict || "-");
+      li.appendChild(meta);
+
+      if (att.tier1_summary || att.tier2_summary) {
+        const summary = document.createElement("div");
+        summary.className = "list-item-body";
+        summary.textContent = [att.tier1_summary, att.tier2_summary]
+          .filter(function (part) {
+            return typeof part === "string" && part.trim() !== "";
+          })
+          .join(" | ");
+        li.appendChild(summary);
+      }
+
+      if (att.diff_path) {
+        const btnRow = document.createElement("div");
+        btnRow.className = "list-item-row";
+        const diffBtn = document.createElement("button");
+        diffBtn.type = "button";
+        diffBtn.className = "btn btn-small btn-secondary";
+        diffBtn.textContent = "View Diff";
+        diffBtn.dataset.swarmAction = "diff";
+        diffBtn.setAttribute("data-swarm-action", "diff");
+        diffBtn.dataset.hasDiff = "1";
+        diffBtn.setAttribute("data-has-diff", "1");
+        diffBtn.addEventListener("click", function () {
+          loadSwarmTaskDiff(att.task_id, taskRow ? taskRow.task_key : "");
+        });
+        btnRow.appendChild(diffBtn);
+        li.appendChild(btnRow);
+      }
+
+      attList.appendChild(li);
+    }
+  }
+
+  function applySwarmState(swarmState) {
+    if (!swarmState || typeof swarmState !== "object") {
+      return;
+    }
+    lastSwarmState = swarmState;
+    reconcileSwarmActivityWithState(swarmState);
+    syncStageMode(swarmState);
+    renderSwarmControlsMeta(swarmState);
+    renderSwarmTopology(swarmState);
+    renderSwarmQueueRail(swarmState);
+    renderSwarmPanel(swarmState);
+    updateSwarmAvailability(lastSnapshot, swarmState);
+  }
+
   function applySnapshot(state) {
     if (!state || typeof state !== "object") {
       return;
@@ -2560,6 +4148,7 @@
     reconcileActivityWithSnapshot(state);
     renderRoomState(state);
     renderAgents(state.agents);
+    renderSwarmRoleSelects(state);
     renderStage(state);
     renderBrief(state.brief_md);
     renderDecisions(state.decisions, state.decisions_md);
@@ -2568,6 +4157,8 @@
     renderArtifacts(state.artifacts);
     renderWorktrees(state.worktrees);
     updateActionAvailability(state);
+    updateSwarmAvailability(state, lastSwarmState);
+    syncStageMode(lastSwarmState);
   }
 
   function findAgentInSnapshot(name) {
@@ -2590,6 +4181,34 @@
     if (!name) {
       return;
     }
+    const hasTaskId = entry.task_id !== null && entry.task_id !== undefined;
+    const isSwarmEntry = Boolean(entry.role) || hasTaskId;
+    if (isSwarmEntry) {
+      const roleKey = entry.role ? String(entry.role) : "worker";
+      const taskIdNum = hasTaskId ? Number(entry.task_id) : 0;
+      const swarmActive = isSwarmEntryActive(roleKey, taskIdNum, lastSwarmState);
+      if (entry.replay === true && !swarmActive) {
+        return;
+      }
+      if (typeof entry.activity === "string" && entry.activity.trim()) {
+        const swarmKey = makeSwarmActivityKey(roleKey, taskIdNum, name);
+        swarmActivity[swarmKey] = {
+          role: roleKey,
+          taskId: taskIdNum,
+          agentName: name,
+          activity: entry.activity.trim(),
+          detail: typeof entry.detail === "string" ? entry.detail : "",
+          subActivity:
+            typeof entry.sub_activity === "string" ? entry.sub_activity : "",
+          settled: false,
+        };
+        if (lastSwarmState) {
+          renderSwarmTopology(lastSwarmState);
+        }
+      }
+      return;
+    }
+
     const agent = findAgentInSnapshot(name);
     const active = isAgentActive(agent, lastSnapshot);
     if (entry.replay === true && !active) {
@@ -2687,6 +4306,16 @@
         " (" +
         String(runId || "") +
         ")"
+    );
+  }
+
+  function loadSwarmTaskDiff(taskId, taskKey) {
+    const safeId = encodeURIComponent(String(taskId));
+    fetchInspectorText(
+      "/api/swarm/tasks/" + safeId + "/diff",
+      "Swarm Diff: #" +
+        String(taskId) +
+        (taskKey ? " (" + String(taskKey) + ")" : "")
     );
   }
 
@@ -2839,6 +4468,79 @@
     }
   }
 
+  async function fetchSwarmState() {
+    try {
+      const resp = await fetch("/api/swarm", {
+        method: "GET",
+        credentials: "same-origin",
+      });
+      const data = await resp.json();
+      if (!resp.ok) {
+        setFeedback(
+          "Swarm refresh failed: " + String((data && data.error) || resp.status),
+          "err"
+        );
+        return false;
+      }
+      applySwarmState(data);
+      return true;
+    } catch (err) {
+      setFeedback("Swarm refresh error: " + String(err), "err");
+      return false;
+    }
+  }
+
+  async function postSwarmAction(url, labelOrOpts, maybeOpts) {
+    let label = "Swarm Action";
+    let opts = {};
+    if (typeof labelOrOpts === "string") {
+      label = labelOrOpts;
+      opts = maybeOpts || {};
+    } else if (labelOrOpts && typeof labelOrOpts === "object") {
+      opts = labelOrOpts;
+      if (opts.label) {
+        label = String(opts.label);
+      }
+    }
+    const method = opts.method ? String(opts.method).toUpperCase() : "POST";
+    const payload = opts.payload !== undefined ? opts.payload : {};
+
+    setFeedback("Running " + label + "...", "info");
+    try {
+      const resp = await fetch(url, {
+        method: method,
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify(payload),
+      });
+      let data = null;
+      try {
+        data = await resp.json();
+      } catch (parseErr) {
+        data = null;
+      }
+
+      if (!resp.ok) {
+        const msg =
+          data && data.error
+            ? String(data.error)
+            : "HTTP " + String(resp.status);
+        setFeedback(label + " failed (" + String(resp.status) + "): " + msg, "err");
+        return false;
+      }
+
+      const feedback = formatActionFeedback(url, label, data);
+      setFeedback(feedback.text, feedback.kind);
+      await fetchSwarmState();
+      return true;
+    } catch (err) {
+      setFeedback(label + " error: " + String(err), "err");
+      return false;
+    }
+  }
+
   async function postAction(endpoint, label, payload) {
     if (actionInFlight) {
       return false;
@@ -2907,6 +4609,16 @@
       }
     });
 
+    source.addEventListener("swarm", function (event) {
+      setSseStatus("SSE: Connected", "badge-ok");
+      try {
+        const parsed = JSON.parse(event.data);
+        applySwarmState(parsed);
+      } catch (err) {
+        setFeedback("Invalid swarm event: " + String(err), "err");
+      }
+    });
+
     source.addEventListener("stream", function (event) {
       setSseStatus("SSE: Connected", "badge-ok");
       try {
@@ -2953,6 +4665,7 @@
     const fallbackIds = [
       "tab-artifacts",
       "tab-bakeoff",
+      "tab-swarm",
       "tab-decisions",
       "tab-history",
       "tab-brief",
@@ -3136,7 +4849,17 @@
 
     byId("refresh-state-btn").addEventListener("click", function () {
       fetchState();
+      fetchSwarmState();
     });
+
+    const stageModeBtn = byId("stage-mode-toggle-btn");
+    if (stageModeBtn) {
+      stageModeBtn.addEventListener("click", function () {
+        const current = getEffectiveStageMode();
+        manualStageMode = current === "swarm" ? "council" : "swarm";
+        syncStageMode(lastSwarmState);
+      });
+    }
 
     byId("toggle-decisions-view-btn").addEventListener("click", function () {
       showDecisionsMarkdown = !showDecisionsMarkdown;
@@ -3239,17 +4962,307 @@
       }
     });
 
+    bindSwarmHandlers();
     bindTabs();
     bindGlobalPopoverDismissal();
   }
 
+  function bindSwarmHandlers() {
+    const swarmForm = byId("swarm-form");
+    if (swarmForm) {
+      swarmForm.addEventListener("submit", async function (event) {
+        event.preventDefault();
+        const goalEl = byId("swarm-goal");
+        const rawGoal = goalEl ? String(goalEl.value || "").trim() : "";
+        const orchEl = byId("swarm-orchestrator-select");
+        const verEl = byId("swarm-verifier-select");
+        const revEl = byId("swarm-review-plan");
+        const orchVal = orchEl ? String(orchEl.value || "").trim() : "";
+        const verVal = verEl ? String(verEl.value || "").trim() : "";
+        const ok = await postSwarmAction("/api/swarm/start", "Start Swarm", {
+          method: "POST",
+          payload: {
+            goal: rawGoal ? rawGoal : null,
+            from_brief: !rawGoal,
+            orchestrator_agent: orchVal ? orchVal : null,
+            verifier_agent: verVal ? verVal : null,
+            review_plan: Boolean(revEl && revEl.checked),
+          },
+        });
+        if (ok && goalEl) {
+          goalEl.value = "";
+        }
+      });
+    }
+
+    const configBtn = byId("swarm-config-btn");
+    if (configBtn) {
+      configBtn.addEventListener("click", function () {
+        const orchEl = byId("swarm-orchestrator-select");
+        const verEl = byId("swarm-verifier-select");
+        const payload = {};
+        if (orchEl && String(orchEl.value || "").trim()) {
+          payload.orchestrator_agent = String(orchEl.value).trim();
+        }
+        if (verEl && String(verEl.value || "").trim()) {
+          payload.verifier_agent = String(verEl.value).trim();
+        }
+        postSwarmAction("/api/swarm/config", "Swarm Config", {
+          method: "POST",
+          payload: payload,
+        });
+      });
+    }
+
+    const pauseBtn = byId("swarm-pause-btn");
+    if (pauseBtn) {
+      pauseBtn.addEventListener("click", function () {
+        postSwarmAction("/api/swarm/pause", "Pause Swarm", {
+          method: "POST",
+          payload: { immediate: false },
+        });
+      });
+    }
+
+    const pauseNowBtn = byId("swarm-pause-now-btn");
+    if (pauseNowBtn) {
+      pauseNowBtn.addEventListener("click", function () {
+        postSwarmAction("/api/swarm/pause", "Pause Swarm Now", {
+          method: "POST",
+          payload: { immediate: true },
+        });
+      });
+    }
+
+    const resumeBtn = byId("swarm-resume-btn");
+    if (resumeBtn) {
+      resumeBtn.addEventListener("click", function () {
+        postSwarmAction("/api/swarm/resume", "Resume Swarm", {
+          method: "POST",
+          payload: {},
+        });
+      });
+    }
+
+    const cancelBtn = byId("swarm-cancel-btn");
+    if (cancelBtn) {
+      cancelBtn.addEventListener("click", function () {
+        postSwarmAction("/api/swarm/cancel", "Cancel Swarm", {
+          method: "POST",
+          payload: {},
+        });
+      });
+    }
+
+    const injectOpenBtn = byId("swarm-inject-open-btn");
+    if (injectOpenBtn) {
+      injectOpenBtn.addEventListener("click", function () {
+        openSwarmDialog(byId("swarm-inject-dialog"));
+      });
+    }
+
+    const injectCancelBtn = byId("swarm-inject-cancel-btn");
+    if (injectCancelBtn) {
+      injectCancelBtn.addEventListener("click", function () {
+        closeSwarmDialog(byId("swarm-inject-dialog"));
+      });
+    }
+
+    const injectForm = byId("swarm-inject-form");
+    if (injectForm) {
+      injectForm.addEventListener("submit", async function (event) {
+        event.preventDefault();
+        const titleEl = byId("swarm-inject-title");
+        const descEl = byId("swarm-inject-desc");
+        const pathsEl = byId("swarm-inject-paths");
+        const depsEl = byId("swarm-inject-deps");
+        const prefEl = byId("swarm-inject-preferred");
+
+        const title = titleEl ? String(titleEl.value || "").trim() : "";
+        if (!title) {
+          setFeedback("Inject task title is required.", "err");
+          focusEl(titleEl);
+          return;
+        }
+        const paths = parseCommaSeparatedList(pathsEl ? pathsEl.value : "");
+        const deps = parseCommaSeparatedList(depsEl ? depsEl.value : "");
+        const preferred = prefEl ? String(prefEl.value || "").trim() : "";
+
+        const ok = await postSwarmAction("/api/swarm/tasks", "Inject Task", {
+          method: "POST",
+          payload: {
+            title: title,
+            description: descEl ? String(descEl.value || "") : "",
+            allowed_paths: paths.length > 0 ? paths : null,
+            depends_on: deps.length > 0 ? deps : null,
+            preferred_agent: preferred ? preferred : null,
+          },
+        });
+        if (ok) {
+          if (titleEl) titleEl.value = "";
+          if (descEl) descEl.value = "";
+          if (pathsEl) pathsEl.value = "";
+          if (depsEl) depsEl.value = "";
+          if (prefEl) prefEl.value = "";
+          closeSwarmDialog(byId("swarm-inject-dialog"));
+        }
+      });
+    }
+
+    const editCancelBtn = byId("swarm-edit-cancel-btn");
+    if (editCancelBtn) {
+      editCancelBtn.addEventListener("click", function () {
+        closeSwarmDialog(byId("swarm-edit-dialog"));
+      });
+    }
+
+    const editForm = byId("swarm-edit-form");
+    if (editForm) {
+      editForm.addEventListener("submit", async function (event) {
+        event.preventDefault();
+        const taskId = Number(
+          byId("swarm-edit-task-id") ? byId("swarm-edit-task-id").value : 0
+        );
+        const titleEl = byId("swarm-edit-title");
+        const descEl = byId("swarm-edit-desc");
+        const pathsEl = byId("swarm-edit-paths");
+        const prioEl = byId("swarm-edit-priority");
+        if (!taskId || taskId < 1) {
+          setFeedback("Invalid task ID for edit.", "err");
+          return;
+        }
+        const payload = {};
+        const title = titleEl ? String(titleEl.value || "").trim() : "";
+        if (title) {
+          payload.title = title;
+        }
+        if (descEl) {
+          payload.description = String(descEl.value || "");
+        }
+        const paths = parseCommaSeparatedList(pathsEl ? pathsEl.value : "");
+        if (paths.length > 0) {
+          payload.allowed_paths = paths;
+        }
+        const rawPrio = prioEl ? String(prioEl.value || "").trim() : "";
+        if (rawPrio !== "") {
+          const parsedPrio = Number(rawPrio);
+          if (Number.isInteger(parsedPrio)) {
+            payload.priority = parsedPrio;
+          }
+        }
+        const ok = await postSwarmAction(
+          "/api/swarm/tasks/" + encodeURIComponent(String(taskId)),
+          "Edit Task",
+          {
+            method: "PATCH",
+            payload: payload,
+          }
+        );
+        if (ok) {
+          closeSwarmDialog(byId("swarm-edit-dialog"));
+        }
+      });
+    }
+
+    const overrideCancelBtn = byId("swarm-override-cancel-btn");
+    if (overrideCancelBtn) {
+      overrideCancelBtn.addEventListener("click", function () {
+        closeSwarmDialog(byId("swarm-override-dialog"));
+      });
+    }
+
+    const overrideForm = byId("swarm-override-form");
+    if (overrideForm) {
+      overrideForm.addEventListener("submit", async function (event) {
+        event.preventDefault();
+        const taskId = Number(
+          byId("swarm-override-task-id") ? byId("swarm-override-task-id").value : 0
+        );
+        const statusEl = byId("swarm-override-status");
+        const reasonEl = byId("swarm-override-reason");
+        const approveEl = byId("swarm-override-approve");
+        if (!taskId || taskId < 1) {
+          setFeedback("Invalid task ID for override.", "err");
+          return;
+        }
+        const reason = reasonEl ? String(reasonEl.value || "").trim() : "";
+        const ok = await postSwarmAction(
+          "/api/swarm/tasks/" + encodeURIComponent(String(taskId)) + "/override",
+          "Override Task",
+          {
+            method: "POST",
+            payload: {
+              to_status: statusEl ? String(statusEl.value || "QUEUED") : "QUEUED",
+              reason: reason ? reason : null,
+              approve_external: Boolean(approveEl && approveEl.checked),
+            },
+          }
+        );
+        if (ok) {
+          closeSwarmDialog(byId("swarm-override-dialog"));
+        }
+      });
+    }
+
+    const promoteBtn = byId("swarm-promote-btn");
+    if (promoteBtn) {
+      promoteBtn.addEventListener("click", function () {
+        const mergeEl = byId("swarm-promote-merge");
+        const partialEl = byId("swarm-promote-partial");
+        postSwarmAction("/api/swarm/promote", "Promote Swarm", {
+          method: "POST",
+          payload: {
+            merge: Boolean(mergeEl && mergeEl.checked),
+            allow_partial: Boolean(partialEl && partialEl.checked),
+          },
+        });
+      });
+    }
+
+    const cleanBtn = byId("swarm-clean-btn");
+    if (cleanBtn) {
+      cleanBtn.addEventListener("click", function () {
+        postSwarmAction("/api/swarm/clean", "Clean Swarm", {
+          method: "POST",
+          payload: {},
+        });
+      });
+    }
+
+    const filterBtns = document.querySelectorAll("[data-swarm-filter]");
+    if (filterBtns) {
+      for (let i = 0; i < filterBtns.length; i += 1) {
+        (function (btn) {
+          btn.addEventListener("click", function () {
+            const key =
+              (btn.dataset && btn.dataset.swarmFilter) ||
+              (typeof btn.getAttribute === "function"
+                ? btn.getAttribute("data-swarm-filter")
+                : "") ||
+              "ALL";
+            swarmQueueFilter = String(key).toUpperCase();
+            if (lastSwarmState) {
+              renderSwarmQueueRail(lastSwarmState);
+              updateSwarmAvailability(lastSnapshot, lastSwarmState);
+            } else {
+              syncQueueFilterChips([]);
+            }
+          });
+        })(filterBtns[i]);
+      }
+    }
+  }
+
   document.addEventListener("DOMContentLoaded", function () {
     updateActionAvailability(null);
+    updateSwarmAvailability(null, null);
     updateModelCacheBadge(null);
     syncMotionButton();
+    syncStageMode(null);
     activateTab(DEFAULT_TAB_ID, false);
     bindUiHandlers();
     fetchState();
+    fetchSwarmState();
     discoverModels({ cacheOnly: true, silent: true });
     connectSse();
   });

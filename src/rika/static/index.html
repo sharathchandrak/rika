@@ -195,21 +195,191 @@
               <span>--all</span>
             </label>
           </form>
+
+          <form id="swarm-form" class="command-card command-card-swarm">
+            <div class="action-header">
+              <span class="action-label">Swarm</span>
+              <div class="swarm-composer-actions">
+                <button
+                  id="swarm-config-btn"
+                  type="button"
+                  class="btn btn-secondary btn-small"
+                  data-swarm-action="config"
+                >
+                  Save Roles
+                </button>
+                <button
+                  id="swarm-start-btn"
+                  type="submit"
+                  class="btn btn-primary btn-small"
+                  data-swarm-action="start"
+                >
+                  Run Swarm
+                </button>
+              </div>
+            </div>
+            <label class="field-label" for="swarm-goal">
+              Goal (leave empty to use BRIEF.md)
+            </label>
+            <input
+              id="swarm-goal"
+              type="text"
+              class="input-text"
+              placeholder="Describe multi-file swarm goal"
+            />
+            <div class="swarm-composer-row">
+              <div class="swarm-role-field">
+                <label class="field-label" for="swarm-orchestrator-select">
+                  Orchestrator
+                </label>
+                <select id="swarm-orchestrator-select" class="input-select"></select>
+              </div>
+              <div class="swarm-role-field">
+                <label class="field-label" for="swarm-verifier-select">
+                  Verifier
+                </label>
+                <select id="swarm-verifier-select" class="input-select"></select>
+              </div>
+              <label class="checkbox-row">
+                <input id="swarm-review-plan" type="checkbox" />
+                <span>Review DAG first</span>
+              </label>
+            </div>
+          </form>
         </div>
       </section>
 
       <section class="card stage-card-shell" aria-labelledby="stage-heading">
         <div class="card-header-row">
           <h2 id="stage-heading" class="card-title">Cyber-Dojo Stage</h2>
+          <div class="stage-header-controls">
+            <button
+              id="stage-mode-toggle-btn"
+              type="button"
+              class="btn btn-small btn-secondary"
+            >
+              Show Swarm Cockpit
+            </button>
+          </div>
         </div>
         <div id="stage-phase-banner" class="stage-phase-banner phase-init">
           INIT: Domain ready — enter a task brief to launch Council
+        </div>
+        <div id="swarm-controls-bar" class="swarm-controls-bar hidden">
+          <div id="swarm-run-meta" class="swarm-run-meta">No active swarm run.</div>
+          <div class="swarm-controls-actions">
+            <button
+              id="swarm-pause-btn"
+              type="button"
+              class="btn btn-secondary btn-small"
+              data-swarm-action="pause"
+            >
+              Pause
+            </button>
+            <button
+              id="swarm-pause-now-btn"
+              type="button"
+              class="btn btn-danger btn-small"
+              data-swarm-action="pause_immediate"
+            >
+              Pause Now
+            </button>
+            <button
+              id="swarm-resume-btn"
+              type="button"
+              class="btn btn-primary btn-small"
+              data-swarm-action="resume"
+            >
+              Resume
+            </button>
+            <button
+              id="swarm-cancel-btn"
+              type="button"
+              class="btn btn-danger btn-small"
+              data-swarm-action="cancel"
+            >
+              Cancel
+            </button>
+            <button
+              id="swarm-inject-open-btn"
+              type="button"
+              class="btn btn-secondary btn-small"
+              data-swarm-action="inject"
+            >
+              + Inject Task
+            </button>
+          </div>
         </div>
         <section
           id="cyber-dojo-stage"
           class="cyber-dojo-stage"
           aria-label="Agent Activity Stage"
         ></section>
+
+        <section
+          id="swarm-cockpit"
+          class="swarm-cockpit hidden"
+          aria-label="Swarm Cockpit"
+        >
+          <div id="swarm-topology" class="swarm-topology"></div>
+          <div id="swarm-queue-rail" class="swarm-queue-rail">
+            <div class="swarm-queue-header">
+              <h3 class="sub-title">Live Task Queue Rail</h3>
+              <div
+                class="swarm-filter-bar"
+                role="group"
+                aria-label="Filter swarm tasks"
+              >
+                <button
+                  id="swarm-filter-all"
+                  type="button"
+                  class="btn btn-small swarm-filter-chip is-active"
+                  data-swarm-filter="ALL"
+                  aria-pressed="true"
+                >
+                  All
+                </button>
+                <button
+                  id="swarm-filter-active"
+                  type="button"
+                  class="btn btn-small swarm-filter-chip"
+                  data-swarm-filter="ACTIVE"
+                  aria-pressed="false"
+                >
+                  Active
+                </button>
+                <button
+                  id="swarm-filter-redo"
+                  type="button"
+                  class="btn btn-small swarm-filter-chip"
+                  data-swarm-filter="REDO"
+                  aria-pressed="false"
+                >
+                  Re-Do
+                </button>
+                <button
+                  id="swarm-filter-queued"
+                  type="button"
+                  class="btn btn-small swarm-filter-chip"
+                  data-swarm-filter="QUEUED"
+                  aria-pressed="false"
+                >
+                  Queued
+                </button>
+                <button
+                  id="swarm-filter-done"
+                  type="button"
+                  class="btn btn-small swarm-filter-chip"
+                  data-swarm-filter="DONE"
+                  aria-pressed="false"
+                >
+                  Done
+                </button>
+              </div>
+            </div>
+            <ul id="swarm-tasks-list" class="stack-list swarm-tasks-list"></ul>
+          </div>
+        </section>
 
         <details id="sse-console-details" class="sse-console-details">
           <summary class="sse-console-summary">Raw SSE Stream Console</summary>
@@ -252,6 +422,17 @@
               tabindex="-1"
             >
               Bake-Off
+            </button>
+            <button
+              id="tab-swarm"
+              type="button"
+              class="tab-btn"
+              role="tab"
+              aria-selected="false"
+              aria-controls="panel-swarm"
+              tabindex="-1"
+            >
+              Swarm
             </button>
             <button
               id="tab-decisions"
@@ -307,6 +488,54 @@
           >
             <h3 class="panel-heading">Bake-Off Worktrees</h3>
             <ul id="worktrees-list" class="stack-list"></ul>
+          </div>
+
+          <div
+            id="panel-swarm"
+            class="tab-panel hidden"
+            role="tabpanel"
+            aria-labelledby="tab-swarm"
+          >
+            <div class="card-header-row">
+              <h3 class="panel-heading">Swarm Orchestration</h3>
+              <span id="swarm-tier1-badge" class="badge badge-neutral">
+                Tier 1: -
+              </span>
+            </div>
+            <div class="swarm-tab-actions">
+              <button
+                id="swarm-promote-btn"
+                type="button"
+                class="btn btn-primary btn-small"
+                data-swarm-action="promote"
+              >
+                Promote Swarm
+              </button>
+              <label class="checkbox-row">
+                <input id="swarm-promote-merge" type="checkbox" />
+                <span>--merge</span>
+              </label>
+              <label class="checkbox-row">
+                <input id="swarm-promote-partial" type="checkbox" />
+                <span>--allow-partial</span>
+              </label>
+              <button
+                id="swarm-clean-btn"
+                type="button"
+                class="btn btn-danger btn-small"
+                data-swarm-action="clean"
+              >
+                Clean Swarm
+              </button>
+            </div>
+            <div class="sub-section">
+              <h4 class="sub-title">Task Attempts</h4>
+              <ul id="swarm-attempts-list" class="stack-list"></ul>
+            </div>
+            <div class="sub-section">
+              <h4 class="sub-title">SWARM_BOARD.md</h4>
+              <pre id="swarm-board-pre" class="code-block">No swarm board yet.</pre>
+            </div>
           </div>
 
           <div
@@ -413,5 +642,184 @@
         </aside>
       </section>
     </main>
+
+    <dialog
+      id="swarm-inject-dialog"
+      class="swarm-dialog"
+      aria-labelledby="swarm-inject-dialog-heading"
+    >
+      <div class="swarm-dialog-header">
+        <h1 id="swarm-inject-dialog-heading" class="swarm-dialog-title">
+          Inject Swarm Task
+        </h1>
+      </div>
+      <form id="swarm-inject-form" class="swarm-dialog-form">
+        <label class="field-label" for="swarm-inject-title">Title</label>
+        <input
+          id="swarm-inject-title"
+          type="text"
+          class="input-text"
+          placeholder="Concise task title"
+          autofocus
+          required
+        />
+        <label class="field-label" for="swarm-inject-desc">Description</label>
+        <textarea
+          id="swarm-inject-desc"
+          class="input-textarea"
+          rows="3"
+          placeholder="Task scope and requirements"
+        ></textarea>
+        <label class="field-label" for="swarm-inject-paths">
+          Allowed Paths (comma-separated, default *)
+        </label>
+        <input
+          id="swarm-inject-paths"
+          type="text"
+          class="input-text"
+          placeholder="src/api, tests/test_api.py"
+        />
+        <label class="field-label" for="swarm-inject-deps">
+          Depends On (comma-separated task keys)
+        </label>
+        <input
+          id="swarm-inject-deps"
+          type="text"
+          class="input-text"
+          placeholder="task-1, task-2"
+        />
+        <label class="field-label" for="swarm-inject-preferred">
+          Preferred Agent
+        </label>
+        <select id="swarm-inject-preferred" class="input-select"></select>
+        <div class="swarm-dialog-actions">
+          <button
+            id="swarm-inject-cancel-btn"
+            type="button"
+            class="btn btn-secondary"
+          >
+            Cancel
+          </button>
+          <button
+            id="swarm-inject-submit-btn"
+            type="submit"
+            class="btn btn-primary"
+            data-swarm-action="inject-submit"
+          >
+            Inject Task
+          </button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog
+      id="swarm-edit-dialog"
+      class="swarm-dialog"
+      aria-labelledby="swarm-edit-dialog-heading"
+    >
+      <div class="swarm-dialog-header">
+        <h1 id="swarm-edit-dialog-heading" class="swarm-dialog-title">
+          Edit Swarm Task
+        </h1>
+      </div>
+      <form id="swarm-edit-form" class="swarm-dialog-form">
+        <input id="swarm-edit-task-id" type="hidden" />
+        <label class="field-label" for="swarm-edit-title">Title</label>
+        <input
+          id="swarm-edit-title"
+          type="text"
+          class="input-text"
+          autofocus
+          required
+        />
+        <label class="field-label" for="swarm-edit-desc">Description</label>
+        <textarea
+          id="swarm-edit-desc"
+          class="input-textarea"
+          rows="3"
+        ></textarea>
+        <label class="field-label" for="swarm-edit-paths">
+          Allowed Paths (comma-separated)
+        </label>
+        <input id="swarm-edit-paths" type="text" class="input-text" />
+        <label class="field-label" for="swarm-edit-priority">Priority</label>
+        <input
+          id="swarm-edit-priority"
+          type="number"
+          class="input-text"
+          value="100"
+        />
+        <div class="swarm-dialog-actions">
+          <button
+            id="swarm-edit-cancel-btn"
+            type="button"
+            class="btn btn-secondary"
+          >
+            Cancel
+          </button>
+          <button
+            id="swarm-edit-submit-btn"
+            type="submit"
+            class="btn btn-primary"
+            data-swarm-action="edit-submit"
+          >
+            Save Task
+          </button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog
+      id="swarm-override-dialog"
+      class="swarm-dialog"
+      aria-labelledby="swarm-override-dialog-heading"
+    >
+      <div class="swarm-dialog-header">
+        <h1 id="swarm-override-dialog-heading" class="swarm-dialog-title">
+          Override Task Status
+        </h1>
+      </div>
+      <form id="swarm-override-form" class="swarm-dialog-form">
+        <input id="swarm-override-task-id" type="hidden" />
+        <label class="field-label" for="swarm-override-status">
+          Target Status
+        </label>
+        <select id="swarm-override-status" class="input-select" autofocus>
+          <option value="QUEUED">QUEUED</option>
+          <option value="INVALID">INVALID</option>
+          <option value="CANCELLED">CANCELLED</option>
+          <option value="UNFINISHED">UNFINISHED</option>
+          <option value="FINISHED">FINISHED</option>
+        </select>
+        <label class="field-label" for="swarm-override-reason">Reason</label>
+        <input
+          id="swarm-override-reason"
+          type="text"
+          class="input-text"
+          placeholder="Optional override rationale"
+        />
+        <label class="checkbox-row">
+          <input id="swarm-override-approve" type="checkbox" />
+          <span>Approve external completion (--approve-external for FINISHED)</span>
+        </label>
+        <div class="swarm-dialog-actions">
+          <button
+            id="swarm-override-cancel-btn"
+            type="button"
+            class="btn btn-secondary"
+          >
+            Cancel
+          </button>
+          <button
+            id="swarm-override-submit-btn"
+            type="submit"
+            class="btn btn-primary"
+            data-swarm-action="override-submit"
+          >
+            Apply Override
+          </button>
+        </div>
+      </form>
+    </dialog>
   </body>
 </html>
