@@ -19,6 +19,7 @@ CLI_COMMANDS = (
     "lock",
     "bakeoff",
     "clean",
+    "swarm",
     "ui",
     "mcp",
     "skill",
@@ -150,3 +151,21 @@ def test_wave5_domain_branding_docs_and_package_modules() -> None:
     assert pyproject_data["tool"]["hatch"]["build"]["targets"]["wheel"]["packages"] == [
         "src/rika"
     ]
+
+
+def test_wave7_swarm_docs_and_modules_present() -> None:
+    readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "3-column" not in readme_text
+    assert "rika swarm" in readme_text
+    assert "Option C" in readme_text or "Hybrid Split Cockpit" in readme_text
+    assert "[swarm]" in readme_text
+
+    skill_text = (REPO_ROOT / "src" / "rika" / "skills" / "rika" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    assert "rika swarm" in skill_text
+    assert "SWARM_BOARD.md" in skill_text
+    assert "rika swarm promote" in skill_text
+
+    for mod_name in ("worktrees.py", "swarm_schemas.py", "swarm.py"):
+        assert (REPO_ROOT / "src" / "rika" / mod_name).is_file()

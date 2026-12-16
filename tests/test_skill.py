@@ -121,3 +121,37 @@ def test_skill_stdout_cp1252_subprocess_and_stringio_fallback() -> None:
     with contextlib.redirect_stdout(buf):
         rika_cli.skill()
     assert buf.getvalue() == decoded
+
+
+def test_skill_documents_swarm_rules_and_commands() -> None:
+    res = CliRunner().invoke(app, ["skill"])
+    assert res.exit_code == 0, res.output
+    text = res.output
+
+    assert "### 1. Non-Recursion Inside Child Turns (`RIKA_NESTED=1`)" in text
+    rule1_body = text.split("### 1. Non-Recursion Inside Child Turns (`RIKA_NESTED=1`)", 1)[1].split(
+        "### 2.", 1
+    )[0]
+    assert "swarm" in rule1_body.lower()
+
+    rule2_body = text.split("### 2. Strict `.rika/` Single-Writer Ownership", 1)[1].split(
+        "### 3.", 1
+    )[0]
+    assert "SWARM_BOARD.md" in rule2_body
+    assert "rika swarm" in rule2_body
+
+    rule5_body = text.split("### 5.", 1)[1].split("## Workflow & CLI Reference", 1)[0]
+    assert "rika swarm promote" in rule5_body
+
+    for subcmd in (
+        "rika swarm start",
+        "rika swarm status",
+        "rika swarm pause",
+        "rika swarm resume",
+        "rika swarm cancel",
+        "rika swarm inject",
+        "rika swarm override",
+        "rika swarm promote",
+        "rika swarm clean",
+    ):
+        assert subcmd in text, f"SKILL.md must document '{subcmd}'"
