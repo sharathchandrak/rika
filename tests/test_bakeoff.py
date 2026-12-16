@@ -1871,6 +1871,7 @@ def test_bakeoff_clean_excludes_swarm_branches_and_staging_and_blocks_running_sw
                 """
             )
 
+    import rika.bakeoff as bakeoff_mod
     from rika.proc import get_process_create_time
 
     tok_swarm = db.acquire_lease("swarm", os.getpid(), get_process_create_time(os.getpid()), ttl_sec=60)
@@ -1878,21 +1879,37 @@ def test_bakeoff_clean_excludes_swarm_branches_and_staging_and_blocks_running_sw
         run_clean(repo, clean_all=True)
     assert "Cannot run 'clean' while a swarm run is active" in str(exc_live.value)
 
-    # Even without a live lease, defense-in-depth blocks clean while swarm_runs status is RUNNING
+    # Without a live lease, _inspect_swarm_clean_guard still rejects RUNNING/PAUSING directly,
+    # while run_clean's startup recovery transitions unowned RUNNING -> INTERRUPTED and protects swarm state.
     db.release_lease(tok_swarm)
     with pytest.raises(BakeoffError, match=r"RUNNING/PAUSING"):
-        run_clean(repo, clean_all=True)
-
-    # Pause run -> run_clean succeeds, removes bakeoff branch/log, keeps rika/swarm/* and swarm staging!
-    with db.connect() as conn:
-        conn.execute("UPDATE swarm_runs SET status = 'PAUSED' WHERE id = 'sw1'")
+        bakeoff_mod._inspect_swarm_clean_guard(db)
 
     res = run_clean(repo, clean_all=True)
     assert res.removed_branches == 1
+    with db.connect() as conn:
+        row = conn.execute("SELECT status FROM swarm_runs WHERE id = 'sw1'").fetchone()
+    assert row is not None and row["status"] == "INTERRUPTED"
     branches = _git(repo, "branch", "--list", "rika/*")
     assert "rika/20261216T000000Z-bk1/agy" not in branches
     assert "rika/swarm/sw1/integration" in branches
     assert "rika/swarm/sw1/t1_a1" in branches
+    assert not bake_log.exists()
+    assert swarm_log.is_file()
+    assert swarm_dir.is_dir()
+
+    # PAUSED swarm run also protects rika/swarm/* and swarm_* staging during run_clean
+    _git(repo, "branch", "rika/20261216T000000Z-bk2/agy")
+    bake_log.write_text('{"text":"bake2"}\n', encoding="utf-8")
+    with db.connect() as conn:
+        conn.execute("UPDATE swarm_runs SET status = 'PAUSED' WHERE id = 'sw1'")
+
+    res_paused = run_clean(repo, clean_all=True)
+    assert res_paused.removed_branches == 1
+    branches_paused = _git(repo, "branch", "--list", "rika/*")
+    assert "rika/20261216T000000Z-bk2/agy" not in branches_paused
+    assert "rika/swarm/sw1/integration" in branches_paused
+    assert "rika/swarm/sw1/t1_a1" in branches_paused
     assert not bake_log.exists()
     assert swarm_log.is_file()
     assert swarm_dir.is_dir()
