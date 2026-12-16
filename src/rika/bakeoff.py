@@ -4,66 +4,29 @@ from __future__ import annotations
 
 import asyncio
 import os
-import re
 import secrets
 import shutil
 import sqlite3
 import subprocess
-import tempfile
-import time
-import tomllib
-from collections.abc import Callable, Iterable
+from collections.abc import Callable
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal, NoReturn
+from typing import Literal
 
-from rika import queries
-from rika.adapters import (
-    ActivityState,
-    BaseAdapter,
-    StreamEvent,
-    TurnResult,
-    append_stream_event,
-    get_adapter,
-)
-from rika.adapters.base import resolve_adapter_binary
-from rika.blackboard import (
-    atomic_write_text,
-    build_manifest_entries,
-    get_staging_root,
-    get_worktree_root,
-    redact_secrets,
-    render_manifest_md,
-)
-from rika.cleanliness import non_rika_status_lines
-from rika.config import RikaConfig, load_config
-from rika.db import UTC_FORMAT, Database, LeaseError
-from rika.proc import (
-    RunOutput,
-    get_process_create_time,
-    reap_process_tree,
-    run_subprocess,
-)
+from rika import queries, worktrees
+from rika.adapters import ActivityState, BaseAdapter, StreamEvent, TurnResult
+from rika.blackboard import get_staging_root, get_worktree_root, redact_secrets
+from rika.config import RikaConfig
+from rika.db import Database, LeaseError
 from rika.prompts import build_bakeoff_prompt
-from rika.queries import ForbiddenPathError, QueryError
+from rika.queries import QueryError
 
-_HEARTBEAT_INTERVAL_SEC = 15.0
-_LEASE_TTL_SEC = 60
-_SNIPPET_MAX_CHARS = 500
-_CHECK_SUMMARY_MAX_CHARS = 2000
+_HEARTBEAT_INTERVAL_SEC = worktrees.DEFAULT_HEARTBEAT_INTERVAL_SEC
+_LEASE_TTL_SEC = worktrees.DEFAULT_LEASE_TTL_SEC
 _STAGING_LOG_EXPIRY_SEC: float = 86400.0
-_ROUND_STAGING_DIR_RE = re.compile(r"^r\d+_a\d+$")
 
-
-def _ensure_within_root(target: Path, root: Path, label: str) -> Path:
-    real_root = Path(os.path.realpath(root))
-    real_target = Path(os.path.realpath(target))
-    if real_target == real_root or not real_target.is_relative_to(real_root):
-        raise BakeoffError(
-            f"{label} escapes root directory '{real_root}': {target}"
-        )
-    return target
+_ProcessTracker = worktrees.ProcessTracker
 
 
 class BakeoffError(RuntimeError):
@@ -124,168 +87,21 @@ def _utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _format_utc(dt: datetime) -> str:
-    return dt.astimezone(timezone.utc).strftime(UTC_FORMAT)
-
-
-def _truncate_snippet(text: str, max_chars: int = _SNIPPET_MAX_CHARS) -> str:
-    cleaned = redact_secrets(text.strip())
-    if len(cleaned) <= max_chars:
-        return cleaned
-    return cleaned[-max_chars:]
-
-
 def _run_git(
     cwd: Path,
     args: list[str],
     *,
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(
-        ["git", "-C", str(cwd), *args],
-        capture_output=True,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        stdin=subprocess.DEVNULL,
-        env=env,
-        check=False,
-    )
+    return worktrees.run_git(cwd, args, env=env, text=True)
 
 
-def _verify_git_repo_with_head(repo_root: Path) -> str:
-    """Verify `repo_root` is a git repo top-level with a valid HEAD commit."""
-    try:
-        top = _run_git(repo_root, ["rev-parse", "--show-toplevel"])
-    except OSError as exc:
-        raise BakeoffError(f"git executable unavailable: {exc}") from exc
-
-    if top.returncode != 0:
-        detail = top.stderr.strip() or top.stdout.strip() or f"exit={top.returncode}"
-        raise BakeoffError(f"Bake-off requires a valid git repository: {detail}")
-
-    toplevel = top.stdout.rstrip("\r\n")
-    if not toplevel or os.path.normcase(os.path.realpath(toplevel)) != os.path.normcase(
-        os.path.realpath(repo_root)
-    ):
-        raise BakeoffError(
-            f"Bake-off repo_root must be the top-level root of a git repository: {repo_root}"
-        )
-
-    head = _run_git(repo_root, ["rev-parse", "--verify", "HEAD"])
-    if head.returncode != 0 or not head.stdout.strip():
-        raise BakeoffError(
-            "Repository has no valid HEAD commit (unborn HEAD); create a commit before running bake-off."
-        )
-    return head.stdout.strip()
-
-
-def _check_working_tree_cleanliness(
-    repo_root: Path,
-    base_commit: str,
-    *,
-    allow_dirty: bool,
-) -> list[str]:
-    """Ensure the main repository working tree is clean unless `allow_dirty=True`."""
-    try:
-        status_proc = _run_git(
-            repo_root,
-            ["-c", "core.quotepath=false", "status", "--porcelain", "-uall"],
-        )
-    except OSError as exc:
-        raise BakeoffError(f"Failed to check git status: {exc}") from exc
-
-    if status_proc.returncode != 0:
-        detail = status_proc.stderr.strip() or f"exit={status_proc.returncode}"
-        raise BakeoffError(f"git status --porcelain failed: {detail}")
-
-    raw_lines = [line for line in status_proc.stdout.splitlines() if line]
-    dirty_lines = non_rika_status_lines(raw_lines)
-    if not dirty_lines:
-        return []
-
-    if not allow_dirty:
-        raise BakeoffError(
-            f"Git working tree is dirty ({len(dirty_lines)} uncommitted change(s)); "
-            "commit or stash changes, or pass --allow-dirty."
-        )
-
-    return [
-        f"Working tree is dirty ({len(dirty_lines)} uncommitted change(s)); "
-        f"bake-off worktrees snapshot HEAD {base_commit[:12]} only."
-    ]
-
-
-def _load_config_or_raise(rika_dir: Path) -> RikaConfig:
-    try:
-        return load_config(rika_dir)
-    except (FileNotFoundError, OSError, ValueError, tomllib.TOMLDecodeError) as exc:
-        raise BakeoffError(f"Failed to load .rika/config.toml: {exc}") from exc
-
-
-def _prepare_ready_adapters(
-    cfg: RikaConfig,
-    ready_agents: list[str],
-) -> dict[str, tuple[BaseAdapter, str]]:
-    adapters: dict[str, tuple[BaseAdapter, str]] = {}
-    for name in ready_agents:
-        profile = cfg.agents[name]
-        try:
-            adapter = get_adapter(
-                name,
-                profile,
-                default_cooldown_sec=cfg.room.default_cooldown_sec,
-            )
-        except ValueError as exc:
-            raise BakeoffError(str(exc)) from exc
-        executable = (resolve_adapter_binary(profile) or [profile.adapter])[0]
-        adapters[name] = (adapter, executable)
-    return adapters
-
-
-def _partition_cooldowns(
-    db: Database,
-    enabled_agents: list[str],
-    now: datetime,
-) -> tuple[list[str], dict[str, str]]:
-    ready: list[str] = []
-    cooled_down: dict[str, str] = {}
-    for name in enabled_agents:
-        health = db.get_agent_health(name, now_utc=now)
-        cooldown_until = health.get("cooldown_until")
-        if cooldown_until is not None:
-            cooled_down[name] = str(cooldown_until)
-        else:
-            ready.append(name)
-    return ready, cooled_down
-
-
-def _rollback_created_worktrees(
-    repo_root: Path,
-    created: list[tuple[str, Path]],
-    run_dir: Path,
-) -> None:
-    for branch_name, wt_path in reversed(created):
-        try:
-            if wt_path.exists():
-                _run_git(repo_root, ["worktree", "remove", "--force", str(wt_path)])
-                if wt_path.exists():
-                    shutil.rmtree(wt_path, ignore_errors=True)
-        except OSError:
-            shutil.rmtree(wt_path, ignore_errors=True)
-        try:
-            _run_git(repo_root, ["branch", "-D", branch_name])
-        except OSError:
-            pass
-    try:
-        _run_git(repo_root, ["worktree", "prune"])
-    except OSError:
-        pass
-    try:
-        if run_dir.is_dir() and not any(run_dir.iterdir()):
-            run_dir.rmdir()
-    except OSError:
-        pass
+def _bakeoff_run_git(
+    cwd: Path,
+    args: list[str],
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    return _run_git(cwd, args, env=env)
 
 
 def _create_candidate_worktrees(
@@ -300,53 +116,33 @@ def _create_candidate_worktrees(
     db: Database,
     lease_token: str,
 ) -> list[_PreparedCandidate]:
-    run_dir = wt_base / run_id
-    run_dir.mkdir(parents=True, exist_ok=True)
     streams_dir = staging_root / "streams"
     streams_dir.mkdir(parents=True, exist_ok=True)
+    stream_paths: dict[str, Path] = {}
+    for agent_name in ready_agents:
+        stream_paths[agent_name] = worktrees.ensure_within_root(
+            streams_dir / f"bakeoff_{run_id}_{agent_name}.ndjson",
+            streams_dir,
+            f"Stream log path for '{agent_name}'",
+            error_cls=BakeoffError,
+        )
 
-    created_git: list[tuple[str, Path]] = []
+    created_map = worktrees.create_candidate_worktrees(
+        repo_root,
+        wt_base,
+        ready_agents,
+        run_id=run_id,
+        base_commit=base_commit,
+        run_git_fn=_bakeoff_run_git,
+        error_cls=BakeoffError,
+    )
+    run_dir = wt_base / run_id
     inserted_ids: list[int] = []
     prepared: list[_PreparedCandidate] = []
 
     try:
-        planned_paths: list[tuple[str, str, Path, Path]] = []
-        for agent_name in ready_agents:
-            branch_name = f"rika/{run_id}/{agent_name}"
-            wt_path = _ensure_within_root(
-                run_dir / agent_name,
-                run_dir,
-                f"Worktree path for '{agent_name}'",
-            )
-            stream_log_path = _ensure_within_root(
-                streams_dir / f"bakeoff_{run_id}_{agent_name}.ndjson",
-                streams_dir,
-                f"Stream log path for '{agent_name}'",
-            )
-            planned_paths.append((agent_name, branch_name, wt_path, stream_log_path))
-
-        for agent_name, branch_name, wt_path, _ in planned_paths:
-            try:
-                proc = _run_git(
-                    repo_root,
-                    ["worktree", "add", "-b", branch_name, str(wt_path), base_commit],
-                )
-            except OSError as exc:
-                raise BakeoffError(
-                    f"Failed to create git worktree for '{agent_name}': {exc}"
-                ) from exc
-
-            if proc.returncode != 0:
-                detail = proc.stderr.strip() or proc.stdout.strip() or f"exit={proc.returncode}"
-                raise BakeoffError(
-                    f"git worktree add failed for '{agent_name}': {detail}"
-                )
-
-            created_git.append((branch_name, wt_path))
-
-        for slot, (agent_name, branch_name, wt_path, stream_log_path) in enumerate(
-            planned_paths
-        ):
+        for slot, agent_name in enumerate(ready_agents):
+            branch_name, wt_path = created_map[agent_name]
             wt_id = db.create_worktree(
                 run_id=run_id,
                 agent_name=agent_name,
@@ -366,11 +162,19 @@ def _create_candidate_worktrees(
                     worktree_path=wt_path,
                     adapter=adapter,
                     executable=executable,
-                    stream_log_path=stream_log_path,
+                    stream_log_path=stream_paths[agent_name],
                 )
             )
     except BaseException:
-        _rollback_created_worktrees(repo_root, created_git, run_dir)
+        worktrees.rollback_created_worktrees(
+            repo_root,
+            list(created_map.values()),
+            run_dir,
+            run_id,
+            [],
+            run_git_fn=_bakeoff_run_git,
+            error_cls=BakeoffError,
+        )
         for wt_id in inserted_ids:
             try:
                 db.update_worktree_result(
@@ -388,101 +192,12 @@ def _create_candidate_worktrees(
 
 
 async def _heartbeat_loop(db: Database, lease_token: str) -> None:
-    while True:
-        await asyncio.sleep(_HEARTBEAT_INTERVAL_SEC)
-        db.renew_lease(lease_token, ttl_sec=_LEASE_TTL_SEC)
-
-
-async def _abort_on_heartbeat_done(
-    heartbeat_task: asyncio.Task[None],
-    pending_tasks: set[asyncio.Task[Any]],
-    all_tasks: list[asyncio.Task[Any]],
-) -> NoReturn:
-    for task in pending_tasks:
-        if not task.done():
-            task.cancel()
-    await asyncio.gather(*all_tasks, return_exceptions=True)
-    if heartbeat_task.cancelled():
-        raise asyncio.CancelledError()
-    hb_exc = heartbeat_task.exception()
-    raise BakeoffError(f"Domain lease lost during bake-off execution: {hb_exc}") from hb_exc
-
-
-class _ProcessTracker:
-    """Register and unregister a spawned subprocess in `active_processes`."""
-
-    def __init__(
-        self,
-        db: Database,
-        *,
-        executable: str,
-        agent_name: str,
-        command: str,
-        lease_token: str,
-    ) -> None:
-        self._db = db
-        self._executable = executable
-        self._agent_name = agent_name
-        self._command = command
-        self._lease_token = lease_token
-        self._pid: int | None = None
-
-    def on_spawn(self, pid: int, pgid: int | None, create_time: float | None) -> None:
-        self._pid = pid
-        try:
-            self._db.register_process(
-                pid=pid,
-                pgid=pgid,
-                create_time=create_time,
-                executable=self._executable,
-                agent_name=self._agent_name,
-                command=self._command,
-                round_no=None,
-                lease_token=self._lease_token,
-            )
-        except (LeaseError, sqlite3.Error):
-            pass
-
-    def unregister(self) -> None:
-        if self._pid is not None:
-            try:
-                self._db.unregister_process(self._pid, lease_token=self._lease_token)
-            except (LeaseError, sqlite3.Error):
-                pass
-
-
-async def _run_tracked_subprocess(
-    argv: list[str],
-    *,
-    cwd: Path,
-    timeout_sec: float,
-    env: dict[str, str],
-    unset_env: Iterable[str] | None = None,
-    db: Database,
-    agent_name: str,
-    command_label: str,
-    lease_token: str,
-) -> RunOutput:
-    """Execute a subprocess tracked in `active_processes` and bounded by `timeout_sec`."""
-    tracker = _ProcessTracker(
+    await worktrees.heartbeat_loop(
         db,
-        executable=argv[0],
-        agent_name=agent_name,
-        command=command_label,
-        lease_token=lease_token,
+        lease_token,
+        interval_sec=lambda: _HEARTBEAT_INTERVAL_SEC,
+        ttl_sec=_LEASE_TTL_SEC,
     )
-    try:
-        return await run_subprocess(
-            argv,
-            stdin_text="",
-            cwd=cwd,
-            timeout_sec=timeout_sec,
-            env=env,
-            unset_env=unset_env,
-            on_spawn=tracker.on_spawn,
-        )
-    finally:
-        tracker.unregister()
 
 
 async def _run_tracked_turn(
@@ -530,153 +245,25 @@ def _record_turn_outcome(
     lease_token: str,
 ) -> str | None:
     """Persist `agent_health` and turn event without touching `agent_sessions`."""
-    profile = cfg.agents.get(agent_name)
-    configured_model = profile.model if profile is not None else ""
-    configured_effort = profile.effort if profile is not None else ""
-    if res.status == "OK":
-        db.set_agent_health(
-            agent_name,
-            "READY",
-            cooldown_until=None,
-            last_error=None,
-            lease_token=lease_token,
-            reported_model=res.reported_model,
-            configured_model=configured_model,
-            configured_effort=configured_effort,
-            clear_reported_model=not (res.reported_model and res.reported_model.strip()),
-        )
-        db.log_event(
-            None,
-            agent_name,
-            "TURN_OK",
-            summary_md="Bake-off turn succeeded",
-            exit_code=res.exit_code,
-            duration_ms=res.duration_ms,
-            lease_token=lease_token,
-        )
-        return None
-
-    cooldown_until: str | None = None
-    if res.status == "RATE_LIMITED":
-        cooldown_sec = (
-            res.cooldown_sec
-            if res.cooldown_sec is not None
-            else cfg.room.default_cooldown_sec
-        )
-        cooldown_until = _format_utc(_utc_now() + timedelta(seconds=cooldown_sec))
-        health_status = "RATE_LIMITED"
-        event_type = "TURN_RATE_LIMITED"
-        err_msg = redact_secrets(res.stderr_snippet) or "RATE_LIMITED"
-        last_error = err_msg
-    elif res.status == "TIMEOUT":
-        health_status = "ERROR"
-        event_type = "TURN_TIMEOUT"
-        err_msg = redact_secrets(res.stderr_snippet) or "TIMEOUT"
-        last_error = "TIMEOUT"
-    else:
-        health_status = "ERROR"
-        event_type = "TURN_ERROR"
-        err_msg = redact_secrets(res.stderr_snippet) or "ERROR"
-        last_error = err_msg
-
-    db.set_agent_health(
-        agent_name,
-        health_status,
-        cooldown_until=cooldown_until,
-        last_error=last_error,
+    return worktrees.record_turn_outcome(
+        db=db,
+        cfg=cfg,
+        agent_name=agent_name,
+        res=res,
         lease_token=lease_token,
-        reported_model=res.reported_model,
-        configured_model=configured_model,
-        configured_effort=configured_effort,
-        clear_on_provenance_mismatch=True,
+        mode_label="Bake-off",
+        error_cls=BakeoffError,
     )
-    db.log_event(
-        None,
-        agent_name,
-        event_type,
-        summary_md=err_msg,
-        exit_code=res.exit_code,
-        duration_ms=res.duration_ms,
-        lease_token=lease_token,
-    )
-    return err_msg
 
 
 def _capture_git_diff_sync(wt_path: Path, base_commit: str) -> tuple[bool, str]:
     """Capture tracked, committed, and untracked changes vs `base_commit` via temp index."""
-    with tempfile.TemporaryDirectory(prefix="rika_diff_") as tmp_dir:
-        index_file = Path(tmp_dir) / "index"
-        git_env = {**os.environ, "GIT_INDEX_FILE": str(index_file)}
-        steps: list[tuple[str, list[str]]] = [
-            ("git read-tree", ["read-tree", base_commit]),
-            ("git add -N", ["add", "-N", "."]),
-            ("git diff", ["-c", "core.quotepath=false", "diff", base_commit]),
-        ]
-        for label, args in steps:
-            try:
-                proc = _run_git(wt_path, args, env=git_env)
-            except OSError as exc:
-                return (False, redact_secrets(f"{label} failed: {exc}"))
-            if proc.returncode != 0:
-                detail = _truncate_snippet(
-                    (proc.stderr or "").strip()
-                    or (proc.stdout or "").strip()
-                    or f"exit={proc.returncode}"
-                )
-                return (
-                    False,
-                    redact_secrets(f"{label} failed (exit={proc.returncode}): {detail}"),
-                )
-        return (True, proc.stdout)
-
-
-async def _capture_and_publish_diff(
-    *,
-    wt_path: Path,
-    base_commit: str,
-    diff_abs: Path,
-    db: Database,
-    lease_token: str,
-) -> tuple[bool, str]:
-    """Capture, secret-redact, and atomically publish a candidate worktree `.diff`."""
-    ok, payload = await asyncio.to_thread(_capture_git_diff_sync, wt_path, base_commit)
-    if not ok:
-        return (False, payload)
-
-    with db.connect() as conn:
-        db.assert_lease_held(conn, lease_token)
-
-    atomic_write_text(diff_abs, redact_secrets(payload))
-    return (True, "")
-
-
-def _format_cmd_failure(
-    label: str,
-    *,
-    out: RunOutput | None = None,
-    exc: OSError | None = None,
-    timeout_sec: int,
-) -> tuple[int | None, str]:
-    if exc is not None:
-        return (None, redact_secrets(f"{label} failed: {exc}"))
-    assert out is not None
-    snippet = _truncate_snippet(out.stderr.strip() or out.stdout.strip())
-    if out.timed_out:
-        msg = f"{label} timed out after {timeout_sec}s"
-        if snippet:
-            msg += f": {snippet}"
-        return (None, redact_secrets(msg))
-    msg = f"{label} failed (exit={out.exit_code})"
-    if snippet:
-        msg += f": {snippet}"
-    return (out.exit_code, redact_secrets(msg))
-
-
-def _bound_summary(text: str) -> str:
-    redacted = redact_secrets(text)
-    if len(redacted) <= _CHECK_SUMMARY_MAX_CHARS:
-        return redacted
-    return redacted[:_CHECK_SUMMARY_MAX_CHARS]
+    return worktrees.capture_git_diff_sync(
+        wt_path,
+        base_commit,
+        run_git_fn=_bakeoff_run_git,
+        error_cls=BakeoffError,
+    )
 
 
 async def _run_single_check_step(
@@ -689,29 +276,20 @@ async def _run_single_check_step(
     db: Database,
     lease_token: str,
 ) -> tuple[bool, int | None, str, int]:
-    try:
-        out = await _run_tracked_subprocess(
-            argv,
-            cwd=candidate.worktree_path,
-            timeout_sec=float(timeout_sec),
-            env=slot_env,
-            unset_env=("RIKA_NESTED",),
-            db=db,
-            agent_name=candidate.agent_name,
-            command_label=f"bakeoff:{label}",
-            lease_token=lease_token,
-        )
-    except OSError as exc:
-        code, msg = _format_cmd_failure(label, exc=exc, timeout_sec=timeout_sec)
-        return (False, code, msg, 0)
-
-    if out.timed_out or out.exit_code != 0:
-        code, msg = _format_cmd_failure(label, out=out, timeout_sec=timeout_sec)
-        return (False, code, msg, out.duration_ms)
-
-    snippet = _truncate_snippet(out.stdout.strip() or out.stderr.strip())
-    msg = f"{label}: PASS" + (f" ({snippet})" if snippet else "")
-    return (True, 0, redact_secrets(msg), out.duration_ms)
+    return await worktrees.run_single_check_step(
+        label,
+        argv,
+        cwd=candidate.worktree_path,
+        agent_name=candidate.agent_name,
+        stream_log_path=candidate.stream_log_path,
+        timeout_sec=float(timeout_sec),
+        slot_env=slot_env,
+        db=db,
+        lease_token=lease_token,
+        command="bakeoff",
+        unset_env=("RIKA_NESTED",),
+        error_cls=BakeoffError,
+    )
 
 
 def _format_lifecycle_detail(
@@ -752,17 +330,14 @@ def _emit_lifecycle_event(
     on_event: Callable[[StreamEvent], None] | None = None,
 ) -> None:
     """Emit a sequential lifecycle telemetry event outside active `run_turn()`."""
-    append_stream_event(
-        stream_log_path,
-        StreamEvent(
-            agent_name=agent_name,
-            kind=kind,
-            text=redact_secrets(text),
-            timestamp=_format_utc(_utc_now()),
-            activity=activity,
-            detail=detail,
-            sub_activity=sub_activity,
-        ),
+    worktrees.emit_lifecycle_event(
+        stream_log_path=stream_log_path,
+        agent_name=agent_name,
+        kind=kind,
+        text=text,
+        activity=activity,
+        detail=detail,
+        sub_activity=sub_activity,
         on_event=on_event,
     )
 
@@ -780,75 +355,35 @@ async def _run_verification_checks(
     on_event: Callable[[StreamEvent], None] | None = None,
 ) -> tuple[Literal["PASSED", "FAILED"], int | None, str, int]:
     """Run fail-fast `lint_cmd` -> `test_cmd` (serialized when `check_lock` is set)."""
-    lint_cmd = cfg.bakeoff.lint_cmd
-    test_cmd = cfg.bakeoff.test_cmd
-    if not lint_cmd and not test_cmd:
-        return ("PASSED", 0, "No lint_cmd or test_cmd configured; checks passed.", 0)
-
     resolved_log_path = (
         candidate.stream_log_path if stream_log_path is None else stream_log_path
     )
     resolved_agent_name = candidate.agent_name if agent_name is None else agent_name
-
-    async def _execute_checks() -> tuple[Literal["PASSED", "FAILED"], int | None, str, int]:
-        parts: list[str] = []
-        total_ms = 0
-        timeout_sec = cfg.bakeoff.command_timeout_sec
-
-        if lint_cmd:
-            _emit_lifecycle_event(
-                resolved_log_path,
-                resolved_agent_name,
-                text="lint_cmd started",
-                activity="validating",
-                detail="Running lint_cmd",
-                sub_activity="lint",
-                on_event=on_event,
-            )
-            ok, exit_code, summary, duration_ms = await _run_single_check_step(
-                "lint_cmd",
-                lint_cmd,
-                candidate=candidate,
-                timeout_sec=timeout_sec,
-                slot_env=slot_env,
-                db=db,
-                lease_token=lease_token,
-            )
-            total_ms += duration_ms
-            parts.append(summary)
-            if not ok:
-                return ("FAILED", exit_code, _bound_summary("; ".join(parts)), total_ms)
-
-        if test_cmd:
-            _emit_lifecycle_event(
-                resolved_log_path,
-                resolved_agent_name,
-                text="test_cmd started",
-                activity="testing",
-                detail="Running test_cmd",
-                sub_activity="test",
-                on_event=on_event,
-            )
-            ok, exit_code, summary, duration_ms = await _run_single_check_step(
-                "test_cmd",
-                test_cmd,
-                candidate=candidate,
-                timeout_sec=timeout_sec,
-                slot_env=slot_env,
-                db=db,
-                lease_token=lease_token,
-            )
-            total_ms += duration_ms
-            parts.append(summary)
-            if not ok:
-                return ("FAILED", exit_code, _bound_summary("; ".join(parts)), total_ms)
-
-        return ("PASSED", 0, _bound_summary("; ".join(parts)), total_ms)
-
-    if check_lock is not None:
-        async with check_lock:
-            return await _execute_checks()
-    return await _execute_checks()
+    return await worktrees.run_verification_checks(
+        cwd=candidate.worktree_path,
+        agent_name=resolved_agent_name,
+        stream_log_path=resolved_log_path,
+        lint_cmd=cfg.bakeoff.lint_cmd,
+        test_cmd=cfg.bakeoff.test_cmd,
+        check_timeout_sec=float(cfg.bakeoff.command_timeout_sec),
+        slot_env=slot_env,
+        check_lock=check_lock,
+        db=db,
+        lease_token=lease_token,
+        command="bakeoff",
+        unset_env=("RIKA_NESTED",),
+        on_event=on_event,
+        check_step_fn=lambda lbl, argv, **_kw: _run_single_check_step(
+            lbl,
+            argv,
+            candidate=candidate,
+            timeout_sec=cfg.bakeoff.command_timeout_sec,
+            slot_env=slot_env,
+            db=db,
+            lease_token=lease_token,
+        ),
+        error_cls=BakeoffError,
+    )
 
 
 def _record_error_check_result(
@@ -860,7 +395,7 @@ def _record_error_check_result(
     exit_code: int | None,
     duration_ms: int | None,
 ) -> BakeoffCandidateResult:
-    summary = _bound_summary(summary_raw)
+    summary = worktrees.bound_summary(summary_raw)
     db.update_worktree_result(
         candidate.worktree_id,
         "ERROR",
@@ -990,7 +525,7 @@ async def _run_candidate(
         lease_token=lease_token,
     )
     if turn_err is not None:
-        summary = _bound_summary(turn_err)
+        summary = worktrees.bound_summary(turn_err)
         db.update_worktree_result(
             candidate.worktree_id,
             "ERROR",
@@ -1036,12 +571,14 @@ async def _run_candidate(
         )
     except QueryError as exc:
         raise BakeoffError(str(exc)) from exc
-    diff_ok, diff_err = await _capture_and_publish_diff(
+    diff_ok, diff_err = await worktrees.capture_and_publish_diff(
         wt_path=candidate.worktree_path,
         base_commit=base_commit,
         diff_abs=diff_abs,
         db=db,
         lease_token=lease_token,
+        capture_fn=lambda wt, bc: _capture_git_diff_sync(wt, bc),
+        error_cls=BakeoffError,
     )
     if not diff_ok:
         _emit_lifecycle_event(
@@ -1162,14 +699,26 @@ async def _execute_bakeoff_async(
     try:
         while pending_tasks:
             if heartbeat_task.done():
-                await _abort_on_heartbeat_done(heartbeat_task, pending_tasks, all_tasks)
+                await worktrees.abort_on_heartbeat_done(
+                    heartbeat_task,
+                    pending_tasks,
+                    all_tasks,
+                    error_cls=BakeoffError,
+                    label="bake-off execution",
+                )
 
-            watch_set: set[asyncio.Task[Any]] = set(pending_tasks)
+            watch_set: set[asyncio.Task[object]] = set(pending_tasks)
             watch_set.add(heartbeat_task)
             done, _ = await asyncio.wait(watch_set, return_when=asyncio.FIRST_COMPLETED)
 
             if heartbeat_task in done:
-                await _abort_on_heartbeat_done(heartbeat_task, pending_tasks, all_tasks)
+                await worktrees.abort_on_heartbeat_done(
+                    heartbeat_task,
+                    pending_tasks,
+                    all_tasks,
+                    error_cls=BakeoffError,
+                    label="bake-off execution",
+                )
 
             for task in done:
                 if task not in task_to_agent:
@@ -1209,76 +758,21 @@ async def _execute_bakeoff_async(
     return results
 
 
-def _rebuild_manifest(
-    rika_dir: Path,
-    db: Database,
-    cfg: RikaConfig,
-    lease_token: str,
-    *,
-    include_active_diffs: bool,
-) -> None:
-    try:
-        with db.connect() as conn:
-            db.assert_lease_held(conn, lease_token)
-    except LeaseError as exc:
-        raise BakeoffError(f"Lost domain lease before updating MANIFEST.md: {exc}") from exc
-
-    room = db.get_room()
-    active_diff_paths: list[str] = []
-    if include_active_diffs:
-        repo_root = rika_dir.parent
-        for wt in db.list_worktrees():
-            if wt["status"] == "CLEANED":
-                continue
-            run_id = str(wt.get("run_id") or "")
-            agent_name = str(wt.get("agent_name") or "")
-            try:
-                diff_rel, diff_abs = queries.resolve_worktree_diff_path(
-                    repo_root, run_id, agent_name
-                )
-            except ForbiddenPathError:
-                continue
-            except QueryError as exc:
-                raise BakeoffError(str(exc)) from exc
-            if diff_abs.is_file():
-                active_diff_paths.append(diff_rel)
-
-    entries = build_manifest_entries(
-        rika_dir,
-        max_round=int(room["current_round"]),
-        active_diff_paths=active_diff_paths,
-    )
-    manifest_md = render_manifest_md(entries, cfg.budgets.manifest_max_chars)
-    atomic_write_text(rika_dir / "MANIFEST.md", manifest_md)
-
-
 def _open_and_lease_room(
     repo_root: Path,
     command: str,
 ) -> tuple[Path, Path, Database, str]:
     """Validate `.rika/state.sqlite`, run startup recovery, and acquire domain lease."""
-    repo_root = Path(repo_root)
-    rika_dir = repo_root / ".rika"
-    db_path = rika_dir / "state.sqlite"
-    if not db_path.is_file():
-        raise BakeoffError(
-            "Rika domain is not initialized (missing .rika/state.sqlite). Run 'rika init' first."
-        )
-
-    db = Database(db_path)
-    db.reconcile_startup_recovery(reap_process_tree)
-
-    try:
-        lease_token = db.acquire_lease(
-            command=command,
-            owner_pid=os.getpid(),
-            owner_create_time=get_process_create_time(os.getpid()),
-            ttl_sec=_LEASE_TTL_SEC,
-        )
-    except LeaseError as exc:
-        raise BakeoffError(f"Could not acquire domain lease: {exc}") from exc
-
-    return repo_root, rika_dir, db, lease_token
+    return worktrees.open_and_lease_room(
+        repo_root,
+        command,
+        error_cls=BakeoffError,
+        ttl_sec=_LEASE_TTL_SEC,
+        on_live_swarm_lease=(
+            "Cannot run '{cmd}' while a swarm run is active (RUNNING/PAUSING); "
+            "pause or cancel the swarm first."
+        ),
+    )
 
 
 def run_bakeoff(
@@ -1295,7 +789,7 @@ def run_bakeoff(
     completed_cleanly = False
 
     try:
-        cfg = _load_config_or_raise(rika_dir)
+        cfg = worktrees.load_config_or_raise(rika_dir, error_cls=BakeoffError)
 
         try:
             room = db.get_room()
@@ -1324,13 +818,21 @@ def run_bakeoff(
         except (ValueError, OSError) as exc:
             raise BakeoffError(str(exc)) from exc
 
-        base_commit = _verify_git_repo_with_head(repo_root)
-        warnings = _check_working_tree_cleanliness(
-            repo_root, base_commit, allow_dirty=allow_dirty
+        base_commit = worktrees.verify_git_repo_with_head(
+            repo_root,
+            error_cls=BakeoffError,
+            run_git_fn=_bakeoff_run_git,
+        )
+        warnings = worktrees.check_working_tree_cleanliness(
+            repo_root,
+            base_commit,
+            allow_dirty=allow_dirty,
+            error_cls=BakeoffError,
+            run_git_fn=_bakeoff_run_git,
         )
 
         now = _utc_now()
-        ready_agents, cooled_down = _partition_cooldowns(db, enabled_agents, now)
+        ready_agents, cooled_down = worktrees.partition_cooldowns(db, enabled_agents, now)
         if not ready_agents:
             for name, cooldown_until in cooled_down.items():
                 db.log_event(
@@ -1345,7 +847,11 @@ def run_bakeoff(
                 "run 'rika status --clear-cooldown all' or wait for cooldown expiry."
             )
 
-        adapters = _prepare_ready_adapters(cfg, ready_agents)
+        adapters = worktrees.prepare_ready_adapters(
+            cfg,
+            ready_agents,
+            error_cls=BakeoffError,
+        )
 
         run_id = f"{now.strftime('%Y%m%dT%H%M%SZ')}-{secrets.token_hex(3)}"
         db.set_room_state(status="RUNNING", lease_token=lease_token)
@@ -1443,7 +949,14 @@ def run_bakeoff(
         )
         results_by_agent.update(candidate_results)
 
-        _rebuild_manifest(rika_dir, db, cfg, lease_token, include_active_diffs=True)
+        worktrees.rebuild_manifest(
+            rika_dir,
+            db,
+            cfg,
+            lease_token,
+            include_active_diffs=True,
+            error_cls=BakeoffError,
+        )
 
         try:
             db.set_room_state(status="IDLE", lease_token=lease_token)
@@ -1470,166 +983,55 @@ def run_bakeoff(
             pass
 
 
-def _parse_branch_list(output: str) -> tuple[list[str], str | None]:
-    branches: list[str] = []
-    checked_out: str | None = None
-    for raw_line in output.splitlines():
-        if not raw_line.strip():
-            continue
-        prefix = raw_line[:2]
-        if prefix in ("* ", "+ ", "  "):
-            name = raw_line[2:].strip()
-            if prefix == "* ":
-                checked_out = name
-        else:
-            name = raw_line.strip()
-        if name:
-            branches.append(name)
-    return branches, checked_out
+def _inspect_swarm_clean_guard(db: Database) -> bool:
+    """Reject clean while a swarm run is active and return whether to protect swarm logs."""
+    with db.connect() as conn:
+        has_swarm_runs = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'swarm_runs'"
+            ).fetchone()
+            is not None
+        )
+        if not has_swarm_runs:
+            return False
 
-
-def _remove_worktree_entry(
-    repo_root: Path,
-    wt_path: Path,
-    run_id: str,
-    warnings: list[str],
-) -> bool:
-    existed = wt_path.exists() or wt_path.is_symlink()
-    if existed:
-        try:
-            _run_git(repo_root, ["worktree", "remove", "--force", str(wt_path)])
-        except OSError as exc:
-            warnings.append(f"git worktree remove failed for '{wt_path}': {exc}")
-        if wt_path.exists() or wt_path.is_symlink():
-            shutil.rmtree(wt_path, ignore_errors=True)
-
-    run_dir = wt_path.parent
-    if run_id and run_dir.name == run_id and run_dir.is_dir():
-        try:
-            if not any(run_dir.iterdir()):
-                run_dir.rmdir()
-        except OSError:
-            pass
-
-    if existed and (wt_path.exists() or wt_path.is_symlink()):
-        warnings.append(f"Worktree directory remained after cleanup: {wt_path}")
-        return False
-    return existed
-
-
-def _cleanup_rika_branches(
-    repo_root: Path,
-    db_branches: list[str],
-    warnings: list[str],
-) -> int:
-    current_branch: str | None = None
-    git_branches: list[str] = []
-    try:
-        cur_proc = _run_git(repo_root, ["branch", "--show-current"])
-        if cur_proc.returncode == 0:
-            current_branch = cur_proc.stdout.strip() or None
-        list_proc = _run_git(repo_root, ["branch", "--list", "rika/*"])
-        if list_proc.returncode == 0:
-            git_branches, star_branch = _parse_branch_list(list_proc.stdout)
-            if current_branch is None:
-                current_branch = star_branch
-    except OSError as exc:
-        warnings.append(f"Failed to list git branches: {exc}")
-        return 0
-
-    candidates = list(dict.fromkeys([*db_branches, *git_branches]))
-    removed_branches = 0
-    for branch in candidates:
-        if not branch.startswith("rika/"):
-            continue
-        if current_branch is not None and branch == current_branch:
-            warnings.append(
-                f"Skipped deleting currently checked-out branch '{branch}'."
+        active_row = conn.execute(
+            """
+            SELECT 1 FROM swarm_runs
+            WHERE room_id = 'default' AND status IN ('RUNNING', 'PAUSING')
+            LIMIT 1
+            """
+        ).fetchone()
+        if active_row is not None:
+            raise BakeoffError(
+                "Cannot run 'clean' while a swarm run is active (RUNNING/PAUSING); "
+                "pause or cancel the swarm first."
             )
-            continue
-        try:
-            del_proc = _run_git(repo_root, ["branch", "-D", branch])
-        except OSError as exc:
-            warnings.append(f"Failed to delete branch '{branch}': {exc}")
-            continue
-        if del_proc.returncode == 0:
-            removed_branches += 1
-        elif "not found" not in (del_proc.stderr or "").lower():
-            detail = del_proc.stderr.strip() or del_proc.stdout.strip() or f"exit={del_proc.returncode}"
-            warnings.append(f"Failed to delete branch '{branch}': {detail}")
-    return removed_branches
 
-
-def _path_latest_mtime(path: Path) -> float | None:
-    try:
-        latest = path.lstat().st_mtime
-    except OSError:
-        return None
-    if path.is_dir() and not path.is_symlink():
-        for root, dirs, files in os.walk(path, followlinks=False):
-            root_path = Path(root)
-            for name in (*dirs, *files):
-                try:
-                    mtime = (root_path / name).lstat().st_mtime
-                except OSError:
-                    continue
-                if mtime > latest:
-                    latest = mtime
-    return latest
-
-
-def _prune_staging_logs(
-    repo_root: Path,
-    warnings: list[str],
-    *,
-    max_age_sec: float | None = None,
-    now_ts: float | None = None,
-) -> int:
-    pruned = 0
-    cutoff = (
-        (time.time() if now_ts is None else now_ts) - max_age_sec
-        if max_age_sec is not None
-        else None
-    )
-
-    def _is_eligible(target: Path) -> bool:
-        if cutoff is None:
-            return True
-        latest = _path_latest_mtime(target)
-        return latest is not None and latest < cutoff
-
-    staging_root = get_staging_root(repo_root)
-    streams_dir = staging_root / "streams"
-    if streams_dir.is_dir():
-        for item in sorted(streams_dir.glob("*.ndjson")):
-            if (item.is_file() or item.is_symlink()) and _is_eligible(item):
-                try:
-                    item.unlink()
-                    pruned += 1
-                except OSError as exc:
-                    warnings.append(f"Failed to remove stream log '{item}': {exc}")
-
-    if staging_root.is_dir():
-        for entry in sorted(staging_root.iterdir()):
-            if (
-                (
-                    entry.name.startswith("bakeoff_")
-                    or _ROUND_STAGING_DIR_RE.fullmatch(entry.name) is not None
-                )
-                and entry.is_dir()
-                and not entry.is_symlink()
-                and _is_eligible(entry)
-            ):
-                try:
-                    shutil.rmtree(entry, ignore_errors=False)
-                    pruned += 1
-                except OSError:
-                    shutil.rmtree(entry, ignore_errors=True)
-                    if entry.exists():
-                        warnings.append(f"Failed to remove staging directory '{entry}'")
-                    else:
-                        pruned += 1
-    return pruned
+        cols = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(swarm_runs)").fetchall()
+        }
+        if "cleaned_at" in cols:
+            prot_row = conn.execute(
+                """
+                SELECT 1 FROM swarm_runs
+                WHERE room_id = 'default'
+                  AND status IN ('RUNNING', 'PAUSED', 'PAUSING', 'INTERRUPTED')
+                  AND cleaned_at IS NULL
+                LIMIT 1
+                """
+            ).fetchone()
+        else:
+            prot_row = conn.execute(
+                """
+                SELECT 1 FROM swarm_runs
+                WHERE room_id = 'default'
+                  AND status IN ('RUNNING', 'PAUSED', 'PAUSING', 'INTERRUPTED')
+                LIMIT 1
+                """
+            ).fetchone()
+        return prot_row is not None
 
 
 def run_clean(
@@ -1641,7 +1043,8 @@ def run_clean(
     repo_root, rika_dir, db, lease_token = _open_and_lease_room(repo_root, "clean")
 
     try:
-        cfg = _load_config_or_raise(rika_dir)
+        protect_swarm = _inspect_swarm_clean_guard(db)
+        cfg = worktrees.load_config_or_raise(rika_dir, error_cls=BakeoffError)
         warnings: list[str] = []
         removed_worktrees = 0
 
@@ -1653,11 +1056,12 @@ def run_clean(
                 db_branches.append(raw_branch)
             raw_path = str(wt.get("path") or "").strip()
             if raw_path:
-                if _remove_worktree_entry(
+                if worktrees.remove_worktree_entry(
                     repo_root,
                     Path(raw_path),
                     str(wt.get("run_id") or ""),
                     warnings,
+                    run_git_fn=_bakeoff_run_git,
                 ):
                     removed_worktrees += 1
 
@@ -1670,7 +1074,13 @@ def run_clean(
             if non_cleaned:
                 warnings.append(f"git worktree prune failed: {exc}")
 
-        removed_branches = _cleanup_rika_branches(repo_root, db_branches, warnings)
+        removed_branches = worktrees.cleanup_rika_branches(
+            repo_root,
+            db_branches,
+            warnings,
+            exclude_prefixes=("rika/swarm/",),
+            run_git_fn=_bakeoff_run_git,
+        )
 
         for wt in non_cleaned:
             raw_path = str(wt.get("path") or "").strip()
@@ -1680,12 +1090,20 @@ def run_clean(
                     continue
             db.mark_worktree_cleaned(int(wt["id"]), lease_token=lease_token)
 
-        _rebuild_manifest(rika_dir, db, cfg, lease_token, include_active_diffs=True)
+        worktrees.rebuild_manifest(
+            rika_dir,
+            db,
+            cfg,
+            lease_token,
+            include_active_diffs=True,
+            error_cls=BakeoffError,
+        )
 
-        pruned_logs = _prune_staging_logs(
+        pruned_logs = worktrees.prune_staging_logs(
             repo_root,
             warnings,
             max_age_sec=None if clean_all else _STAGING_LOG_EXPIRY_SEC,
+            protect_swarm=protect_swarm,
         )
 
         return CleanSummary(

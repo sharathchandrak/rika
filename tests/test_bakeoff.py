@@ -1823,4 +1823,80 @@ print(json.dumps({"event": "result", "result": {"status": "ERROR", "error": "tim
     ).replace("\r\n", "\n")
 
 
+def test_bakeoff_clean_excludes_swarm_branches_and_staging_and_blocks_running_swarm(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo, _ = _prepare_locked_git_repo(tmp_path, monkeypatch)
+    staging_root = get_staging_root(repo)
+    streams_dir = staging_root / "streams"
+    streams_dir.mkdir(parents=True, exist_ok=True)
+    bake_log = streams_dir / "bakeoff_r1_agy.ndjson"
+    swarm_log = streams_dir / "swarm_sw1_c0_orch_agy.ndjson"
+    swarm_dir = staging_root / "swarm_sw1"
+    swarm_dir.mkdir(parents=True, exist_ok=True)
+    bake_log.write_text('{"text":"bake"}\n', encoding="utf-8")
+    swarm_log.write_text('{"text":"swarm"}\n', encoding="utf-8")
+
+    # Create a bakeoff branch and non-conflicting swarm branches in real git
+    _git(repo, "branch", "rika/20261216T000000Z-bk1/agy")
+    _git(repo, "branch", "rika/swarm/sw1/integration")
+    _git(repo, "branch", "rika/swarm/sw1/t1_a1")
+
+    # Insert swarm_runs row cleanly whether Task 2 full DDL is already present or not
+    db = Database(repo / ".rika" / "state.sqlite")
+    with db.connect() as conn:
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='swarm_runs'"
+        ).fetchone()
+        if exists is None:
+            conn.execute(
+                "CREATE TABLE swarm_runs (id TEXT PRIMARY KEY, room_id TEXT, status TEXT)"
+            )
+            conn.execute(
+                "INSERT INTO swarm_runs (id, room_id, status) VALUES ('sw1', 'default', 'RUNNING')"
+            )
+        else:
+            conn.execute(
+                """
+                INSERT INTO swarm_runs (
+                    id, room_id, goal_md, base_branch, base_commit,
+                    integration_branch, integration_worktree,
+                    orchestrator_agent, verifier_agent, max_total_workers,
+                    status, started_at, updated_at
+                ) VALUES (
+                    'sw1', 'default', 'Goal', 'main', 'abc123',
+                    'rika/swarm/sw1/integration', '/tmp/wt', 'agy', 'codex', 3,
+                    'RUNNING', '2026-12-16T00:00:00Z', '2026-12-16T00:00:00Z'
+                )
+                """
+            )
+
+    from rika.proc import get_process_create_time
+
+    tok_swarm = db.acquire_lease("swarm", os.getpid(), get_process_create_time(os.getpid()), ttl_sec=60)
+    with pytest.raises(BakeoffError, match="(?i)swarm") as exc_live:
+        run_clean(repo, clean_all=True)
+    assert "Cannot run 'clean' while a swarm run is active" in str(exc_live.value)
+
+    # Even without a live lease, defense-in-depth blocks clean while swarm_runs status is RUNNING
+    db.release_lease(tok_swarm)
+    with pytest.raises(BakeoffError, match=r"RUNNING/PAUSING"):
+        run_clean(repo, clean_all=True)
+
+    # Pause run -> run_clean succeeds, removes bakeoff branch/log, keeps rika/swarm/* and swarm staging!
+    with db.connect() as conn:
+        conn.execute("UPDATE swarm_runs SET status = 'PAUSED' WHERE id = 'sw1'")
+
+    res = run_clean(repo, clean_all=True)
+    assert res.removed_branches == 1
+    branches = _git(repo, "branch", "--list", "rika/*")
+    assert "rika/20261216T000000Z-bk1/agy" not in branches
+    assert "rika/swarm/sw1/integration" in branches
+    assert "rika/swarm/sw1/t1_a1" in branches
+    assert not bake_log.exists()
+    assert swarm_log.is_file()
+    assert swarm_dir.is_dir()
+
+
+
 
