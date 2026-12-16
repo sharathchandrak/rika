@@ -111,7 +111,7 @@ def test_worktrees_cleanup_excludes_swarm_branches_and_retries_windows_ebusy(
             return subprocess.CompletedProcess(
                 ["git", *args],
                 0,
-                "  rika/run1/agy\n  rika/swarm/sw1\n  rika/swarm/sw1/t1_a1\n",
+                "  rika/run1/agy\n  rika/swarm/sw1/integration\n  rika/swarm/sw1/t1_a1\n",
                 "",
             )
         if args[:2] == ["branch", "-D"]:
@@ -122,7 +122,7 @@ def test_worktrees_cleanup_excludes_swarm_branches_and_retries_windows_ebusy(
     warnings: list[str] = []
     removed = cleanup_rika_branches(
         tmp_path,
-        ["rika/run1/agy", "rika/swarm/sw1", "rika/swarm/sw1/t1_a1"],
+        ["rika/run1/agy", "rika/swarm/sw1/integration", "rika/swarm/sw1/t1_a1"],
         warnings,
         run_git_fn=_fake_git,
     )
@@ -175,9 +175,9 @@ def test_bakeoff_clean_excludes_swarm_branches_and_staging_and_blocks_running_sw
     bake_log.write_text('{"text":"bake"}\n', encoding="utf-8")
     swarm_log.write_text('{"text":"swarm"}\n', encoding="utf-8")
 
-    # Create a bakeoff branch and a swarm branch in real git
+    # Create a bakeoff branch and non-conflicting swarm branches in real git
     _git(repo, "branch", "rika/20261216T000000Z-bk1/agy")
-    _git(repo, "branch", "rika/swarm/sw1")
+    _git(repo, "branch", "rika/swarm/sw1/integration")
     _git(repo, "branch", "rika/swarm/sw1/t1_a1")
 
     # Insert swarm_runs row cleanly whether Task 2 full DDL is already present or not
@@ -203,7 +203,7 @@ def test_bakeoff_clean_excludes_swarm_branches_and_staging_and_blocks_running_sw
                     status, started_at, updated_at
                 ) VALUES (
                     'sw1', 'default', 'Goal', 'main', 'abc123',
-                    'rika/swarm/sw1', '/tmp/wt', 'agy', 'codex', 3,
+                    'rika/swarm/sw1/integration', '/tmp/wt', 'agy', 'codex', 3,
                     'RUNNING', '2026-12-16T00:00:00Z', '2026-12-16T00:00:00Z'
                 )
                 """
@@ -224,7 +224,7 @@ def test_bakeoff_clean_excludes_swarm_branches_and_staging_and_blocks_running_sw
     assert res.removed_branches == 1
     branches = _git(repo, "branch", "--list", "rika/*")
     assert "rika/20261216T000000Z-bk1/agy" not in branches
-    assert "rika/swarm/sw1" in branches
+    assert "rika/swarm/sw1/integration" in branches
     assert "rika/swarm/sw1/t1_a1" in branches
     assert not bake_log.exists()
     assert swarm_log.is_file()
@@ -567,7 +567,7 @@ def test_swarm_schema_migration_from_v04_and_ro_compatibility(tmp_path: Path) ->
             goal_md="Build calculator",
             base_branch="main",
             base_commit="abc123",
-            integration_branch="rika/swarm/sw1",
+            integration_branch="rika/swarm/sw1/integration",
             integration_worktree=str(tmp_path / "wt_int"),
             orchestrator_agent="agy",
             verifier_agent="codex",
@@ -832,7 +832,7 @@ git add src/rika/swarm_schemas.py src/rika/compiler.py src/rika/prompts.py tests
     - `SwarmCleanSummary(removed_worktrees: int, removed_branches: int, pruned_logs: int, cleaned_runs: int, warnings: list[str])`
   - `render_swarm_board_md(repo_root: Path, run: dict[str, Any], tasks: list[dict[str, Any]], *, max_chars: int = 6000) -> str`
   - `reconcile_swarm_git_recovery(repo_root: Path, cfg: RikaConfig, db: Database, *, lease_token: str | None = None) -> None`:
-    - Uses worktree root `swarm_wt_root = get_worktree_root(repo_root, cfg.bakeoff.worktree_root) / f"swarm_{run_id}"` (`integration_worktree = swarm_wt_root / "integration"`, worker `t<id>_a<att>` checkouts under `swarm_wt_root / f"t{task_id}_a{attempt_no}"`).
+    - Uses worktree root `swarm_wt_root = get_worktree_root(repo_root, cfg.bakeoff.worktree_root) / f"swarm_{run_id}"` (`integration_worktree = swarm_wt_root / "integration"` on branch `rika/swarm/<run_id>/integration`, worker `t<id>_a<att>` checkouts under `swarm_wt_root / f"t{task_id}_a{attempt_no}"` on branch `rika/swarm/<run_id>/t<task_id>_a<attempt_no>`).
     - When latest `swarm_runs` row is `RUNNING | PAUSING | PAUSED | INTERRUPTED`: verifies `integration_worktree` inside `worktree_root`, `not is_link_or_junction`, `(wt / ".git").exists()`, aborts any stale rebase/merge (`rebase --abort`, `merge --abort`), runs `git reset --hard HEAD` + `git clean -fd`, AND scans `swarm_wt_root` for `t*_a*` worktree dirs (plus `INTERRUPTED` `swarm_task_attempts.worktree_path` rows) to remove leftover worker worktrees via `remove_worktree_entry(...)` + `git worktree prune`.
   - `parse_porcelain_z_paths(raw_bytes: bytes) -> list[str]` (handles `XY PATH\0` and `R  NEW\0OLD\0` / `C  NEW\0OLD\0` returning ALL `NEW` and `OLD` paths; filters `.pytest_cache/`, `**/__pycache__/`, `*.pyc`).
   - `validate_and_commit_worker_diff(...)`:
