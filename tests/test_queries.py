@@ -1031,4 +1031,266 @@ def test_collect_room_state_projects_monotonic_total_turns_without_affecting_sum
     assert by_name_drifted["codex"]["total_turns"] == 1
 
 
+def test_read_swarm_state_and_task_diff_containment(tmp_path: Path) -> None:
+    from rika.queries import read_swarm_state, read_swarm_task_diff
+
+    # 1. Unmigrated v0.4 DB (without swarm_* tables) returns empty swarm snapshot without mutating DB
+    v04_repo = tmp_path / "v04_repo"
+    init_blackboard(v04_repo)
+    v04_db_path = v04_repo / ".rika" / "state.sqlite"
+    conn = sqlite3.connect(v04_db_path)
+    try:
+        for tbl in ("swarm_controls", "swarm_task_attempts", "swarm_tasks", "swarm_runs"):
+            conn.execute(f"DROP TABLE IF EXISTS {tbl}")
+        conn.commit()
+    finally:
+        conn.close()
+
+    mtime_v04_before = v04_db_path.stat().st_mtime_ns
+    v04_state = read_swarm_state(v04_repo)
+    assert v04_state == {
+        "run": None,
+        "tasks": [],
+        "controls": [],
+        "attempts": [],
+        "board_md": "",
+    }
+    assert v04_db_path.stat().st_mtime_ns == mtime_v04_before
+
+    conn = sqlite3.connect(v04_db_path)
+    try:
+        has_swarm = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'swarm_runs'"
+        ).fetchone()
+        assert has_swarm is None
+    finally:
+        conn.close()
+
+    # collect_room_state() must still return exact 12 keys
+    room_state = collect_room_state(v04_repo)
+    assert set(room_state) == {
+        "room",
+        "quorum",
+        "lease_active",
+        "brief_md",
+        "decisions_md",
+        "manifest_md",
+        "decisions",
+        "agents",
+        "rounds",
+        "events",
+        "artifacts",
+        "worktrees",
+    }
+
+    # 2. Populated swarm run with decoded task/control fields, SWARM_BOARD.md redaction & symlink guard
+    repo = tmp_path / "swarm_repo"
+    init_blackboard(repo)
+    db_path = repo / ".rika" / "state.sqlite"
+    db = Database(db_path)
+    run_id = "20261216T000000Z-sw1234"
+    diff1_rel = f".rika/artifacts/swarm_{run_id}_t1_a1.diff"
+    diff1_abs = repo / diff1_rel
+    atomic_write_text(
+        diff1_abs,
+        "diff --git a/app.py b/app.py\n+API_KEY=sk-proj-diffsecret999\n+print('ok')\n",
+    )
+
+    with db.lease_session("swarm", os.getpid(), None) as tok:
+        db.create_swarm_run(
+            run_id=run_id,
+            goal_md="Build feature Authorization: Bearer sk-live-goalsecret1234",
+            base_branch="main",
+            base_commit="abc1234",
+            integration_branch=f"rika/swarm/{run_id}/integration",
+            integration_worktree="/tmp/wt/integration",
+            orchestrator_agent="agy",
+            verifier_agent="codex",
+            max_total_workers=3,
+            review_plan=True,
+            lease_token=tok,
+        )
+        tasks = db.upsert_swarm_tasks(
+            run_id,
+            new_tasks=[
+                {
+                    "task_key": "t1-auth",
+                    "title": "Implement auth Bearer sk-live-titlesecret1234",
+                    "description": "Use OPENAI_API_KEY=sk-live-descsecret1234",
+                    "acceptance_criteria": ["pytest passes", "no sk-live-acsecret1234"],
+                    "allowed_paths": ["src/auth.py", "tests/test_auth.py"],
+                    "depends_on": [],
+                    "priority": 10,
+                },
+                {
+                    "task_key": "t2-missing-file",
+                    "title": "Task with missing diff on disk",
+                    "allowed_paths": ["src/missing.py"],
+                    "depends_on": ["t1-auth"],
+                },
+                {
+                    "task_key": "t3-bad-path",
+                    "title": "Task with tampered diff path",
+                    "allowed_paths": ["src/bad.py"],
+                },
+                {
+                    "task_key": "t4-no-diff",
+                    "title": "Task with no diff yet",
+                    "allowed_paths": ["src/nodiff.py"],
+                },
+            ],
+            updates=[],
+            lease_token=tok,
+        )
+        t1_id = int(tasks[0]["id"])
+        t2_id = int(tasks[1]["id"])
+        t3_id = int(tasks[2]["id"])
+        t4_id = int(tasks[3]["id"])
+
+        att1_id = db.create_swarm_attempt(
+            t1_id, run_id, 1, "agy", "abc1234", "/tmp/wt/t1_a1", lease_token=tok
+        )
+        db.finish_swarm_attempt(
+            att1_id,
+            lease_token=tok,
+            outcome="REDO",
+            tier1_status="FAILED",
+            tier1_summary="Failed with Bearer sk-live-tier1secret1234",
+            diff_path=diff1_rel,
+        )
+        # Subsequent RATE_LIMITED attempt with diff_path=None; also clear task.last_diff_path
+        # to prove read_swarm_task_diff falls back to the latest non-null attempt diff_path.
+        att2_id = db.create_swarm_attempt(
+            t1_id, run_id, 2, "codex", "abc1234", "/tmp/wt/t1_a2", lease_token=tok
+        )
+        db.finish_swarm_attempt(
+            att2_id,
+            lease_token=tok,
+            outcome="RATE_LIMITED",
+            tier1_status="SKIPPED",
+            diff_path=None,
+        )
+        db.update_swarm_task(
+            t1_id,
+            status="QUEUED",
+            last_diff_path=None,
+            last_feedback="Retry after OPENAI_API_KEY=sk-live-fbsecret1234",
+            lease_token=tok,
+        )
+        db.update_swarm_task(
+            t2_id,
+            last_diff_path=f".rika/artifacts/swarm_{run_id}_t{t2_id}_a1.diff",
+            lease_token=tok,
+        )
+        db.update_swarm_task(
+            t3_id,
+            last_diff_path="../outside_secret.diff",
+            lease_token=tok,
+        )
+        db.record_applied_swarm_control(
+            run_id,
+            "INJECT",
+            task_id=t1_id,
+            payload={"note": "Bearer sk-live-ctrlsecret1234", "task_key": "t1-auth"},
+            lease_token=tok,
+        )
+
+    atomic_write_text(
+        repo / ".rika" / "SWARM_BOARD.md",
+        "# Swarm Board\n\nToken: Bearer sk-live-boardsecret1234\n",
+    )
+
+    mtime_before = db_path.stat().st_mtime_ns
+    sw_state = read_swarm_state(repo)
+    assert db_path.stat().st_mtime_ns == mtime_before
+    assert set(sw_state) == {"run", "tasks", "controls", "attempts", "board_md"}
+    assert sw_state["run"] is not None
+    assert sw_state["run"]["id"] == run_id
+    assert "sk-live-goalsecret1234" not in sw_state["run"]["goal_md"]
+    assert "sk-live-boardsecret1234" not in sw_state["board_md"]
+    assert "[REDACTED]" in sw_state["board_md"]
+
+    t1_state = next(t for t in sw_state["tasks"] if t["id"] == t1_id)
+    assert t1_state["acceptance_criteria"] == ["pytest passes", "no [REDACTED]"]
+    assert t1_state["allowed_paths"] == ["src/auth.py", "tests/test_auth.py"]
+    assert t1_state["depends_on"] == []
+    assert "sk-live-titlesecret1234" not in t1_state["title"]
+    assert "sk-live-descsecret1234" not in t1_state["description"]
+    assert "sk-live-fbsecret1234" not in (t1_state["last_feedback"] or "")
+
+    assert len(sw_state["controls"]) == 1
+    assert sw_state["controls"][0]["payload"]["task_key"] == "t1-auth"
+    assert "sk-live-ctrlsecret1234" not in sw_state["controls"][0]["payload"]["note"]
+    assert len(sw_state["attempts"]) == 2
+    assert "sk-live-tier1secret1234" not in (sw_state["attempts"][0]["tier1_summary"] or "")
+
+    # 3. read_swarm_task_diff resolves latest valid non-null attempt diff even after RATE_LIMITED
+    diff_res = read_swarm_task_diff(repo, t1_id)
+    assert set(diff_res) == {
+        "task_id",
+        "path",
+        "offset",
+        "total_chars",
+        "returned_chars",
+        "truncated",
+        "next_offset",
+        "content",
+    }
+    assert diff_res["task_id"] == t1_id
+    assert diff_res["path"] == diff1_rel
+    assert "sk-proj-diffsecret999" not in diff_res["content"]
+    assert "[REDACTED]" in diff_res["content"]
+    assert diff_res["returned_chars"] == len(diff_res["content"])
+    assert diff_res["truncated"] is False
+    assert diff_res["next_offset"] is None
+
+    diff_slice = read_swarm_task_diff(repo, t1_id, offset=5, max_chars=6)
+    assert diff_slice["offset"] == 5
+    assert diff_slice["returned_chars"] == 6
+    assert diff_slice["truncated"] is True
+    assert diff_slice["next_offset"] == 11
+
+    # Validation & missing errors -> QueryError / ArtifactNotFoundError / ForbiddenPathError
+    for bad_task_id in (0, -1, True, False, "1"):
+        with pytest.raises(InvalidQueryParamError):
+            read_swarm_task_diff(repo, bad_task_id)  # type: ignore[arg-type]
+
+    with pytest.raises(ArtifactNotFoundError):
+        read_swarm_task_diff(repo, 9999)
+    with pytest.raises(ArtifactNotFoundError):
+        read_swarm_task_diff(repo, t4_id)
+    with pytest.raises(ArtifactNotFoundError):
+        read_swarm_task_diff(repo, t2_id)
+    with pytest.raises(ForbiddenPathError):
+        read_swarm_task_diff(repo, t3_id)
+
+    for bad_rel in (
+        ".rika/artifacts/./swarm_run1_t1_a1.diff",
+        ".rika/artifacts/../secret.diff",
+        ".rika/artifacts/swarm_run..1_t1_a1.diff",
+        "Xrika/artifacts/swarm_run1_t1_a1.diff",
+        ".rika\\artifacts\\swarm_run1_t1_a1.diff",
+    ):
+        with db.lease_session("swarm", os.getpid(), None) as tok:
+            db.update_swarm_task(t3_id, last_diff_path=bad_rel, lease_token=tok)
+        with pytest.raises(ForbiddenPathError):
+            read_swarm_task_diff(repo, t3_id)
+
+    # Symlink containment for SWARM_BOARD.md and swarm diff files under .rika/artifacts/
+    _create_probe_symlinks_or_skip(tmp_path)
+    outside = tmp_path / "outside_leak.txt"
+    outside.write_text("SECRET=leak\n", encoding="utf-8")
+
+    board_path = repo / ".rika" / "SWARM_BOARD.md"
+    board_path.unlink()
+    os.symlink(outside, board_path)
+    with pytest.raises(ForbiddenPathError):
+        read_swarm_state(repo)
+    board_path.unlink()
+    atomic_write_text(board_path, "# Swarm Board\n")
+
+    diff1_abs.unlink()
+    os.symlink(outside, diff1_abs)
+    with pytest.raises(ForbiddenPathError):
+        read_swarm_task_diff(repo, t1_id)
 

@@ -1,10 +1,11 @@
-"""Rika CLI entrypoint (`init`, `doctor`, `status`, `council`, `critique`, `retry`, `lock`, `bakeoff`, `clean`, `ui`, `mcp`, `skill`)."""
+"""Rika CLI entrypoint (`init`, `doctor`, `status`, `council`, `critique`, `retry`, `lock`, `bakeoff`, `clean`, `swarm`, `ui`, `mcp`, `skill`)."""
 
 from __future__ import annotations
 
 import asyncio
 import importlib
 import importlib.resources
+import json
 import os
 import sqlite3
 import subprocess
@@ -22,6 +23,7 @@ if TYPE_CHECKING:
     from rika.config import AgentProfileConfig, RikaConfig
     from rika.lock import LockResult
     from rika.orchestrator import RoundRunSummary
+    from rika.swarm import SwarmCleanSummary, SwarmPromoteResult, SwarmRunSummary
     from rika.ui_server import UiServerHandle
 
 app = typer.Typer(
@@ -29,6 +31,12 @@ app = typer.Typer(
     help="Rika — Deterministic multi-agent orchestration domain.",
     no_args_is_help=True,
 )
+swarm_app = typer.Typer(
+    name="swarm",
+    help="Autonomous multi-agent swarm execution and human controls.",
+    no_args_is_help=True,
+)
+app.add_typer(swarm_app, name="swarm")
 
 _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "queries": ("rika.queries", None),
@@ -58,6 +66,19 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "run_council": ("rika.orchestrator", "run_council"),
     "run_critique": ("rika.orchestrator", "run_critique"),
     "run_retry": ("rika.orchestrator", "run_retry"),
+    "SwarmCleanSummary": ("rika.swarm", "SwarmCleanSummary"),
+    "SwarmError": ("rika.swarm", "SwarmError"),
+    "SwarmPromoteResult": ("rika.swarm", "SwarmPromoteResult"),
+    "SwarmRunSummary": ("rika.swarm", "SwarmRunSummary"),
+    "cancel_swarm": ("rika.swarm", "cancel_swarm"),
+    "clean_swarm": ("rika.swarm", "clean_swarm"),
+    "edit_swarm_task": ("rika.swarm", "edit_swarm_task"),
+    "inject_swarm_task": ("rika.swarm", "inject_swarm_task"),
+    "override_swarm_task": ("rika.swarm", "override_swarm_task"),
+    "pause_swarm": ("rika.swarm", "pause_swarm"),
+    "promote_swarm": ("rika.swarm", "promote_swarm"),
+    "resume_swarm": ("rika.swarm", "resume_swarm"),
+    "start_swarm": ("rika.swarm", "start_swarm"),
     "get_process_create_time": ("rika.proc", "get_process_create_time"),
     "reap_process_tree": ("rika.proc", "reap_process_tree"),
     "UiServerError": ("rika.ui_server", "UiServerError"),
@@ -69,6 +90,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
 _HANDLED_ERROR_SPECS: tuple[tuple[str, str, bool], ...] = (
     ("rika.orchestrator", "OrchestrationError", True),
     ("rika.bakeoff", "BakeoffError", True),
+    ("rika.swarm", "SwarmError", True),
     ("rika.ui_server", "UiServerError", False),
     ("rika.cleanliness", "CleanlinessError", False),
     ("rika.lock", "LockError", False),
@@ -413,6 +435,7 @@ def status(
 
     try:
         summary = queries_mod.read_room_summary(repo_root)
+        swarm_state = queries_mod.read_swarm_state(repo_root)
     except (
         query_error_cls,
         ValueError,
@@ -441,6 +464,18 @@ def status(
             f"Latest round: r{latest_round['round_no']} attempt={latest_round['attempt_no']} "
             f"mode={latest_round['mode']} status={latest_round['status']} "
             f"succeeded={latest_round['succeeded_count']}/{latest_round['quorum_required']}"
+        )
+
+    swarm_run = swarm_state.get("run")
+    if swarm_run is not None:
+        swarm_tasks = swarm_state.get("tasks") or []
+        finished_count = sum(
+            1 for task in swarm_tasks if task.get("status") == "FINISHED"
+        )
+        typer.echo(
+            f"Swarm: run_id={swarm_run['id']} status={swarm_run['status']} "
+            f"cycle={swarm_run['cycle_count']} tasks={finished_count}/{len(swarm_tasks)} "
+            f"branch={swarm_run['integration_branch']}"
         )
 
     if not non_cleaned_worktrees:
@@ -589,6 +624,82 @@ def _echo_clean_summary(summary: CleanSummary) -> None:
         f"Cleaned: removed_worktrees={summary.removed_worktrees} "
         f"removed_branches={summary.removed_branches} "
         f"pruned_logs={summary.pruned_logs}"
+    )
+    if summary.warnings:
+        typer.echo("  warnings:")
+        for warning in summary.warnings:
+            typer.echo(f"    - {warning}")
+
+
+def _echo_swarm_run_summary(summary: SwarmRunSummary) -> None:
+    typer.echo(
+        f"Swarm: run_id={summary.run_id} status={summary.status} "
+        f"cycle={summary.cycle_count} finished={summary.finished_tasks}/{summary.total_tasks} "
+        f"unfinished={summary.unfinished_tasks}"
+    )
+    typer.echo(
+        f"  base_branch={summary.base_branch or '(detached)'} "
+        f"integration_branch={summary.integration_branch}"
+    )
+    if summary.stop_reason:
+        typer.echo(f"  stop_reason={summary.stop_reason}")
+
+
+def _echo_swarm_status(state: dict[str, Any]) -> None:
+    run = state.get("run")
+    if run is None:
+        typer.echo("Swarm: none")
+        return
+
+    tasks = state.get("tasks") or []
+    controls = state.get("controls") or []
+    finished_count = sum(1 for task in tasks if task.get("status") == "FINISHED")
+    typer.echo(
+        f"Swarm: run_id={run['id']} status={run['status']} "
+        f"cycle={run['cycle_count']} no_progress={run['no_progress_count']} "
+        f"llm_turns={run['total_llm_turns']} tasks={finished_count}/{len(tasks)}"
+    )
+    typer.echo(
+        f"  base_branch={run.get('base_branch') or '(detached)'} "
+        f"integration_branch={run.get('integration_branch') or ''} "
+        f"orchestrator={run.get('orchestrator_agent')} "
+        f"verifier={run.get('verifier_agent')} "
+        f"max_workers={run.get('max_total_workers')} "
+        f"review_plan={bool(run.get('review_plan'))}"
+    )
+    if run.get("stop_reason"):
+        typer.echo(f"  stop_reason={run['stop_reason']}")
+    if run.get("promoted_at"):
+        typer.echo(f"  promoted_at={run['promoted_at']}")
+    if run.get("cleaned_at"):
+        typer.echo(f"  cleaned_at={run['cleaned_at']}")
+
+    pending_controls = [c for c in controls if c.get("status") == "PENDING"]
+    if pending_controls:
+        typer.echo(f"  pending_controls={len(pending_controls)}")
+
+    if not tasks:
+        typer.echo("Tasks: none")
+        return
+
+    typer.echo("Tasks:")
+    for task in tasks:
+        worker = task.get("assigned_agent") or "-"
+        verifier = task.get("verifier_agent") or "-"
+        diff_part = f" diff={task['last_diff_path']}" if task.get("last_diff_path") else ""
+        typer.echo(
+            f"  #{task['id']} {task['task_key']} [{task['status']}] "
+            f"(p={task['priority']}) {task['title']} "
+            f"worker={worker} verifier={verifier} retries={task['retry_count']}{diff_part}"
+        )
+
+
+def _echo_swarm_clean_summary(summary: SwarmCleanSummary) -> None:
+    typer.echo(
+        f"Swarm cleaned: removed_worktrees={summary.removed_worktrees} "
+        f"removed_branches={summary.removed_branches} "
+        f"pruned_logs={summary.pruned_logs} "
+        f"cleaned_runs={summary.cleaned_runs}"
     )
     if summary.warnings:
         typer.echo("  warnings:")
@@ -747,6 +858,321 @@ def clean(
     _reject_if_nested("clean")
     summary = _run_cli_action(lambda: _lazy("run_clean")(Path.cwd(), clean_all=all_items))
     _echo_clean_summary(summary)
+
+
+@swarm_app.command("start")
+def swarm_start(
+    goal: Annotated[
+        str | None,
+        typer.Argument(
+            help="Goal prompt for the swarm run (or omit to read .rika/BRIEF.md).",
+        ),
+    ] = None,
+    from_brief: Annotated[
+        bool,
+        typer.Option(
+            "--from-brief",
+            help="Read the swarm goal explicitly from .rika/BRIEF.md.",
+        ),
+    ] = False,
+    orchestrator: Annotated[
+        str | None,
+        typer.Option(
+            "--orchestrator",
+            help="Override configured orchestrator agent name.",
+        ),
+    ] = None,
+    verifier: Annotated[
+        str | None,
+        typer.Option(
+            "--verifier",
+            help="Override configured default verifier agent name.",
+        ),
+    ] = None,
+    max_workers: Annotated[
+        int | None,
+        typer.Option(
+            "--max-workers",
+            min=1,
+            help="Override maximum concurrent worker slots.",
+        ),
+    ] = None,
+    review_plan: Annotated[
+        bool,
+        typer.Option(
+            "--review-plan",
+            help="Pause after initial orchestrator planning for human review.",
+        ),
+    ] = False,
+    allow_dirty: Annotated[
+        bool,
+        typer.Option(
+            "--allow-dirty",
+            help="Allow starting from a dirty working tree (snapshots HEAD only).",
+        ),
+    ] = False,
+) -> None:
+    """Start a new autonomous multi-agent swarm run."""
+    _reject_if_nested("swarm start")
+    if goal is not None and from_brief:
+        typer.echo(
+            "Error: Cannot pass both positional 'goal' and '--from-brief'.",
+            err=True,
+        )
+        raise typer.Exit(code=2)
+    summary = _run_cli_action(
+        lambda: _lazy("start_swarm")(
+            Path.cwd(),
+            goal,
+            from_brief=from_brief,
+            orchestrator_agent=orchestrator,
+            verifier_agent=verifier,
+            max_workers=max_workers,
+            review_plan=review_plan,
+            allow_dirty=allow_dirty,
+        )
+    )
+    _echo_swarm_run_summary(summary)
+
+
+@swarm_app.command("status")
+def swarm_status(
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Emit machine-readable swarm state JSON.",
+        ),
+    ] = False,
+) -> None:
+    """Inspect latest swarm run, tasks, controls, and board (read-only)."""
+    _reject_if_nested("swarm status")
+    queries_mod = _lazy("queries")
+    query_error_cls = queries_mod.QueryError
+    try:
+        state = queries_mod.read_swarm_state(Path.cwd())
+    except (
+        query_error_cls,
+        ValueError,
+        tomllib.TOMLDecodeError,
+        sqlite3.Error,
+        OSError,
+        KeyError,
+    ) as exc:
+        typer.echo(f"Domain state error: {exc}", err=True)
+        raise typer.Exit(code=1) from exc
+
+    if json_output:
+        typer.echo(json.dumps(state, indent=2))
+        return
+    _echo_swarm_status(state)
+
+
+@swarm_app.command("pause")
+def swarm_pause(
+    immediate: Annotated[
+        bool,
+        typer.Option(
+            "--immediate",
+            help="Cancel active workers immediately instead of draining current batch.",
+        ),
+    ] = False,
+) -> None:
+    """Pause a running swarm gracefully or immediately."""
+    _reject_if_nested("swarm pause")
+    result = _run_cli_action(
+        lambda: _lazy("pause_swarm")(Path.cwd(), immediate=immediate)
+    )
+    typer.echo(
+        f"Swarm pause: run_id={result['run_id']} status={result['status']} "
+        f"queued={result['queued']} control_id={result.get('control_id')}"
+    )
+
+
+@swarm_app.command("resume")
+def swarm_resume() -> None:
+    """Resume a paused, pausing, or interrupted swarm run."""
+    _reject_if_nested("swarm resume")
+    summary = _run_cli_action(lambda: _lazy("resume_swarm")(Path.cwd()))
+    _echo_swarm_run_summary(summary)
+
+
+@swarm_app.command("cancel")
+def swarm_cancel() -> None:
+    """Cancel the active or paused swarm run while keeping merged work."""
+    _reject_if_nested("swarm cancel")
+    result = _run_cli_action(lambda: _lazy("cancel_swarm")(Path.cwd()))
+    typer.echo(
+        f"Swarm cancel: run_id={result['run_id']} status={result['status']} "
+        f"queued={result['queued']} control_id={result.get('control_id')}"
+    )
+
+
+@swarm_app.command("inject")
+def swarm_inject(
+    title: Annotated[
+        str,
+        typer.Option("--title", help="Task title (required)."),
+    ],
+    description: Annotated[
+        str,
+        typer.Option("--description", help="Detailed task description."),
+    ] = "",
+    task_key: Annotated[
+        str | None,
+        typer.Option("--task-key", help="Optional unique task key slug."),
+    ] = None,
+    allowed_paths: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--allowed-paths",
+            help="Allowed relative path prefix (repeatable; defaults to '*').",
+        ),
+    ] = None,
+    depends_on: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--depends-on",
+            help="Upstream dependency task key (repeatable).",
+        ),
+    ] = None,
+    acceptance: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--acceptance",
+            help="Acceptance criterion (repeatable).",
+        ),
+    ] = None,
+    preferred_agent: Annotated[
+        str | None,
+        typer.Option("--preferred-agent", help="Preferred worker agent name."),
+    ] = None,
+    priority: Annotated[
+        int,
+        typer.Option("--priority", help="Task scheduling priority (lower runs first)."),
+    ] = 100,
+) -> None:
+    """Inject a new task into the active or paused swarm run."""
+    _reject_if_nested("swarm inject")
+    result = _run_cli_action(
+        lambda: _lazy("inject_swarm_task")(
+            Path.cwd(),
+            title=title,
+            description=description,
+            allowed_paths=allowed_paths,
+            depends_on=depends_on,
+            acceptance_criteria=acceptance,
+            preferred_agent=preferred_agent,
+            priority=priority,
+            task_key=task_key,
+        )
+    )
+    task_info = result.get("task")
+    task_part = (
+        f" task_id={task_info['id']} task_key={task_info['task_key']}"
+        if isinstance(task_info, dict)
+        else ""
+    )
+    typer.echo(
+        f"Swarm inject: run_id={result['run_id']} status={result['status']} "
+        f"queued={result['queued']} control_id={result.get('control_id')}{task_part}"
+    )
+
+
+@swarm_app.command("override")
+def swarm_override(
+    task_id: Annotated[
+        int,
+        typer.Argument(min=1, help="Numeric swarm task ID."),
+    ],
+    to: Annotated[
+        str,
+        typer.Option(
+            "--to",
+            help="Target task status (QUEUED, INVALID, CANCELLED, UNFINISHED, or FINISHED).",
+        ),
+    ],
+    reason: Annotated[
+        str | None,
+        typer.Option("--reason", help="Optional human override reason."),
+    ] = None,
+    approve_external: Annotated[
+        bool,
+        typer.Option(
+            "--approve-external",
+            help="Confirm external verification when overriding to FINISHED.",
+        ),
+    ] = False,
+) -> None:
+    """Manually override a non-active, non-FINISHED swarm task's status."""
+    _reject_if_nested("swarm override")
+    result = _run_cli_action(
+        lambda: _lazy("override_swarm_task")(
+            Path.cwd(),
+            task_id,
+            to_status=to,
+            reason=reason,
+            approve_external=approve_external,
+        )
+    )
+    task_info = result.get("task")
+    task_part = (
+        f" task_id={task_info['id']} task_status={task_info['status']}"
+        if isinstance(task_info, dict)
+        else f" task_id={task_id}"
+    )
+    typer.echo(
+        f"Swarm override: run_id={result['run_id']} status={result['status']} "
+        f"queued={result['queued']} control_id={result.get('control_id')}{task_part}"
+    )
+
+
+@swarm_app.command("promote")
+def swarm_promote(
+    branch: Annotated[
+        str | None,
+        typer.Option(
+            "--branch",
+            help="Target branch to merge into (defaults to run base_branch).",
+        ),
+    ] = None,
+    merge: Annotated[
+        bool,
+        typer.Option(
+            "--merge",
+            help="Create a merge commit when fast-forward merge is not possible.",
+        ),
+    ] = False,
+    allow_partial: Annotated[
+        bool,
+        typer.Option(
+            "--allow-partial",
+            help="Allow promoting finished tasks from a non-COMPLETED run.",
+        ),
+    ] = False,
+) -> None:
+    """Validate Tier 1 checks and merge swarm integration branch into target branch."""
+    _reject_if_nested("swarm promote")
+    result = _run_cli_action(
+        lambda: _lazy("promote_swarm")(
+            Path.cwd(),
+            target_branch=branch,
+            merge=merge,
+            allow_partial=allow_partial,
+        )
+    )
+    typer.echo(
+        f"Swarm promoted: run_id={result.run_id} target_branch={result.target_branch} "
+        f"strategy={result.strategy} merged_commit={result.merged_commit[:12]}"
+    )
+
+
+@swarm_app.command("clean")
+def swarm_clean() -> None:
+    """Remove swarm worktrees, rika/swarm/* branches, and swarm staging logs."""
+    _reject_if_nested("swarm clean")
+    summary = _run_cli_action(lambda: _lazy("clean_swarm")(Path.cwd()))
+    _echo_swarm_clean_summary(summary)
 
 
 @app.command()

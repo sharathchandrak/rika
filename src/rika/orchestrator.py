@@ -1468,9 +1468,23 @@ def _run_orchestrated_round(
             ttl_sec=_LEASE_TTL_SEC,
         )
     except LeaseError as exc:
+        with db.connect() as conn:
+            lease_row = conn.execute(
+                "SELECT command FROM leases WHERE room_id = 'default'"
+            ).fetchone()
+        if lease_row is not None and lease_row["command"] == "swarm":
+            raise OrchestrationError(
+                f"Cannot run '{command_name}' while a swarm run is active "
+                "(RUNNING/PAUSING); pause or cancel the swarm first."
+            ) from exc
         raise OrchestrationError(f"Could not acquire domain lease: {exc}") from exc
 
     try:
+        queries.check_swarm_phase_compatibility(
+            db,
+            command=command_name,
+            error_cls=OrchestrationError,
+        )
         try:
             cfg = load_config(rika_dir)
         except (FileNotFoundError, OSError, ValueError, tomllib.TOMLDecodeError) as exc:

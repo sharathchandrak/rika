@@ -31,6 +31,47 @@ DEFAULT_SLICE_CHARS = 50_000
 MAX_SLICE_CHARS = 100_000
 
 _ARTIFACT_FILE_RE = re.compile(r"^r(\d+)_([A-Za-z0-9_-]+)\.md$")
+_SWARM_DIFF_PATH_RE = re.compile(
+    r"^\.rika/artifacts/swarm_[A-Za-z0-9_-]+_t[0-9]+_a[0-9]+\.diff$"
+)
+_SWARM_UNREDACTED_KEYS: frozenset[str] = frozenset(
+    {
+        "id",
+        "room_id",
+        "run_id",
+        "task_id",
+        "task_key",
+        "base_branch",
+        "base_commit",
+        "integration_branch",
+        "integration_worktree",
+        "worktree_path",
+        "start_commit",
+        "merged_commit",
+        "last_diff_path",
+        "diff_path",
+        "allowed_paths",
+        "allowed_paths_json",
+        "depends_on",
+        "depends_on_json",
+        "status",
+        "outcome",
+        "command",
+        "tier1_status",
+        "tier2_verdict",
+        "orchestrator_agent",
+        "verifier_agent",
+        "preferred_agent",
+        "assigned_agent",
+        "created_at",
+        "updated_at",
+        "started_at",
+        "finished_at",
+        "applied_at",
+        "promoted_at",
+        "cleaned_at",
+    }
+)
 _UNINIT_MSG = "Rika domain is not initialized (missing .rika/state.sqlite). Run 'rika init' first."
 
 
@@ -802,6 +843,190 @@ def read_worktree_diff(
     }
 
 
+def _redact_swarm_value(value: Any, *, key: str | None = None) -> Any:
+    if key is not None and key in _SWARM_UNREDACTED_KEYS:
+        return value
+    if isinstance(value, str):
+        return redact_secrets(value)
+    if isinstance(value, list):
+        return [_redact_swarm_value(item) for item in value]
+    if isinstance(value, dict):
+        return {k: _redact_swarm_value(v, key=str(k)) for k, v in value.items()}
+    return value
+
+
+def read_swarm_state(repo_root: Path) -> dict[str, Any]:
+    """Read the latest swarm run, tasks, controls, attempts, and board in one snapshot."""
+    _, rika_dir, real_rika, db_path = _prepare_db_access(repo_root)
+    board_md = read_contained_text(
+        rika_dir / "SWARM_BOARD.md",
+        real_rika,
+        missing_is_ok=True,
+        redact=True,
+    )
+
+    with ReadOnlyDatabase(db_path).snapshot() as ro_db:
+        run = ro_db.get_latest_swarm_run()
+        if run is None:
+            tasks: list[dict[str, Any]] = []
+            controls: list[dict[str, Any]] = []
+            attempts: list[dict[str, Any]] = []
+        else:
+            run_id = str(run["id"])
+            tasks = ro_db.list_swarm_tasks(run_id)
+            controls = ro_db.list_swarm_controls(run_id)
+            attempts = ro_db.list_swarm_task_attempts(run_id)
+
+    return {
+        "run": _redact_swarm_value(run) if run is not None else None,
+        "tasks": [_redact_swarm_value(task) for task in tasks],
+        "controls": [_redact_swarm_value(ctrl) for ctrl in controls],
+        "attempts": [_redact_swarm_value(att) for att in attempts],
+        "board_md": board_md,
+    }
+
+
+def read_swarm_task_diff(
+    repo_root: Path,
+    task_id: int,
+    *,
+    offset: int = 0,
+    max_chars: int | None = DEFAULT_SLICE_CHARS,
+) -> dict[str, Any]:
+    """Read a redacted, symlink-contained `.diff` slice for a swarm task."""
+    task_id = _validate_positive_int(task_id, "task_id")
+    offset, max_chars = _validate_slice_params(offset, max_chars)
+
+    _, rika_dir, real_rika, db_path = _prepare_db_access(repo_root)
+    artifacts_info = _assert_contained_artifacts_dir(rika_dir, real_rika)
+
+    with ReadOnlyDatabase(db_path).snapshot() as ro_db:
+        task = ro_db.get_swarm_task(task_id)
+        if task is None:
+            raise ArtifactNotFoundError(f"Swarm task {task_id} not found.")
+        raw_diff_path = task.get("last_diff_path")
+        if not isinstance(raw_diff_path, str) or not raw_diff_path.strip():
+            attempts = ro_db.list_swarm_task_attempts(
+                str(task["run_id"]), task_id=task_id
+            )
+            raw_diff_path = None
+            for att in reversed(attempts):
+                cand = att.get("diff_path")
+                if isinstance(cand, str) and cand.strip():
+                    raw_diff_path = cand
+                    break
+
+    if not isinstance(raw_diff_path, str) or not raw_diff_path.strip():
+        raise ArtifactNotFoundError(
+            f"Swarm task diff not found for task_id={task_id}."
+        )
+
+    if (
+        "\\" in raw_diff_path
+        or ".." in raw_diff_path
+        or _SWARM_DIFF_PATH_RE.fullmatch(raw_diff_path) is None
+    ):
+        raise ForbiddenPathError(f"Unsafe swarm diff path: {raw_diff_path!r}")
+
+    if artifacts_info is None:
+        raise ArtifactNotFoundError(f"Swarm task diff not found: {raw_diff_path}")
+
+    artifacts_dir, real_artifacts = artifacts_info
+    filename = raw_diff_path.rsplit("/", 1)[-1]
+    text = read_contained_text(
+        artifacts_dir / filename,
+        real_artifacts,
+        missing_is_ok=False,
+        max_bytes=MAX_READ_BYTES,
+        redact=True,
+    )
+    sliced, total_chars, truncated, next_offset = _slice_text(
+        text, offset=offset, max_chars=max_chars
+    )
+    return {
+        "task_id": task_id,
+        "path": raw_diff_path,
+        "offset": offset,
+        "total_chars": total_chars,
+        "returned_chars": len(sliced),
+        "truncated": truncated,
+        "next_offset": next_offset,
+        "content": sliced,
+    }
+
+
+def check_swarm_phase_compatibility(
+    db: Any,
+    *,
+    command: str,
+    error_cls: type[Exception] = QueryError,
+    room_id: str = "default",
+) -> None:
+    """Block incompatible room commands when an active or unfinished swarm run exists."""
+    with db.connect() as conn:
+        has_swarm_runs = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'swarm_runs'"
+            ).fetchone()
+            is not None
+        )
+        if not has_swarm_runs:
+            return
+
+        active_row = conn.execute(
+            """
+            SELECT id, status FROM swarm_runs
+            WHERE room_id = ? AND status IN ('RUNNING', 'PAUSING')
+            ORDER BY rowid DESC
+            LIMIT 1
+            """,
+            (room_id,),
+        ).fetchone()
+        if active_row is not None and command in ("council", "critique", "retry", "bakeoff"):
+            raise error_cls(
+                f"Cannot run '{command}' while swarm run '{active_row['id']}' is "
+                f"{active_row['status']}; pause or cancel the swarm first."
+            )
+
+        if command not in ("council", "critique"):
+            return
+
+        cols = {
+            str(row["name"])
+            for row in conn.execute("PRAGMA table_info(swarm_runs)").fetchall()
+        }
+        if "cleaned_at" in cols and "promoted_at" in cols:
+            unfinished_row = conn.execute(
+                """
+                SELECT id, status FROM swarm_runs
+                WHERE room_id = ?
+                  AND status IN ('PAUSED', 'INTERRUPTED')
+                  AND cleaned_at IS NULL
+                  AND promoted_at IS NULL
+                ORDER BY rowid DESC
+                LIMIT 1
+                """,
+                (room_id,),
+            ).fetchone()
+        else:
+            unfinished_row = conn.execute(
+                """
+                SELECT id, status FROM swarm_runs
+                WHERE room_id = ?
+                  AND status IN ('PAUSED', 'INTERRUPTED')
+                ORDER BY rowid DESC
+                LIMIT 1
+                """,
+                (room_id,),
+            ).fetchone()
+        if unfinished_row is not None:
+            raise error_cls(
+                f"Cannot run '{command}' while unfinished swarm run "
+                f"'{unfinished_row['id']}' ({unfinished_row['status']}) exists; "
+                "run 'rika swarm resume', 'promote', or 'clean' first."
+            )
+
+
 __all__ = [
     "AGENT_NAME_RE",
     "ArtifactNotFoundError",
@@ -816,6 +1041,7 @@ __all__ = [
     "SAFE_ID_RE",
     "assert_contained_regular_file",
     "assert_contained_rika_dir",
+    "check_swarm_phase_compatibility",
     "collect_room_state",
     "load_optional_config",
     "prepare_domain_config",
@@ -824,6 +1050,8 @@ __all__ = [
     "read_registered_artifact",
     "read_room_summary",
     "read_round_delta",
+    "read_swarm_state",
+    "read_swarm_task_diff",
     "read_worktree_diff",
     "resolve_repo_root",
     "resolve_worktree_diff_path",

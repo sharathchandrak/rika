@@ -9,6 +9,7 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+from typing import Any
 
 import pytest
 from typer.testing import CliRunner
@@ -733,7 +734,8 @@ def test_python_m_rika_and_cli_lazy_imports() -> None:
                 "'starlette','uvicorn','anyio',"
                 "'rika.adapters','rika.bakeoff','rika.blackboard',"
                 "'rika.cleanliness','rika.lock','rika.orchestrator',"
-                "'rika.proc','rika.ui_server','rika.queries','rika.mcp_server'"
+                "'rika.proc','rika.ui_server','rika.queries','rika.mcp_server',"
+                "'rika.swarm','rika.worktrees','rika.swarm_schemas'"
                 "} & set(sys.modules); "
                 "print(','.join(sorted(eager)))"
             ),
@@ -929,4 +931,377 @@ def test_status_renders_domain_heading_model_and_effort(
     res_match = runner.invoke(app, ["status"])
     assert res_match.exit_code == 0, res_match.output
     assert "  agy: READY turns=0 model=gemini-4-carbon-low effort=low\n" in res_match.output
+
+
+def test_swarm_cli_subcommands_help_nested_guard_and_dispatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import rika.cli as rika_cli
+    from rika.swarm import SwarmCleanSummary, SwarmError, SwarmPromoteResult, SwarmRunSummary
+
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+
+    root_help = _strip_ansi(runner.invoke(app, ["--help"]).output)
+    assert "swarm" in root_help
+
+    swarm_help_res = runner.invoke(app, ["swarm", "--help"])
+    assert swarm_help_res.exit_code == 0, swarm_help_res.output
+    swarm_help = _strip_ansi(swarm_help_res.output)
+    for subcmd in (
+        "start",
+        "status",
+        "pause",
+        "resume",
+        "cancel",
+        "inject",
+        "override",
+        "promote",
+        "clean",
+    ):
+        assert subcmd in swarm_help
+
+    start_help = _strip_ansi(runner.invoke(app, ["swarm", "start", "--help"]).output)
+    for flag in (
+        "--from-brief",
+        "--orchestrator",
+        "--verifier",
+        "--max-workers",
+        "--review-plan",
+        "--allow-dirty",
+    ):
+        assert flag in start_help
+    assert "--no-review-plan" not in start_help
+    assert "--no-allow-dirty" not in start_help
+    assert "--no-from-brief" not in start_help
+
+    inject_help = _strip_ansi(runner.invoke(app, ["swarm", "inject", "--help"]).output)
+    for flag in (
+        "--title",
+        "--description",
+        "--task-key",
+        "--allowed-paths",
+        "--depends-on",
+        "--acceptance",
+        "--preferred-agent",
+        "--priority",
+    ):
+        assert flag in inject_help
+
+    # RIKA_NESTED=1 must exit with code 2 on ALL 9 swarm subcommands (including status)
+    with monkeypatch.context() as mp:
+        mp.setenv("RIKA_NESTED", "1")
+        for args in (
+            ["swarm", "start", "goal"],
+            ["swarm", "status"],
+            ["swarm", "pause"],
+            ["swarm", "resume"],
+            ["swarm", "cancel"],
+            ["swarm", "inject", "--title", "t"],
+            ["swarm", "override", "1", "--to", "QUEUED"],
+            ["swarm", "promote"],
+            ["swarm", "clean"],
+        ):
+            nested_res = runner.invoke(app, args)
+            assert nested_res.exit_code == 2, (
+                f"Expected exit 2 for {args}, got {nested_res.exit_code}: {nested_res.output}"
+            )
+            assert "RIKA_NESTED" in nested_res.output
+
+    # Mutually exclusive goal and --from-brief rejected cleanly
+    assert runner.invoke(app, ["init"]).exit_code == 0
+    mutex_res = runner.invoke(app, ["swarm", "start", "Some goal", "--from-brief"])
+    assert mutex_res.exit_code != 0
+    assert "from-brief" in mutex_res.output.lower()
+
+    # Empty swarm status before any run + no Swarm: line in rika status
+    base_status = runner.invoke(app, ["status"])
+    assert base_status.exit_code == 0, base_status.output
+    assert "Swarm:" not in base_status.output
+
+    empty_swarm_status = runner.invoke(app, ["swarm", "status", "--json"])
+    assert empty_swarm_status.exit_code == 0, empty_swarm_status.output
+    assert json.loads(empty_swarm_status.output)["run"] is None
+
+    # Populate a swarm run to verify `rika status` Swarm: summary line + `rika swarm status --json`
+    db = Database(tmp_path / ".rika" / "state.sqlite")
+    run_id = "20261216T000000Z-cli1"
+    with db.lease_session("swarm", os.getpid(), None) as tok:
+        db.create_swarm_run(
+            run_id=run_id,
+            goal_md="Swarm CLI status test",
+            base_branch="main",
+            base_commit="abc123",
+            integration_branch=f"rika/swarm/{run_id}/integration",
+            integration_worktree="/tmp/wt/int",
+            orchestrator_agent="agy",
+            verifier_agent="codex",
+            max_total_workers=3,
+            review_plan=False,
+            lease_token=tok,
+        )
+        tasks = db.upsert_swarm_tasks(
+            run_id,
+            new_tasks=[
+                {
+                    "task_key": "t1",
+                    "title": "First task",
+                    "acceptance_criteria": ["unit tests pass"],
+                    "allowed_paths": ["src/a.py"],
+                    "depends_on": [],
+                }
+            ],
+            updates=[],
+            lease_token=tok,
+        )
+        db.update_swarm_task(int(tasks[0]["id"]), status="FINISHED", lease_token=tok)
+        db.update_swarm_run(run_id, status="COMPLETED", cycle_count=1, lease_token=tok)
+
+    status_with_swarm = runner.invoke(app, ["status"])
+    assert status_with_swarm.exit_code == 0, status_with_swarm.output
+    assert f"Swarm: run_id={run_id} status=COMPLETED" in status_with_swarm.output
+
+    swarm_status_json = runner.invoke(app, ["swarm", "status", "--json"])
+    assert swarm_status_json.exit_code == 0, swarm_status_json.output
+    parsed_state = json.loads(swarm_status_json.output)
+    assert parsed_state["run"]["id"] == run_id
+    assert parsed_state["tasks"][0]["allowed_paths"] == ["src/a.py"]
+    assert parsed_state["tasks"][0]["acceptance_criteria"] == ["unit tests pass"]
+
+    swarm_status_human = runner.invoke(app, ["swarm", "status"])
+    assert swarm_status_human.exit_code == 0, swarm_status_human.output
+    assert run_id in swarm_status_human.output
+    assert "t1" in swarm_status_human.output
+
+    # Mocked dispatch verification for mutating swarm subcommands
+    recorded: list[tuple[str, tuple[Any, ...], dict[str, Any]]] = []
+
+    def _mock_start(repo_root: Path, goal: str | None = None, **kwargs: Any) -> SwarmRunSummary:
+        recorded.append(("start", (repo_root, goal), kwargs))
+        return SwarmRunSummary(
+            run_id="r-mock",
+            status="COMPLETED",
+            base_branch="main",
+            integration_branch="rika/swarm/r-mock/integration",
+            cycle_count=1,
+            total_tasks=2,
+            finished_tasks=2,
+            unfinished_tasks=0,
+            stop_reason=None,
+        )
+
+    def _mock_pause(repo_root: Path, *, immediate: bool = False) -> dict[str, Any]:
+        recorded.append(("pause", (repo_root,), {"immediate": immediate}))
+        return {"run_id": "r-mock", "status": "PAUSING", "queued": True, "control_id": 7}
+
+    def _mock_resume(repo_root: Path) -> SwarmRunSummary:
+        recorded.append(("resume", (repo_root,), {}))
+        return SwarmRunSummary(
+            run_id="r-mock",
+            status="COMPLETED",
+            base_branch="main",
+            integration_branch="rika/swarm/r-mock/integration",
+            cycle_count=2,
+            total_tasks=2,
+            finished_tasks=2,
+            unfinished_tasks=0,
+            stop_reason=None,
+        )
+
+    def _mock_cancel(repo_root: Path) -> dict[str, Any]:
+        recorded.append(("cancel", (repo_root,), {}))
+        return {"run_id": "r-mock", "status": "CANCELLED", "queued": False, "control_id": 8}
+
+    def _mock_inject(repo_root: Path, **kwargs: Any) -> dict[str, Any]:
+        recorded.append(("inject", (repo_root,), kwargs))
+        return {
+            "run_id": "r-mock",
+            "status": "APPLIED",
+            "queued": False,
+            "control_id": 9,
+            "task": {"id": 42, "task_key": kwargs.get("task_key") or "inj-1"},
+        }
+
+    def _mock_override(repo_root: Path, task_id: int, **kwargs: Any) -> dict[str, Any]:
+        recorded.append(("override", (repo_root, task_id), kwargs))
+        return {
+            "run_id": "r-mock",
+            "status": "APPLIED",
+            "queued": False,
+            "control_id": 10,
+            "task": {"id": task_id, "status": kwargs["to_status"]},
+        }
+
+    def _mock_promote(repo_root: Path, **kwargs: Any) -> SwarmPromoteResult:
+        recorded.append(("promote", (repo_root,), kwargs))
+        return SwarmPromoteResult(
+            run_id="r-mock",
+            target_branch=kwargs.get("target_branch") or "main",
+            merged_commit="deadbeef1234",
+            strategy="merge" if kwargs.get("merge") else "ff-only",
+        )
+
+    def _mock_clean(repo_root: Path) -> SwarmCleanSummary:
+        recorded.append(("clean", (repo_root,), {}))
+        return SwarmCleanSummary(
+            removed_worktrees=2,
+            removed_branches=3,
+            pruned_logs=4,
+            cleaned_runs=1,
+            warnings=[],
+        )
+
+    monkeypatch.setattr(rika_cli, "start_swarm", _mock_start, raising=False)
+    monkeypatch.setattr(rika_cli, "pause_swarm", _mock_pause, raising=False)
+    monkeypatch.setattr(rika_cli, "resume_swarm", _mock_resume, raising=False)
+    monkeypatch.setattr(rika_cli, "cancel_swarm", _mock_cancel, raising=False)
+    monkeypatch.setattr(rika_cli, "inject_swarm_task", _mock_inject, raising=False)
+    monkeypatch.setattr(rika_cli, "override_swarm_task", _mock_override, raising=False)
+    monkeypatch.setattr(rika_cli, "promote_swarm", _mock_promote, raising=False)
+    monkeypatch.setattr(rika_cli, "clean_swarm", _mock_clean, raising=False)
+
+    assert runner.invoke(app, ["swarm", "start", "Build API"]).exit_code == 0
+    assert (
+        runner.invoke(
+            app,
+            [
+                "swarm",
+                "start",
+                "--from-brief",
+                "--orchestrator",
+                "codex",
+                "--verifier",
+                "claude",
+                "--max-workers",
+                "4",
+                "--review-plan",
+                "--allow-dirty",
+            ],
+        ).exit_code
+        == 0
+    )
+    assert runner.invoke(app, ["swarm", "pause", "--immediate"]).exit_code == 0
+    assert runner.invoke(app, ["swarm", "resume"]).exit_code == 0
+    assert runner.invoke(app, ["swarm", "cancel"]).exit_code == 0
+    assert (
+        runner.invoke(
+            app,
+            [
+                "swarm",
+                "inject",
+                "--title",
+                "Add auth",
+                "--description",
+                "JWT flow",
+                "--task-key",
+                "auth-1",
+                "--allowed-paths",
+                "src/auth.py",
+                "--allowed-paths",
+                "tests/test_auth.py",
+                "--depends-on",
+                "init-1",
+                "--acceptance",
+                "pytest passes",
+                "--acceptance",
+                "lint clean",
+                "--preferred-agent",
+                "codex",
+                "--priority",
+                "10",
+            ],
+        ).exit_code
+        == 0
+    )
+    assert (
+        runner.invoke(
+            app,
+            [
+                "swarm",
+                "override",
+                "2",
+                "--to",
+                "FINISHED",
+                "--reason",
+                "externally merged",
+                "--approve-external",
+            ],
+        ).exit_code
+        == 0
+    )
+    assert (
+        runner.invoke(
+            app,
+            ["swarm", "promote", "--branch", "main", "--merge", "--allow-partial"],
+        ).exit_code
+        == 0
+    )
+    assert runner.invoke(app, ["swarm", "clean"]).exit_code == 0
+
+    assert recorded[0] == (
+        "start",
+        (tmp_path, "Build API"),
+        {
+            "from_brief": False,
+            "orchestrator_agent": None,
+            "verifier_agent": None,
+            "max_workers": None,
+            "review_plan": False,
+            "allow_dirty": False,
+        },
+    )
+    assert recorded[1] == (
+        "start",
+        (tmp_path, None),
+        {
+            "from_brief": True,
+            "orchestrator_agent": "codex",
+            "verifier_agent": "claude",
+            "max_workers": 4,
+            "review_plan": True,
+            "allow_dirty": True,
+        },
+    )
+    assert recorded[2] == ("pause", (tmp_path,), {"immediate": True})
+    assert recorded[3] == ("resume", (tmp_path,), {})
+    assert recorded[4] == ("cancel", (tmp_path,), {})
+    assert recorded[5] == (
+        "inject",
+        (tmp_path,),
+        {
+            "title": "Add auth",
+            "description": "JWT flow",
+            "task_key": "auth-1",
+            "allowed_paths": ["src/auth.py", "tests/test_auth.py"],
+            "depends_on": ["init-1"],
+            "acceptance_criteria": ["pytest passes", "lint clean"],
+            "preferred_agent": "codex",
+            "priority": 10,
+        },
+    )
+    assert recorded[6] == (
+        "override",
+        (tmp_path, 2),
+        {
+            "to_status": "FINISHED",
+            "reason": "externally merged",
+            "approve_external": True,
+        },
+    )
+    assert recorded[7] == (
+        "promote",
+        (tmp_path,),
+        {"target_branch": "main", "merge": True, "allow_partial": True},
+    )
+    assert recorded[8] == ("clean", (tmp_path,), {})
+
+    # SwarmError is handled cleanly via _HANDLED_ERROR_SPECS without traceback
+    def _fail_start(*args: Any, **kwargs: Any) -> SwarmRunSummary:
+        raise SwarmError("Swarm boom", exit_code=3)
+
+    monkeypatch.setattr(rika_cli, "start_swarm", _fail_start, raising=False)
+    err_res = runner.invoke(app, ["swarm", "start", "Fail"])
+    assert err_res.exit_code == 3
+    assert "Swarm boom" in err_res.output
 

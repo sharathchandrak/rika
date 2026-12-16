@@ -2026,3 +2026,164 @@ def test_run_council_rejects_placeholder_brief_md_and_placeholder_task(
             run_council(repo, task=bad_task)
 
 
+def test_phase_compatibility_blocks_council_critique_retry_bakeoff_during_active_swarm(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rika.bakeoff import BakeoffError, run_bakeoff
+    from rika.lock import run_lock
+    from rika.proc import get_process_create_time
+    from rika.queries import check_swarm_phase_compatibility
+
+    _setup_cache_env(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    (repo / "README.md").write_text("# Test Repo\n", encoding="utf-8", newline="\n")
+    _git(repo, "add", "README.md")
+    _git(repo, "commit", "-m", "initial commit")
+    init_blackboard(repo)
+    _git(repo, "add", ".gitignore")
+    _git(repo, "commit", "-m", "commit gitignore")
+
+    codex_mode = tmp_path / "codex_mode.txt"
+    codex_mode.write_text("OK", encoding="utf-8")
+    claude_mode = tmp_path / "claude_mode.txt"
+    claude_mode.write_text("OK", encoding="utf-8")
+
+    agy_r1 = _brief_reply("Agy R1", "Choice A1")
+    codex_r1 = _brief_reply("Codex R1", "Choice B1")
+    claude_r1 = _brief_reply("Claude R1", "Choice C1")
+    agy_r2 = _brief_reply("Agy R2", "Choice A2")
+    codex_r2 = _brief_reply("Codex R2", "Choice B2")
+    claude_r2 = _brief_reply("Claude R2", "Choice C2")
+
+    fake_agy = _make_agy_script(
+        tmp_path,
+        f"""
+if "RIKA_AGENT_SLOT" in os.environ:
+    Path("agy_out.txt").write_text("agy bakeoff\\n", encoding="utf-8")
+    resp = "bakeoff ok"
+else:
+    resp = {agy_r2!r} if is_resume else {agy_r1!r}
+print(json.dumps({{"event": "init", "conversation_id": session_id}}), flush=True)
+print(json.dumps({{"event": "result", "result": {{"conversation_id": session_id, "status": "SUCCESS", "response": resp}}}}), flush=True)
+""",
+    )
+    fake_codex = _make_codex_script(
+        tmp_path,
+        f"""
+if Path({repr(str(codex_mode))}).read_text(encoding="utf-8").strip() == "FAIL":
+    sys.exit(1)
+if "RIKA_AGENT_SLOT" in os.environ:
+    Path("codex_out.txt").write_text("codex bakeoff\\n", encoding="utf-8")
+    resp = "bakeoff ok"
+else:
+    resp = {codex_r2!r} if is_resume else {codex_r1!r}
+out_path.write_text(resp, encoding="utf-8")
+print(json.dumps({{"type": "thread.started", "thread_id": session_id}}), flush=True)
+print(json.dumps({{"type": "item.completed", "item": {{"type": "agent_message", "text": resp}}}}), flush=True)
+print(json.dumps({{"type": "turn.completed"}}), flush=True)
+""",
+    )
+    fake_claude = _make_claude_script(
+        tmp_path,
+        f"""
+if Path({repr(str(claude_mode))}).read_text(encoding="utf-8").strip() == "FAIL":
+    sys.exit(1)
+if "RIKA_AGENT_SLOT" in os.environ:
+    Path("claude_out.txt").write_text("claude bakeoff\\n", encoding="utf-8")
+    resp = "bakeoff ok"
+else:
+    resp = {claude_r2!r} if is_resume else {claude_r1!r}
+print(json.dumps({{"type": "result", "is_error": False, "result": resp, "session_id": session_id}}), flush=True)
+""",
+    )
+    _patch_fake_binaries(
+        monkeypatch,
+        {"agy": fake_agy, "codex": fake_codex, "claude": fake_claude},
+    )
+
+    # Reach phase=LOCKED with latest_round=QUORUM_NOT_MET (retryable and bakeoff-ready!)
+    r1 = run_council(repo, task="Design modular service")
+    assert r1.status == "COMPLETED"
+    run_lock(repo, title="Use modular service", body="Split components cleanly.")
+
+    codex_mode.write_text("FAIL", encoding="utf-8")
+    claude_mode.write_text("FAIL", encoding="utf-8")
+    with pytest.raises(OrchestrationError, match="QUORUM_NOT_MET"):
+        run_critique(repo)
+
+    db = Database(repo / ".rika" / "state.sqlite")
+    assert db.get_room()["phase"] == "LOCKED"
+    latest = db.get_latest_round()
+    assert latest is not None and latest["status"] == "QUORUM_NOT_MET"
+
+    # Insert active swarm run + hold live 'swarm' lease -> council, critique, retry, bakeoff all blocked
+    run_id = "20261216T000000Z-swphase"
+    swarm_tok = db.acquire_lease(
+        "swarm",
+        os.getpid(),
+        get_process_create_time(os.getpid()),
+        ttl_sec=60,
+    )
+    try:
+        db.create_swarm_run(
+            run_id=run_id,
+            goal_md="Swarm goal",
+            base_branch="master",
+            base_commit=_git(repo, "rev-parse", "HEAD").strip(),
+            integration_branch=f"rika/swarm/{run_id}/integration",
+            integration_worktree="/tmp/wt/integration",
+            orchestrator_agent="agy",
+            verifier_agent="codex",
+            max_total_workers=2,
+            review_plan=False,
+            lease_token=swarm_tok,
+        )
+
+        with pytest.raises(OrchestrationError, match=r"(?i)swarm"):
+            run_council(repo, task="Overwrite brief")
+        with pytest.raises(OrchestrationError, match=r"(?i)swarm"):
+            run_critique(repo)
+        with pytest.raises(OrchestrationError, match=r"(?i)swarm"):
+            run_retry(repo)
+        with pytest.raises(BakeoffError, match=r"(?i)swarm"):
+            run_bakeoff(repo)
+    finally:
+        db.release_lease(swarm_tok)
+
+    # Release lease with swarm_runs.status = 'INTERRUPTED' (cleaned_at IS NULL AND promoted_at IS NULL):
+    # council and critique remain blocked, while retry and bakeoff proceed!
+    with db.lease_session("swarm_ctrl", os.getpid(), get_process_create_time(os.getpid())) as tok:
+        db.update_swarm_run(run_id, status="INTERRUPTED", lease_token=tok)
+
+    with pytest.raises(OrchestrationError, match=r"(?i)swarm"):
+        run_council(repo, task="Overwrite brief")
+    with pytest.raises(OrchestrationError, match=r"(?i)swarm"):
+        run_critique(repo)
+
+    codex_mode.write_text("OK", encoding="utf-8")
+    claude_mode.write_text("OK", encoding="utf-8")
+    retry_res = run_retry(repo)
+    assert retry_res.round_no == 2
+    assert retry_res.status == "COMPLETED"
+
+    # Re-lock to test bakeoff proceeding while swarm run is INTERRUPTED
+    run_lock(repo, title="Finalize split", body="Ready for bakeoff.")
+    bakeoff_res = run_bakeoff(repo)
+    assert len(bakeoff_res.results) == 3
+
+    # Also verify shared helper blocks all 4 commands on PAUSING and unblocks once cleaned_at/promoted_at is set
+    with db.lease_session("swarm_ctrl", os.getpid(), get_process_create_time(os.getpid())) as tok:
+        db.update_swarm_run(run_id, status="PAUSING", lease_token=tok)
+    for cmd in ("council", "critique", "retry", "bakeoff"):
+        with pytest.raises(OrchestrationError, match=r"(?i)swarm"):
+            check_swarm_phase_compatibility(db, command=cmd, error_cls=OrchestrationError)
+
+    with db.lease_session("swarm_ctrl", os.getpid(), get_process_create_time(os.getpid())) as tok:
+        db.update_swarm_run(
+            run_id, status="PAUSED", cleaned_at="2026-12-16T01:00:00Z", lease_token=tok
+        )
+    for cmd in ("council", "critique", "retry", "bakeoff"):
+        check_swarm_phase_compatibility(db, command=cmd, error_cls=OrchestrationError)
+

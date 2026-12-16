@@ -789,6 +789,11 @@ def run_bakeoff(
     completed_cleanly = False
 
     try:
+        queries.check_swarm_phase_compatibility(
+            db,
+            command="bakeoff",
+            error_cls=BakeoffError,
+        )
         cfg = worktrees.load_config_or_raise(rika_dir, error_cls=BakeoffError)
 
         try:
