@@ -66,6 +66,17 @@ def test_redact_secrets_masks_tokens_keys_and_env() -> None:
     assert "JWT_SECRET=[REDACTED]" in redacted
     assert "safe_line = sort_key = lambda x: x" in redacted
 
+    from rika.blackboard import _UNCLOSED_ENV_QUOTE_RE, _redact_non_pem_segment
+
+    unclosed_with_trailing = _redact_non_pem_segment('OPENAI_KEY="[REDACTED] real_secret\n')
+    assert "real_secret" not in unclosed_with_trailing
+    assert unclosed_with_trailing == "OPENAI_KEY=[REDACTED]\n"
+
+    already_redacted_unclosed = _redact_non_pem_segment('OPENAI_KEY="[REDACTED]\n')
+    assert "[REDACTED]" in already_redacted_unclosed
+    assert _UNCLOSED_ENV_QUOTE_RE.search('OPENAI_KEY="[REDACTED]\n') is None
+    assert _redact_non_pem_segment("OPENAI_KEY=[REDACTED]\n") == "OPENAI_KEY=[REDACTED]\n"
+
 
 def test_atomic_write_text_uses_lf_and_cleans_up_on_error(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch

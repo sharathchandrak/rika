@@ -617,6 +617,48 @@ def test_run_git_async_timeout_and_cancel_and_inspect_signature_remove(tmp_path:
     asyncio.run(_run())
 
 
+def test_run_git_and_async_prepend_longpaths_only_on_windows(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rika.worktrees as worktrees_mod
+    from rika.proc import RunOutput
+    from rika.worktrees import run_git, run_git_async
+
+    seen_sync: list[list[str]] = []
+    seen_async: list[list[str]] = []
+
+    def _fake_run(cmd: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        seen_sync.append(list(cmd))
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    async def _fake_run_subprocess(cmd: list[str], **kwargs: Any) -> RunOutput:
+        seen_async.append(list(cmd))
+        return RunOutput(
+            stdout="",
+            stderr="",
+            exit_code=0,
+            timed_out=False,
+            duration_ms=1,
+            pid=1,
+            pgid=None,
+        )
+
+    monkeypatch.setattr(worktrees_mod.subprocess, "run", _fake_run)
+    monkeypatch.setattr(worktrees_mod, "run_subprocess", _fake_run_subprocess)
+
+    monkeypatch.setattr(worktrees_mod.os, "name", "nt")
+    run_git(tmp_path, ["status", "--short"])
+    asyncio.run(run_git_async(tmp_path, ["status", "--short"]))
+    assert seen_sync[-1] == ["git", "-c", "core.longpaths=true", "-C", str(tmp_path), "status", "--short"]
+    assert seen_async[-1] == ["git", "-c", "core.longpaths=true", "-C", str(tmp_path), "status", "--short"]
+
+    monkeypatch.setattr(worktrees_mod.os, "name", "posix")
+    run_git(tmp_path, ["status", "--short"])
+    asyncio.run(run_git_async(tmp_path, ["status", "--short"]))
+    assert seen_sync[-1] == ["git", "-C", str(tmp_path), "status", "--short"]
+    assert seen_async[-1] == ["git", "-C", str(tmp_path), "status", "--short"]
+
+
 def test_run_verification_checks_on_step_output_captures_untruncated_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -3371,7 +3371,7 @@
                 ? "error"
                 : "idle";
         }
-      } else if (rec.role !== "orchestrator") {
+      } else if (rec.taskId !== 0 || rec.role !== "orchestrator") {
         rec.settled = true;
         rec.activity = "idle";
       }
@@ -3975,7 +3975,7 @@
     ) {
       verBotState = "fault";
       verBotActive = false;
-      verFaultActive = (runStatus === "FAILED" || runStatus === "INTERRUPTED") && isLiveRun;
+      verFaultActive = false;
       verStateClass = "error";
       verTickerText = "Attention required";
     } else if (

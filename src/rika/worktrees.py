@@ -117,6 +117,12 @@ def format_cmd_failure(
     return redact_secrets(msg)
 
 
+def _git_argv(cwd: Path, args: list[str]) -> list[str]:
+    """Build git subprocess argv, enabling `core.longpaths=true` on Windows."""
+    prefix = ["-c", "core.longpaths=true"] if os.name == "nt" else []
+    return ["git", *prefix, "-C", str(cwd), *args]
+
+
 def run_git(
     cwd: Path,
     args: list[str],
@@ -139,7 +145,7 @@ def run_git(
         kwargs["encoding"] = "utf-8"
         kwargs["errors"] = "replace"
     try:
-        return subprocess.run(["git", "-C", str(cwd), *args], **kwargs)
+        return subprocess.run(_git_argv(cwd, args), **kwargs)
     except subprocess.TimeoutExpired as exc:
         cmd_label = " ".join(args[:2]) if args else "command"
         raise WorktreeOpError(
@@ -155,7 +161,7 @@ async def run_git_async(
     env: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
     """Run `git -C <cwd> ...` asynchronously with process-tree cleanup on timeout/cancel."""
-    cmd = ["git", "-C", str(cwd), *args]
+    cmd = _git_argv(cwd, args)
     cmd_label = " ".join(args[:2]) if args else "command"
     spawned: dict[str, Any] = {}
 

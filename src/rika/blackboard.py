@@ -38,7 +38,7 @@ _ENV_SECRET_RE = re.compile(
 )
 _UNCLOSED_ENV_QUOTE_RE = re.compile(
     r"(?m)^([ \t]*(?:export[ \t]+)?[A-Z0-9_]*_(?:KEY|TOKEN|SECRET|PASSWORD)[ \t]*=[ \t]*)"
-    r"(?!(?:[\"'])?\[REDACTED\])(?:\"[^\"\r\n]*|'[^'\r\n]*)(?=\r?$)"
+    r"(?!(?:[\"'])?\[REDACTED\][ \t]*\r?$)(?:\"[^\"\r\n]*|'[^'\r\n]*)(?=\r?$)"
 )
 _TOKEN_PREFIX_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?:sk-[A-Za-z0-9_-]{4,}|gh[pousr]_[A-Za-z0-9_]{4,}"

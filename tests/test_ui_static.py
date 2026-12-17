@@ -2061,15 +2061,6 @@ function collectByClass(root, cls) {
   return out;
 }
 
-function collectByTag(root, tag) {
-  const out = [];
-  if (root.tagName === tag.toUpperCase()) out.push(root);
-  for (const ch of root.childNodes || []) {
-    out.push(...collectByTag(ch, tag));
-  }
-  return out;
-}
-
 function findFirstByClass(root, cls) {
   return collectByClass(root, cls)[0] || null;
 }
@@ -2582,15 +2573,6 @@ function collectByClass(root, cls) {
   if (root.classList && root.classList.contains(cls)) out.push(root);
   for (const ch of root.childNodes || []) {
     out.push(...collectByClass(ch, cls));
-  }
-  return out;
-}
-
-function collectByTag(root, tag) {
-  const out = [];
-  if (root.tagName === tag.toUpperCase()) out.push(root);
-  for (const ch of root.childNodes || []) {
-    out.push(...collectByTag(ch, tag));
   }
   return out;
 }
@@ -3823,15 +3805,6 @@ function collectByClass(root, cls) {
   if (root.classList && root.classList.contains(cls)) out.push(root);
   for (const ch of root.childNodes || []) {
     out.push(...collectByClass(ch, cls));
-  }
-  return out;
-}
-
-function collectByTag(root, tag) {
-  const out = [];
-  if (root.tagName === tag.toUpperCase()) out.push(root);
-  for (const ch of root.childNodes || []) {
-    out.push(...collectByTag(ch, tag));
   }
   return out;
 }

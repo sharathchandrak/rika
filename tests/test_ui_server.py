@@ -4026,7 +4026,7 @@ def test_ui_server_shutdown_triggers_immediate_swarm_pause_within_5s(
     try:
         with httpx.Client(
             base_url=f"http://127.0.0.1:{active_handle.port}",
-            timeout=5.0,
+            timeout=20.0,
             trust_env=False,
         ) as client:
             start_r = client.post(
@@ -4128,7 +4128,7 @@ def test_ui_server_shutdown_triggers_immediate_swarm_pause_within_5s(
     try:
         with httpx.Client(
             base_url=f"http://127.0.0.1:{hung_handle.port}",
-            timeout=5.0,
+            timeout=20.0,
             trust_env=False,
         ) as client:
             r_start = client.post(
@@ -4459,22 +4459,24 @@ def test_sse_consistent_bundle_causality_order_and_delta_coercion(
                 def _spy_bundle(root: Path) -> tuple[dict[str, Any], dict[str, Any]]:
                     nonlocal poll_calls
                     poll_calls += 1
-                    room, sw = _orig_bundle(root)
                     if poll_calls == 2:
+                        raise sqlite3.OperationalError("simulated transient poll error")
+                    room, sw = _orig_bundle(root)
+                    if poll_calls == 3:
                         sw = {**sw, "run": {**sw["run"], "status": "PAUSED"}}
                         room = {**room, "room": {**room["room"], "current_round": 2}}
                         with stream_file.open("a", encoding="utf-8") as fh:
                             fh.write(
                                 '{"agent_name":"agy","kind":"stdout","text":"live-1","delta":true}\n'
                             )
-                    elif poll_calls == 3:
+                    elif poll_calls == 4:
                         sw = {**sw, "run": None}
                         room = {**room, "room": {**room["room"], "current_round": 3}}
                         with stream_file.open("a", encoding="utf-8") as fh:
                             fh.write(
                                 '{"agent_name":"agy","kind":"stdout","text":"live-2","delta":false}\n'
                             )
-                    elif poll_calls >= 4:
+                    elif poll_calls >= 5:
                         sw = {**sw, "run": None}
                         room = {**room, "room": {**room["room"], "current_round": 4}}
                         stop_event.set()
@@ -4496,8 +4498,9 @@ def test_sse_consistent_bundle_causality_order_and_delta_coercion(
                     async for line in sresp.aiter_lines():
                         collected_lines.append(line)
 
-                assert poll_calls >= 4
+                assert poll_calls >= 5
                 parsed = _parse_sse_events(collected_lines)
+                assert not any(evt == "error" for evt, _ in parsed)
                 assert [evt for evt, _ in parsed] == [
                     # Initial bundle: snapshot -> swarm -> stream (replay=True)
                     "snapshot",

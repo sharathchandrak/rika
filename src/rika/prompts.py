@@ -341,10 +341,6 @@ You are the Rika Swarm Orchestrator running in strict **READ-ONLY** mode.
 - You are running inside an active Rika child turn (`RIKA_NESTED=1`): do NOT invoke `rika` CLI commands or `rika mcp` tools from inside this turn.
 {_UNTRUSTED_DATA_RULE}
 
-## Verification Rules
-- Shell/terminal execution is intentionally disabled in your READ-ONLY environment; NEVER complain about unavailable shell tools or emit `REDO`/`UNFINISHED` simply because you cannot run commands directly.
-- Rely on the provided Tier 1 check summary and diff: when Tier 1 passed, do NOT emit a false `REDO` asking to re-run tests unless you identify a concrete code defect or unmet acceptance criterion in the diff/files.
-
 ## Required Output Contract (rika-swarm-plan)
 Respond with a single top-level fenced JSON block (` ```rika-swarm-plan `):
 
@@ -495,6 +491,32 @@ def build_swarm_orchestrator_prompt(
     return "\n\n".join(sections) + "\n"
 
 
+def _sanitize_task_metadata(
+    *,
+    task_key: str,
+    title: str,
+    acceptance_criteria: list[str],
+    description: str | None = None,
+) -> tuple[str, str, str, str]:
+    """Sanitize untrusted task metadata fields for Swarm worker and verifier prompts."""
+    clean_key = sanitize_untrusted_text(task_key, max_chars=80) or "task"
+    clean_title = sanitize_untrusted_text(title, max_chars=200) or "(untitled)"
+    desc_body = (
+        (sanitize_untrusted_text(description) or "(none)")
+        if description is not None
+        else "(none)"
+    )
+    criteria_lines = (
+        "\n".join(
+            f"- {cleaned}"
+            for item in acceptance_criteria
+            if (cleaned := sanitize_untrusted_text(item))
+        )
+        or "- (none)"
+    )
+    return clean_key, clean_title, desc_body, criteria_lines
+
+
 def build_swarm_worker_prompt(
     *,
     decisions_md: str,
@@ -512,16 +534,11 @@ def build_swarm_worker_prompt(
 ) -> str:
     """Build an isolated Swarm Worker prompt with inlined bounded retry feedback and diff."""
     decisions_body = decisions_md.strip() or "(none)"
-    clean_key = sanitize_untrusted_text(task_key, max_chars=80) or "task"
-    clean_title = sanitize_untrusted_text(title, max_chars=200) or "(untitled)"
-    desc_body = sanitize_untrusted_text(description) or "(none)"
-    criteria_lines = (
-        "\n".join(
-            f"- {cleaned}"
-            for item in acceptance_criteria
-            if (cleaned := sanitize_untrusted_text(item))
-        )
-        or "- (none)"
+    clean_key, clean_title, desc_body, criteria_lines = _sanitize_task_metadata(
+        task_key=task_key,
+        title=title,
+        acceptance_criteria=acceptance_criteria,
+        description=description,
     )
     paths_lines = (
         "\n".join(
@@ -582,15 +599,10 @@ def build_swarm_verifier_prompt(
     diff_max_chars: int = 16000,
 ) -> str:
     """Build the READ-ONLY Tier 2 Swarm Verifier prompt."""
-    clean_key = sanitize_untrusted_text(task_key, max_chars=80) or "task"
-    clean_title = sanitize_untrusted_text(title, max_chars=200) or "(untitled)"
-    criteria_lines = (
-        "\n".join(
-            f"- {cleaned}"
-            for item in acceptance_criteria
-            if (cleaned := sanitize_untrusted_text(item))
-        )
-        or "- (none)"
+    clean_key, clean_title, _, criteria_lines = _sanitize_task_metadata(
+        task_key=task_key,
+        title=title,
+        acceptance_criteria=acceptance_criteria,
     )
     tier1_raw = tier1_summary.strip() or "(none)"
     wrapped_tier1 = _wrap_bounded_untrusted("tier1_log", tier1_raw, tier1_max_chars)

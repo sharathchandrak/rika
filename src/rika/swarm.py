@@ -2876,7 +2876,7 @@ def _build_task_handoff_context(
     rendered = "\n\n".join(item[2] for item in selected)
     omitted = len(candidates) - len(selected)
     if omitted > 0:
-        note = f"... ({omitted} older upstream handoff(s) omitted due to budget)"
+        note = f"... ({omitted} upstream handoff(s) omitted due to budget)"
         with_note = f"{rendered}\n\n{note}" if rendered else note
         if len(with_note) <= budget:
             rendered = with_note
@@ -4166,6 +4166,9 @@ class _SwarmRuntime:
                 self.limit_interrupted_reason = (
                     "All Tier 2 verifier CLIs failed, timed out, or exceeded cooldown budget"
                 )
+                return None
+
+            if self._is_teardown_active():
                 return None
 
             parse_tries = 0
@@ -5687,10 +5690,10 @@ async def execute_swarm_coordinator(
 ) -> SwarmRunSummary:
     """Run the async Swarm Coordinator for `run_id`, adopting or acquiring the `'swarm'` lease."""
     if lease_token is None:
-        _, _, _, pre_db = _open_initialized_domain(repo_root)
-        pre_run = ReadOnlyDatabase(pre_db.db_path).get_swarm_run(run_id)
+        repo_root, rika_dir, real_rika, db = _open_initialized_domain(repo_root)
+        pre_run = ReadOnlyDatabase(db.db_path).get_swarm_run(run_id)
         was_running = pre_run is not None and str(pre_run["status"]) == "RUNNING"
-        repo_root, rika_dir, real_rika, db = _recover_and_open_domain(repo_root)
+        db.reconcile_startup_recovery(reap_process_tree)
         try:
             lease_token = db.acquire_lease(
                 command="swarm",

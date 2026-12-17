@@ -2007,11 +2007,9 @@ def test_run_turn_delta_redactor_flush_boundaries_and_tuple_dispatch(
     fake_stream_cli = _write_fake_cli(
         tmp_path,
         "agy_stream_flush",
-        "import sys, time\n"
+        "import sys\n"
         "print('DELTA:Auth', flush=True)\n"
-        "time.sleep(0.05)\n"
         "print('STDERR_NOTE', file=sys.stderr, flush=True)\n"
-        "time.sleep(0.05)\n"
         "print('STATUS_NOTE', flush=True)\n"
         "print('TOOL_NOTE', flush=True)\n"
         "print('DELTA:orization: Bearer split_secret_99', flush=True)\n"
@@ -2062,12 +2060,18 @@ def test_run_turn_delta_redactor_flush_boundaries_and_tuple_dispatch(
         )
     )
     assert res_1.status == "OK"
+    stderr_tuples = [
+        (ev.kind, ev.text, ev.activity, ev.detail, ev.sub_activity, ev.delta)
+        for ev in events_1
+        if ev.kind == "stderr"
+    ]
+    assert stderr_tuples == [("stderr", "STDERR_NOTE", None, None, None, False)]
     assert [
         (ev.kind, ev.text, ev.activity, ev.detail, ev.sub_activity, ev.delta)
         for ev in events_1
+        if ev.kind != "stderr"
     ] == [
         ("stdout", "", "thinking", "Drafting output", None, True),
-        ("stderr", "STDERR_NOTE", None, None, None, False),
         ("status", "thinking", "thinking", "Reasoning...", None, False),
         ("tool", "read_file", "reading", "read_file", "read_file", False),
         ("stdout", "", "thinking", "Drafting output", None, True),

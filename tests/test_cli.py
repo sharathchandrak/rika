@@ -1360,4 +1360,33 @@ def test_cli_memory_list_and_clear_lazy_and_nested_guard(tmp_path: Path, monkeyp
     assert CliRunner().invoke(app, ["memory", "list"]).exit_code == 2
 
 
+def test_cli_handled_error_specs_cover_query_error_and_sqlite_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from typer.testing import CliRunner
+    from rika.blackboard import init_blackboard
+    from rika.cli import app
+
+    runner = CliRunner()
+
+    # 1) QueryError (RoomNotInitializedError) via `rika memory list` in uninitialized dir
+    uninit_dir = tmp_path / "uninit"
+    uninit_dir.mkdir()
+    monkeypatch.chdir(uninit_dir)
+    q_res = runner.invoke(app, ["memory", "list"])
+    assert q_res.exit_code == 1
+    assert "Error:" in q_res.output
+    assert "Traceback" not in q_res.output
+
+    # 2) sqlite3.Error via `rika memory list` against corrupted state.sqlite
+    corrupt_dir = tmp_path / "corrupt"
+    rika_dir = init_blackboard(corrupt_dir)
+    (rika_dir / "state.sqlite").write_bytes(b"not a valid sqlite database")
+    monkeypatch.chdir(corrupt_dir)
+    s_res = runner.invoke(app, ["memory", "list"])
+    assert s_res.exit_code == 1
+    assert "Error:" in s_res.output
+    assert "Traceback" not in s_res.output
+
+
 

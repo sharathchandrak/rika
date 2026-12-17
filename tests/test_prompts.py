@@ -690,6 +690,9 @@ def test_orchestrator_and_verifier_protocols_include_coupled_test_and_no_shell_r
     assert '"allowed_paths"' in updates_section
     assert '"depends_on"' in updates_section
     assert "Tier 1" in _SWARM_VERIFIER_PROTOCOL and "shell" in _SWARM_VERIFIER_PROTOCOL.lower()
+    assert "## Verification Rules" not in _SWARM_ORCHESTRATOR_PROTOCOL
+    assert "REDO" not in _SWARM_ORCHESTRATOR_PROTOCOL.split("## Required Output Contract", 1)[0]
+    assert "false `REDO`" not in _SWARM_ORCHESTRATOR_PROTOCOL
     assert "</rika_untrusted_data>" not in _SWARM_ORCHESTRATOR_PROTOCOL
     assert "</rika_untrusted_data>" not in _SWARM_VERIFIER_PROTOCOL
 
