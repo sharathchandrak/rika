@@ -225,7 +225,9 @@ _SWARM_SCHEMA_STATEMENTS: tuple[str, ...] = (
         rate_limit_count INTEGER NOT NULL DEFAULT 0,
         last_feedback TEXT,
         last_diff_path TEXT,
+        merged_base_commit TEXT,
         merged_commit TEXT,
+        handoff_md TEXT,
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL,
         UNIQUE (run_id, task_key)
@@ -427,6 +429,10 @@ _SWARM_RUNS_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("promoted_at", "TEXT"),
     ("cleaned_at", "TEXT"),
 )
+_SWARM_TASKS_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("handoff_md", "TEXT"),
+    ("merged_base_commit", "TEXT"),
+)
 
 _DOMAIN_MEMORY_KINDS: frozenset[str] = frozenset({"convention", "invariant"})
 _MAX_DOMAIN_MEMORIES_PER_ROOM = 40
@@ -502,7 +508,9 @@ _SWARM_TASK_UPDATABLE_FIELDS: frozenset[str] = frozenset(
         "rate_limit_count",
         "last_feedback",
         "last_diff_path",
+        "merged_base_commit",
         "merged_commit",
+        "handoff_md",
         "updated_at",
     }
 )
@@ -582,6 +590,8 @@ def _ensure_schema_migrations(conn: sqlite3.Connection) -> bool:
             conn.execute(statement)
         if not _ensure_table_columns(conn, "swarm_runs", _SWARM_RUNS_MIGRATIONS):
             all_present = False
+        if not _ensure_table_columns(conn, "swarm_tasks", _SWARM_TASKS_MIGRATIONS):
+            all_present = False
         for statement in _MEMORY_SCHEMA_STATEMENTS:
             conn.execute(statement)
     else:
@@ -612,6 +622,8 @@ def _decode_swarm_task_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     data["depends_on"] = _decode_json_str_list(
         data.get("depends_on_json"), []
     )
+    data.setdefault("handoff_md", None)
+    data.setdefault("merged_base_commit", None)
     return data
 
 
@@ -2965,6 +2977,8 @@ class Database(_ReadQueryMixin):
             raise ValueError(f"Invalid swarm task status: {assignments['status']!r}")
         if "last_feedback" in assignments and isinstance(assignments["last_feedback"], str):
             assignments["last_feedback"] = _redact_text(assignments["last_feedback"])
+        if "handoff_md" in assignments and isinstance(assignments["handoff_md"], str):
+            assignments["handoff_md"] = _redact_text(assignments["handoff_md"])
         if "cross_cli_verified" in assignments and isinstance(assignments["cross_cli_verified"], bool):
             assignments["cross_cli_verified"] = 1 if assignments["cross_cli_verified"] else 0
 
@@ -3072,6 +3086,110 @@ class Database(_ReadQueryMixin):
             )
             if cur.rowcount == 0:
                 raise KeyError(f"Swarm attempt not found: {attempt_id}")
+
+    def finalize_swarm_task_merge(
+        self,
+        *,
+        run_id: str,
+        task_id: int,
+        attempt_id: int,
+        merged_base_commit: str,
+        merged_commit: str,
+        handoff_md: str,
+        tier1_status: str,
+        tier1_summary: str,
+        verifier_agent: str | None,
+        cross_cli_verified: bool | None,
+        tier2_summary: str | None,
+        diff_path: str | None,
+        lease_token: str,
+        verdict_json: str | None = None,
+        last_feedback: str | None = None,
+        room_id: str = "default",
+    ) -> bool:
+        """Atomically finalize attempt + task as `FINISHED` iff run is active and task is `VERIFYING`."""
+        now_str = _format_utc(_utc_now())
+        redacted_handoff = _redact_text(handoff_md) if handoff_md is not None else ""
+        redacted_t1 = _redact_text(tier1_summary)
+        redacted_t2 = _redact_text(tier2_summary)
+        redacted_verdict_json = _redact_text(verdict_json)
+        fb_source = tier2_summary if last_feedback is None else last_feedback
+        redacted_fb = _redact_text(fb_source)
+        cross_val = None if cross_cli_verified is None else (1 if cross_cli_verified else 0)
+
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            run_row = conn.execute(
+                "SELECT status FROM swarm_runs WHERE id = ? AND room_id = ?",
+                (run_id, room_id),
+            ).fetchone()
+            if run_row is None or str(run_row["status"]) not in ("RUNNING", "PAUSING"):
+                return False
+
+            task_row = conn.execute(
+                "SELECT status FROM swarm_tasks WHERE id = ? AND run_id = ?",
+                (int(task_id), run_id),
+            ).fetchone()
+            if task_row is None or str(task_row["status"]) != "VERIFYING":
+                return False
+
+            att_cur = conn.execute(
+                """
+                UPDATE swarm_task_attempts
+                SET outcome = 'OK',
+                    finished_at = ?,
+                    verifier_agent = ?,
+                    tier1_status = ?,
+                    tier1_summary = ?,
+                    tier2_verdict = 'FINISHED',
+                    tier2_summary = ?,
+                    verdict_json = COALESCE(?, verdict_json),
+                    diff_path = ?
+                WHERE id = ? AND task_id = ? AND run_id = ?
+                """,
+                (
+                    now_str,
+                    verifier_agent,
+                    tier1_status,
+                    redacted_t1,
+                    redacted_t2,
+                    redacted_verdict_json,
+                    diff_path,
+                    int(attempt_id),
+                    int(task_id),
+                    run_id,
+                ),
+            )
+            if att_cur.rowcount == 0:
+                raise KeyError(f"Swarm attempt not found: {attempt_id}")
+
+            task_cur = conn.execute(
+                """
+                UPDATE swarm_tasks
+                SET status = 'FINISHED',
+                    handoff_md = ?,
+                    merged_base_commit = ?,
+                    merged_commit = ?,
+                    last_diff_path = ?,
+                    verifier_agent = ?,
+                    cross_cli_verified = ?,
+                    last_feedback = ?,
+                    updated_at = ?
+                WHERE id = ? AND run_id = ? AND status = 'VERIFYING'
+                """,
+                (
+                    redacted_handoff,
+                    merged_base_commit,
+                    merged_commit,
+                    diff_path,
+                    verifier_agent,
+                    cross_val,
+                    redacted_fb,
+                    now_str,
+                    int(task_id),
+                    run_id,
+                ),
+            )
+            return task_cur.rowcount > 0
 
     def _insert_swarm_control(
         self,

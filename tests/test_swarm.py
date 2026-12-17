@@ -2000,3 +2000,121 @@ print(f"slot {{slot}} clean")
     assert failed_once is True
     assert orphan_sum.status == "COMPLETED"
     assert orphan_sum.finished_tasks == 1
+
+
+def test_abort_teardown_sla_cancel_db_first_and_handoff_replay(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rika import swarm as swarm_mod
+
+    repo = _init_swarm_repo(tmp_path, monkeypatch)
+    _update_toml(repo, lambda c: setattr(c.bakeoff, "test_cmd", []))
+
+    # 1) DB-first cancel persists CANCELLED before git recovery fails, and allow_cancelled enables subsequent recovery
+    db = Database(repo / ".rika" / "state.sqlite")
+    cancel_run_id, _, _ = prepare_swarm_start(repo, goal="Cancel SLA")
+    token = db.acquire_lease("swarm_ctrl", os.getpid(), get_process_create_time(os.getpid()), ttl_sec=60)
+    db.update_swarm_run(cancel_run_id, status="PAUSED", lease_token=token)
+    db.release_lease(token)
+
+    orig_recover = swarm_mod.reconcile_swarm_git_recovery
+    with monkeypatch.context() as mp:
+        mp.setattr(swarm_mod, "reconcile_swarm_git_recovery", lambda *a, **kw: (_ for _ in ()).throw(swarm_mod.SwarmError("git glitch")))
+        res = cancel_swarm(repo)
+        assert res["status"] == "CANCELLED"
+        assert db.get_swarm_run(cancel_run_id)["status"] == "CANCELLED"
+    tok_c = db.acquire_lease("swarm_ctrl", os.getpid(), get_process_create_time(os.getpid()), ttl_sec=60)
+    try:
+        orig_recover(repo, load_config(repo / ".rika"), db, lease_token=tok_c, allow_cancelled=True, fast_teardown=True)
+    finally:
+        db.release_lease(tok_c)
+
+    # 2) Live coordinator cancellation obeys 0.25s drain + 0.40s deadline cushion and sets skip_git_recovery when exceeded
+    async def _run_abort_and_handoff() -> None:
+        worker_started = asyncio.Event()
+        recovery_flags: list[bool] = []
+        orig_abort_recover = swarm_mod._recover_aborted_coordinator_state
+
+        def _spy_abort_recover(*args: Any, **kwargs: Any) -> None:
+            recovery_flags.append(bool(kwargs.get("skip_git_recovery", False)))
+            return orig_abort_recover(*args, **kwargs)
+
+        class _SlowWorkerAdapter:
+            def __init__(self, name: str) -> None:
+                self.agent_name = name
+
+            async def run_turn(self, *args: Any, role: Any = None, staging_dir: Any = None, **kwargs: Any) -> TurnResult:
+                if role == "orchestrator":
+                    art = Path(staging_dir) / "plan.md"
+                    art.parent.mkdir(parents=True, exist_ok=True)
+                    art.write_text('```rika-swarm-plan\n{"action":"PLAN","summary":"S","tasks":[{"key":"t1","title":"Slow","allowed_paths":["src/s.py"]}]}\n```', encoding="utf-8")
+                    return TurnResult(status="OK", cli_session_id=None, artifact_path=str(art), exit_code=0, stderr_snippet="", cooldown_sec=None, duration_ms=5)
+                worker_started.set()
+                try:
+                    await asyncio.sleep(5.0)
+                except asyncio.CancelledError:
+                    await asyncio.sleep(0.32)
+                    raise
+                return TurnResult(status="OK", cli_session_id=None, artifact_path=None, exit_code=0, stderr_snippet="", cooldown_sec=None, duration_ms=5)
+
+        clean_swarm(repo)
+        abort_run_id, _, _ = prepare_swarm_start(repo, goal="Abort SLA")
+        with monkeypatch.context() as mp:
+            mp.setattr(swarm_mod.worktrees, "prepare_ready_adapters", lambda cfg, ready, **kw: {n: (_SlowWorkerAdapter(n), n) for n in ready})
+            mp.setattr(swarm_mod, "_recover_aborted_coordinator_state", _spy_abort_recover)
+            coord_task = asyncio.create_task(execute_swarm_coordinator(repo, abort_run_id))
+            await asyncio.wait_for(worker_started.wait(), timeout=5.0)
+            coord_task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await coord_task
+            assert db.get_swarm_run(abort_run_id)["status"] == "INTERRUPTED"
+            assert recovery_flags and recovery_flags[-1] is True
+
+        # 3) Downstream handoff replay passes bounded handoff_md into dependent worker prompt
+        seen_worker_prompts: list[str] = []
+        orch_calls = 0
+
+        class _HandoffAdapter:
+            def __init__(self, name: str) -> None:
+                self.agent_name = name
+
+            async def run_turn(self, prompt: str, cwd: Path, staging_dir: Path, stream_log_path: Path, mode: Literal["READ_ONLY", "WORKTREE_WRITE"], session_id: Any = None, timeout_sec: int = 300, env: Any = None, on_event: Any = None, on_spawn: Any = None, task_id: Any = None, role: Any = None) -> TurnResult:
+                nonlocal orch_calls
+                if role == "orchestrator":
+                    orch_calls += 1
+                    payload = {"action": "PLAN", "summary": "DAG", "tasks": [
+                        {"key": "t1", "title": "Base", "allowed_paths": ["src/m1.py"]},
+                        {"key": "t2", "title": "Dependent", "allowed_paths": ["src/m2.py"], "depends_on": ["t1"]},
+                    ]} if orch_calls == 1 else {"action": "FINISH", "summary": "Done"}
+                    art = staging_dir / f"r_{orch_calls}.md"
+                    art.parent.mkdir(parents=True, exist_ok=True)
+                    art.write_text(f"```rika-swarm-plan\n{json.dumps(payload)}\n```", encoding="utf-8")
+                    return TurnResult(status="OK", cli_session_id=None, artifact_path=str(art), exit_code=0, stderr_snippet="", cooldown_sec=None, duration_ms=5)
+                if role == "worker":
+                    seen_worker_prompts.append(prompt)
+                    mod_name = "m1.py" if "(`t1`)" in prompt else "m2.py"
+                    (cwd / "src").mkdir(parents=True, exist_ok=True)
+                    (cwd / "src" / mod_name).write_text(f"def fn_{mod_name[:-3]}(): return 1\n", encoding="utf-8")
+                    return TurnResult(status="OK", cli_session_id=None, artifact_path=None, exit_code=0, stderr_snippet="", cooldown_sec=None, duration_ms=5)
+                art = staging_dir / f"v_{task_id}.md"
+                art.parent.mkdir(parents=True, exist_ok=True)
+                art.write_text('```rika-verdict\n{"verdict": "FINISHED", "summary": "Clean"}\n```', encoding="utf-8")
+                return TurnResult(status="OK", cli_session_id=None, artifact_path=str(art), exit_code=0, stderr_snippet="", cooldown_sec=None, duration_ms=5)
+
+        clean_swarm(repo)
+        crashed_run_id, _, _ = prepare_swarm_start(repo, goal="Crashed recovery check")
+        swarm_mod._recover_and_open_domain(repo)
+        assert db.get_swarm_run(crashed_run_id)["status"] == "INTERRUPTED"
+
+        clean_swarm(repo)
+        monkeypatch.setattr(swarm_mod.worktrees, "prepare_ready_adapters", lambda cfg, ready, **kw: {n: (_HandoffAdapter(n), n) for n in ready})
+        dag_run_id, _, _ = prepare_swarm_start(repo, goal="Handoff DAG")
+        summary = await execute_swarm_coordinator(repo, dag_run_id)
+        assert summary.finished_tasks == 2
+        assert len(seen_worker_prompts) == 2
+        assert 'role="task_handoff"' in seen_worker_prompts[1]
+        assert "src/m1.py" in seen_worker_prompts[1]
+        assert not (repo / ".rika" / "MEMORY.md").exists()
+
+    asyncio.run(_run_abort_and_handoff())
+

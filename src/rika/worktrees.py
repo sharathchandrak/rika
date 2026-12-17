@@ -147,6 +147,55 @@ def run_git(
         ) from exc
 
 
+async def run_git_async(
+    cwd: Path,
+    args: list[str],
+    *,
+    timeout: float = 60.0,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    """Run `git -C <cwd> ...` asynchronously with process-tree cleanup on timeout/cancel."""
+    cmd = ["git", "-C", str(cwd), *args]
+    cmd_label = " ".join(args[:2]) if args else "command"
+    spawned: dict[str, Any] = {}
+
+    def _on_spawn(pid: int, pgid: int | None, create_time: float | None) -> None:
+        spawned["pid"] = pid
+        spawned["pgid"] = pgid
+        spawned["create_time"] = create_time
+
+    try:
+        out = await run_subprocess(
+            cmd,
+            stdin_text="",
+            cwd=cwd,
+            timeout_sec=timeout,
+            env=env,
+            on_spawn=_on_spawn,
+        )
+    except asyncio.CancelledError:
+        pid = spawned.get("pid")
+        if isinstance(pid, int) and pid > 0:
+            reap_process_tree(pid, spawned.get("pgid"), spawned.get("create_time"))
+        raise
+    except OSError as exc:
+        raise WorktreeOpError(
+            redact_secrets(f"git {cmd_label} failed: {exc}")
+        ) from exc
+
+    if out.timed_out:
+        raise WorktreeOpError(
+            redact_secrets(f"git {cmd_label} timed out after {timeout}s")
+        )
+
+    return subprocess.CompletedProcess(
+        args=cmd,
+        returncode=0 if out.exit_code is None else out.exit_code,
+        stdout=out.stdout,
+        stderr=out.stderr,
+    )
+
+
 def ensure_within_root(
     target: Path,
     root: Path,
@@ -787,6 +836,13 @@ def _unlink_symlink_or_junction(path: Path) -> None:
             path.rmdir()
 
 
+def _accepts_timeout_kwarg(run_git_fn: Callable[..., Any]) -> bool:
+    try:
+        return "timeout" in inspect.signature(run_git_fn).parameters
+    except (TypeError, ValueError):
+        return False
+
+
 def remove_worktree_entry(
     repo_root: Path,
     wt_path: Path,
@@ -796,6 +852,7 @@ def remove_worktree_entry(
     run_git_fn: Callable[..., Any] = run_git,
     retries: int = 4,
     retry_delay_sec: float = 0.25,
+    git_timeout: float | None = None,
 ) -> bool:
     """Remove a worktree via `git worktree remove` with bounded Windows EBUSY `rmtree` retry."""
     existed = wt_path.exists() or is_link_or_junction(wt_path)
@@ -806,9 +863,16 @@ def remove_worktree_entry(
             except OSError as exc:
                 warnings.append(f"Failed to remove symlinked worktree '{wt_path}': {exc}")
         else:
+            git_kwargs: dict[str, Any] = {}
+            if git_timeout is not None and _accepts_timeout_kwarg(run_git_fn):
+                git_kwargs["timeout"] = git_timeout
             try:
-                run_git_fn(repo_root, ["worktree", "remove", "--force", str(wt_path)])
-            except OSError as exc:
+                run_git_fn(
+                    repo_root,
+                    ["worktree", "remove", "--force", str(wt_path)],
+                    **git_kwargs,
+                )
+            except (OSError, WorktreeOpError) as exc:
                 warnings.append(f"git worktree remove failed for '{wt_path}': {exc}")
 
             if wt_path.exists() or is_link_or_junction(wt_path):

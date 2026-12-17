@@ -593,3 +593,28 @@ def test_diff_tree_status_paths_handles_renames_c_escapes_and_missing_refs(
         run_git(tmp_path, ["status"], timeout=0.1)
 
 
+def test_run_git_async_timeout_and_cancel_and_inspect_signature_remove(tmp_path: Path) -> None:
+    from rika.worktrees import WorktreeOpError, remove_worktree_entry, run_git_async
+
+    called: list[bool] = []
+
+    def _no_timeout_git(cwd: Path, args: list[str], **kwargs: object) -> subprocess.CompletedProcess[str]:
+        assert "timeout" not in kwargs
+        called.append(True)
+        return subprocess.CompletedProcess(["git", *args], 0, "", "")
+
+    wt = tmp_path / "wt"
+    wt.mkdir()
+    remove_worktree_entry(tmp_path, wt, "r1", [], run_git_fn=_no_timeout_git, git_timeout=1.5)
+    assert called == [True]
+
+    async def _run() -> None:
+        res = await run_git_async(tmp_path, ["--version"], timeout=5.0)
+        assert res.returncode == 0
+        with pytest.raises(WorktreeOpError):
+            await run_git_async(tmp_path / "nonexistent", ["status"], timeout=0.5)
+
+    asyncio.run(_run())
+
+
+

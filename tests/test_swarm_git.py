@@ -596,3 +596,75 @@ def test_swarm_clean_preserves_bakeoff_branches_and_promote_conflict_keeps_untra
     assert cleaned.cleaned_runs >= 1
     assert _git(repo, "branch", "--list", "rika/swarm/*").stdout.strip() == ""
     assert "rika/bk1/agy" in _git(repo, "branch", "--list", "rika/bk1/agy").stdout
+
+
+def test_two_phase_merge_rollback_and_post_commit_guard(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rika import swarm as swarm_mod
+    from rika.blackboard import get_worktree_root
+    from rika.swarm_schemas import SwarmVerdictBlock
+
+    repo = _init_repo(tmp_path, monkeypatch)
+    cfg = load_config(repo / ".rika")
+    db = Database(repo / ".rika" / "state.sqlite")
+    token = db.acquire_lease("swarm", os.getpid(), get_process_create_time(os.getpid()), ttl_sec=60)
+    base_sha = _git(repo, "rev-parse", "HEAD").stdout.strip()
+    wt_base = get_worktree_root(repo, cfg.bakeoff.worktree_root)
+    int_wt = wt_base / "swarm_swm" / "integration"
+    worker_wt = wt_base / "swarm_swm" / "t1_a1"
+    int_wt.parent.mkdir(parents=True, exist_ok=True)
+    _git(repo, "worktree", "add", "-b", "rika/swarm/swm/integration", str(int_wt), base_sha)
+    _git(repo, "worktree", "add", "-b", "rika/swarm/swm/t1_a1", str(worker_wt), base_sha)
+    (worker_wt / "src" / "app.py").write_text("VALUE = 99\n", encoding="utf-8")
+    _git(worker_wt, "commit", "-a", "-m", "worker edit")
+
+    db.create_swarm_run(
+        run_id="swm", goal_md="g", base_branch="main", base_commit=base_sha,
+        integration_branch="rika/swarm/swm/integration", integration_worktree=str(int_wt),
+        orchestrator_agent="agy", verifier_agent="codex", max_total_workers=1,
+        review_plan=False, lease_token=token,
+    )
+    t1 = db.upsert_swarm_tasks("swm", new_tasks=[{
+        "task_key": "t1", "title": "T1", "description": "", "acceptance_criteria": [],
+        "allowed_paths": ["src/app.py"], "depends_on": [], "preferred_agent": None, "priority": 100,
+    }], updates=[], lease_token=token)[0]
+    tid = int(t1["id"])
+    db.update_swarm_task(tid, status="VERIFYING", lease_token=token)
+    att_id = db.create_swarm_attempt(tid, "swm", 1, "codex", start_commit=base_sha, worktree_path=str(worker_wt), lease_token=token)
+
+    runtime = swarm_mod._SwarmRuntime(
+        repo_root=repo, rika_dir=repo / ".rika", real_rika=Path(os.path.realpath(repo / ".rika")),
+        cfg=cfg, db=db, run_id="swm", lease_token=token, wake_event=asyncio.Event(), on_event=None,
+    )
+    verdict = SwarmVerdictBlock(verdict="FINISHED", summary="good")
+
+    # Precondition finalize=False rolls integration worktree HEAD back to base_sha
+    with monkeypatch.context() as mp:
+        mp.setattr(db, "finalize_swarm_task_merge", lambda **kw: False)
+        ok = asyncio.run(runtime._atomic_merge_under_lock(
+            task_id=tid, attempt_id=att_id, attempt_no=1, retry_count=0,
+            worker_wt=worker_wt, worker_branch="rika/swarm/swm/t1_a1",
+            verifier_agent="agy", is_cross_cli=True, verdict=verdict,
+            last_seen_int_head=base_sha, tier1_status="PASSED", tier1_summary="ok",
+            diff_rel=".rika/artifacts/d.diff", slot_env={}, ver_log_path=tmp_path / "ver.log",
+            diff_text="+VALUE = 99\n",
+        ))
+        assert ok is False
+        assert _git(int_wt, "rev-parse", "HEAD").stdout.strip() == base_sha
+
+    # Post-commit non-fatal memory error keeps merge committed and returns True
+    with monkeypatch.context() as mp:
+        mp.setattr(swarm_mod, "sync_memory_md", lambda *a, **kw: (_ for _ in ()).throw(OSError("disk hiccup")))
+        ok2 = asyncio.run(runtime._atomic_merge_under_lock(
+            task_id=tid, attempt_id=att_id, attempt_no=1, retry_count=0,
+            worker_wt=worker_wt, worker_branch="rika/swarm/swm/t1_a1",
+            verifier_agent="agy", is_cross_cli=True, verdict=verdict,
+            last_seen_int_head=base_sha, tier1_status="PASSED", tier1_summary="ok",
+            diff_rel=".rika/artifacts/d.diff", slot_env={}, ver_log_path=tmp_path / "ver.log",
+            diff_text="+VALUE = 99\n",
+        ))
+        assert ok2 is True
+        assert db.get_swarm_task(tid)["status"] == "FINISHED"
+    db.release_lease(token)
+

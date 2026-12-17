@@ -1583,5 +1583,52 @@ def test_pre_wal_and_transactional_lease_guards(tmp_path: Path) -> None:
     db.release_lease(token)
 
 
+def test_finalize_swarm_task_merge_atomic_and_unredacted_keys(tmp_path: Path) -> None:
+    from rika.blackboard import init_blackboard
+    from rika.db import Database, ReadOnlyDatabase
+    from rika.proc import get_process_create_time
+    from rika.queries import _SWARM_UNREDACTED_KEYS
+
+    assert "handoff_md" not in _SWARM_UNREDACTED_KEYS
+    rika_dir = init_blackboard(tmp_path)
+    db = Database(rika_dir / "state.sqlite")
+    token = db.acquire_lease("swarm", os.getpid(), get_process_create_time(os.getpid()), ttl_sec=60)
+    run = db.create_swarm_run(
+        run_id="r1", goal_md="g", base_branch="main", base_commit="c0",
+        integration_branch="rika/swarm/r1/integration", integration_worktree=str(tmp_path),
+        orchestrator_agent="agy", verifier_agent="codex", max_total_workers=1,
+        review_plan=False, lease_token=token,
+    )
+    run_id = str(run["id"])
+    t1 = db.upsert_swarm_tasks(run_id, new_tasks=[{
+        "task_key": "t1", "title": "T1", "description": "", "acceptance_criteria": [],
+        "allowed_paths": ["src"], "depends_on": [], "preferred_agent": None, "priority": 100,
+    }], updates=[], lease_token=token)[0]
+    tid = int(t1["id"])
+    att_id = db.create_swarm_attempt(tid, run_id, 1, "codex", start_commit="c0", lease_token=token)
+
+    assert db.finalize_swarm_task_merge(
+        run_id=run_id, task_id=tid, attempt_id=att_id, merged_base_commit="c0", merged_commit="c1",
+        handoff_md="Changed src/a.py", tier1_status="PASSED", tier1_summary="ok",
+        verifier_agent="agy", cross_cli_verified=True, tier2_summary="ok",
+        diff_path=".rika/artifacts/d.diff", lease_token=token,
+    ) is False
+
+    db.update_swarm_task(tid, status="VERIFYING", lease_token=token)
+    assert db.finalize_swarm_task_merge(
+        run_id=run_id, task_id=tid, attempt_id=att_id, merged_base_commit="c0", merged_commit="c1",
+        handoff_md="Changed src/a.py", tier1_status="PASSED", tier1_summary="ok",
+        verifier_agent="agy", cross_cli_verified=True, tier2_summary="ok",
+        diff_path=".rika/artifacts/d.diff", lease_token=token,
+    ) is True
+    got = ReadOnlyDatabase(rika_dir / "state.sqlite").get_swarm_task(tid)
+    assert got is not None
+    assert got["status"] == "FINISHED"
+    assert got["handoff_md"] == "Changed src/a.py"
+    assert got["merged_base_commit"] == "c0"
+    db.release_lease(token)
+
+
+
 
 
