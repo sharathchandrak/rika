@@ -789,6 +789,7 @@
   function setActionsDisabled(disabled) {
     actionInFlight = Boolean(disabled);
     updateActionAvailability(lastSnapshot);
+    updateSwarmAvailability(lastSnapshot, lastSwarmState);
   }
 
   function setSseStatus(label, variant) {

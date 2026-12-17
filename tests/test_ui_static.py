@@ -3672,6 +3672,7 @@ let currentSwarmState = {
 
 const fetchCalls = [];
 let return409ForCancel = false;
+let pendingCleanPromise = null;
 const fetch = (url, opts = {}) => {
   const method = (opts && opts.method) || "GET";
   const body = opts && opts.body ? JSON.parse(opts.body) : null;
@@ -3725,6 +3726,9 @@ const fetch = (url, opts = {}) => {
       status: 202,
       json: async () => ({ run_id: "sw-1", status: "RUNNING" }),
     });
+  }
+  if (url === "/api/clean" && pendingCleanPromise) {
+    return pendingCleanPromise();
   }
   if (url === "/api/swarm/cancel") {
     if (return409ForCancel) {
@@ -4460,6 +4464,58 @@ function assertCleanFeedback(expectedSubstring, expectedClass) {
   return409ForCancel = false;
   assert.ok(fetchCalls.some((c) => c.url === "/api/state" && c.method === "GET"), "409 must trigger fetchState()");
   assert.ok(fetchCalls.some((c) => c.url === "/api/swarm" && c.method === "GET"), "409 must trigger fetchSwarmState()");
+
+  // 13) setActionsDisabled syncs Swarm availability immediately on start and finally() on non-409/network failure
+  const unlockedSwarm = JSON.parse(JSON.stringify(currentSwarmState));
+  unlockedSwarm.run.status = "COMPLETED";
+  latestEventSource.emit("snapshot", { data: JSON.stringify(currentState) });
+  latestEventSource.emit("swarm", { data: JSON.stringify(unlockedSwarm) });
+  assert.strictEqual(elements["swarm-start-btn"].disabled, false);
+  assert.strictEqual(elements["swarm-config-btn"].disabled, false);
+  assert.strictEqual(elements["swarm-clean-btn"].disabled, false);
+
+  let resolveCleanHttp500 = null;
+  pendingCleanPromise = () => new Promise((resolve) => {
+    resolveCleanHttp500 = resolve;
+  });
+  elements["clean-form"].dispatchEvent("submit");
+  assert.strictEqual(elements["swarm-start-btn"].disabled, true, "postAction start must lock swarm-start-btn immediately");
+  assert.strictEqual(elements["swarm-start-btn"].title, "Action in progress");
+  assert.strictEqual(elements["swarm-config-btn"].disabled, true);
+  assert.strictEqual(elements["swarm-clean-btn"].disabled, true);
+
+  // Mid-flight SSE update keeps mutating swarm controls locked while actionInFlight is true
+  latestEventSource.emit("snapshot", { data: JSON.stringify(currentState) });
+  assert.strictEqual(elements["swarm-start-btn"].disabled, true);
+  assert.strictEqual(elements["swarm-start-btn"].title, "Action in progress");
+
+  // Non-409 HTTP 500 skips fetchState/fetchSwarmState; finally() must unlock swarm buttons without another SSE tick
+  resolveCleanHttp500({
+    ok: false,
+    status: 500,
+    json: async () => ({ error: "Clean failed" }),
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  pendingCleanPromise = null;
+  assert.strictEqual(elements["swarm-start-btn"].disabled, false, "finally() must unlock swarm-start-btn after 500");
+  assert.strictEqual(elements["swarm-config-btn"].disabled, false, "finally() must unlock swarm-config-btn after 500");
+  assert.strictEqual(elements["swarm-clean-btn"].disabled, false, "finally() must unlock swarm-clean-btn after 500");
+
+  // Network rejection after mid-flight SSE must also unlock via finally()
+  let rejectCleanNet = null;
+  pendingCleanPromise = () => new Promise((_, reject) => {
+    rejectCleanNet = reject;
+  });
+  elements["clean-form"].dispatchEvent("submit");
+  assert.strictEqual(elements["swarm-start-btn"].disabled, true);
+  latestEventSource.emit("swarm", { data: JSON.stringify(unlockedSwarm) });
+  assert.strictEqual(elements["swarm-start-btn"].disabled, true);
+  rejectCleanNet(new Error("Network down"));
+  await new Promise((r) => setTimeout(r, 15));
+  pendingCleanPromise = null;
+  assert.strictEqual(elements["swarm-start-btn"].disabled, false, "finally() must unlock swarm-start-btn after network error");
+  assert.strictEqual(elements["swarm-config-btn"].disabled, false);
+  assert.strictEqual(elements["swarm-clean-btn"].disabled, false);
 
   console.log("PASS");
 })().catch((err) => {
