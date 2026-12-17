@@ -435,12 +435,109 @@ def test_streaming_secret_redactor_boundaries_and_unclosed_pem() -> None:
     assert "supersecretvalue" not in out2
 
     big = r.feed(("x" * 65_540) + "-----BEGIN RSA PRIV")
-    assert "... [truncated]" in big or len(big) > 0
+    assert len(big) == 65_540
+    assert "... [truncated]" not in big
     rest = r.feed("ATE KEY-----\nSECRET_KEY_BODY_MATERIAL\n")
     assert "SECRET_KEY_BODY_MATERIAL" not in rest
     flushed = r.flush()
     assert "SECRET_KEY_BODY_MATERIAL" not in flushed
     assert "PRIVATE KEY" not in flushed
+
+
+def test_streaming_secret_redactor_64kib_truncation_and_discard_until_newline() -> None:
+    from rika.blackboard import StreamingSecretRedactor
+
+    # 1) Non-PEM >= 65_536 overflow emits " ... [truncated]", discards until "\n", then emits "\n".
+    r = StreamingSecretRedactor()
+    overflow = r.feed("a" * 65_536)
+    assert overflow == ("a" * 65_536) + " ... [truncated]"
+    assert r._discard_until_newline is True
+    assert r.feed("discarded_chunk_with_secret_sk-1234567890") == ""
+    after_nl = r.feed("more_discarded\nnext_line Bearer mysecret99\n")
+    assert after_nl == "\nnext_line Bearer [REDACTED]\n"
+    assert r._discard_until_newline is False
+    assert "discarded" not in after_nl
+    assert "mysecret99" not in after_nl
+    assert r.flush() == ""
+
+    # 2) flush() returns "\n" and resets _discard_until_newline when still active.
+    r2 = StreamingSecretRedactor()
+    trunc = r2.feed("b" * 70_000)
+    assert trunc.endswith(" ... [truncated]")
+    assert r2._discard_until_newline is True
+    assert r2.feed("ignored_without_newline") == ""
+    assert r2.flush() == "\n"
+    assert r2._discard_until_newline is False
+    assert r2._buf == ""
+    assert r2._in_pem is False
+    assert r2.feed("clean\n") == "clean\n"
+
+
+def test_streaming_secret_redactor_multi_pem_split_dashes_flush_and_multiword_tokens() -> None:
+    from rika.blackboard import StreamingSecretRedactor
+
+    # 1) Multi-PEM closed blocks on the same line: BEGIN..END..safe..BEGIN..END
+    r_multi = StreamingSecretRedactor()
+    multi_out = r_multi.feed(
+        "pre -----BEGIN PRIVATE KEY-----body1-----END PRIVATE KEY-----"
+        " safe_mid "
+        "-----BEGIN RSA PRIVATE KEY-----body2-----END RSA PRIVATE KEY----- post\n"
+    )
+    assert multi_out == "pre [REDACTED] safe_mid [REDACTED] post\n"
+    assert r_multi.flush() == ""
+
+    # 2) Multi-PEM ending in unclosed BEGIN: BEGIN..END..BEGIN
+    r_unclosed_second = StreamingSecretRedactor()
+    out_unclosed = r_unclosed_second.feed(
+        "ok1 -----BEGIN PRIVATE KEY-----b1-----END PRIVATE KEY-----"
+        " safe_between "
+        "-----BEGIN EC PRIVATE KEY-----UNCLOSED_BODY_1\n"
+    )
+    assert out_unclosed == "ok1 [REDACTED] safe_between [REDACTED]"
+    assert r_unclosed_second.feed("UNCLOSED_BODY_2\n") == ""
+    assert r_unclosed_second.flush() == ""
+
+    # 3) Trailing "-----" and 1..4 "-" dash-only split-opener sentinels at >= 64 KiB boundary
+    for sentinel, rest_opener in (
+        ("-----", "BEGIN PRIVATE KEY-----\nSECRET_SENTINEL_5\n"),
+        ("----", "-BEGIN PRIVATE KEY-----\nSECRET_SENTINEL_4\n"),
+        ("---", "--BEGIN PRIVATE KEY-----\nSECRET_SENTINEL_3\n"),
+        ("-", "----BEGIN PRIVATE KEY-----\nSECRET_SENTINEL_1\n"),
+    ):
+        r_dash = StreamingSecretRedactor()
+        head = r_dash.feed(("y" * 65_540) + sentinel)
+        assert head == "y" * 65_540
+        tail = r_dash.feed(rest_opener)
+        assert tail == "[REDACTED]"
+        assert "SECRET_SENTINEL" not in tail
+        assert r_dash.flush() == ""
+
+    # 4) flush() on _in_pem tail containing END + trailing secret
+    r_flush_end = StreamingSecretRedactor()
+    assert r_flush_end.feed("-----BEGIN PRIVATE KEY-----\nKEY_BODY\n") == "[REDACTED]"
+    assert r_flush_end.feed("MORE_BODY-----END PRIVATE KEY----- Authorization: Bearer tok_flush_secret") == ""
+    flushed_end = r_flush_end.flush()
+    assert flushed_end == " Authorization: Bearer [REDACTED]"
+    assert "tok_flush_secret" not in flushed_end
+    assert "KEY_BODY" not in flushed_end
+
+    # 5) flush() on unclosed PEM without trailing "\n" (both single-chunk and already _in_pem)
+    r_unclosed_noln = StreamingSecretRedactor()
+    assert r_unclosed_noln.feed("hdr -----BEGIN PRIVATE KEY-----BODY_NO_NL") == ""
+    assert r_unclosed_noln.flush() == "hdr [REDACTED]"
+
+    r_in_pem_noln = StreamingSecretRedactor()
+    assert r_in_pem_noln.feed("-----BEGIN PRIVATE KEY-----\n") == "[REDACTED]"
+    assert r_in_pem_noln.feed("BODY_NO_NL") == ""
+    assert r_in_pem_noln.flush() == ""
+
+    # 6) Multi-word tokens split across chunks
+    r_auth = StreamingSecretRedactor()
+    assert r_auth.feed("Authorization: Bea") == ""
+    assert r_auth.feed("rer super_") == ""
+    assert r_auth.feed("secret_value\nBearer ") == "Authorization: Bearer [REDACTED]\n"
+    assert r_auth.feed("another_tok_99\n") == "Bearer [REDACTED]\n"
+
 
 
 

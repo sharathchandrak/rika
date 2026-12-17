@@ -1975,6 +1975,225 @@ def test_agy_6tuple_deltas_normalized_captions_and_preserved_result_text() -> No
     )
     assert ev_err[0][2] == "error" and "Quota hit" in (ev_err[0][3] or "")
 
+    # Verify on_stdout_events delegates cleanly to on_stdout_stream_events slicing [:5]
+    sample_lines = [
+        '{"event":"init","conversation_id":"c-5tuple","init":{"model":"gemini-4"}}',
+        '{"event":"step_update","step_update":{"step_type":"user_input","state":"DONE"}}',
+        '{"event":"step_update","step_update":{"step_type":"thought","state":"DONE"}}',
+        '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"chunk"}}',
+        '{"event":"step_update","step_update":{"step_type":"tool","tool_name":"read_file","state":"DONE"}}',
+        '{"event":"result","result":{"status":"SUCCESS"}}',
+        "plain non-json stdout",
+    ]
+    for mode_val in ("READ_ONLY", "WORKTREE_WRITE"):
+        p_stream = _AgyTurnParser()
+        p_5tup = _AgyTurnParser()
+        for sample in sample_lines:
+            expected_5 = [item[:5] for item in p_stream.on_stdout_stream_events(sample, mode=mode_val)]
+            actual_5 = p_5tup.on_stdout_events(sample, mode=mode_val)
+            assert actual_5 == expected_5
+            assert all(len(t) == 5 for t in actual_5)
+
+
+def test_run_turn_delta_redactor_flush_boundaries_and_tuple_dispatch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rika.adapters.base import ParsedTurnOutcome
+
+    # 1) 6-tuple parser: stderr/status/tool do NOT flush buffered delta_redactor;
+    #    whitespace deltas (" ", "\n") are preserved; non-delta stdout, terminal
+    #    done/error, and EOF each flush with (activity=None, detail=None, sub_activity=None, delta=True).
+    fake_stream_cli = _write_fake_cli(
+        tmp_path,
+        "agy_stream_flush",
+        "import sys, time\n"
+        "print('DELTA:Auth', flush=True)\n"
+        "time.sleep(0.05)\n"
+        "print('STDERR_NOTE', file=sys.stderr, flush=True)\n"
+        "time.sleep(0.05)\n"
+        "print('STATUS_NOTE', flush=True)\n"
+        "print('TOOL_NOTE', flush=True)\n"
+        "print('DELTA:orization: Bearer split_secret_99', flush=True)\n"
+        "print('DELTA_SPACE', flush=True)\n"
+        "print('DELTA_NL', flush=True)\n"
+        "print('DELTA:pre_plain=sk-1234567890abcdef', flush=True)\n"
+        "print('NON_DELTA_STDOUT', flush=True)\n"
+        "print('DELTA:pre_done=sk-done1234567890', flush=True)\n"
+        "print('DONE_NOTE', flush=True)\n",
+    )
+    _patch_fake_binary(monkeypatch, {"agy": fake_stream_cli})
+
+    class _SixTupleFlushParser:
+        def on_stdout_stream_events(self, line: str, *, mode: str):
+            del mode
+            if line.startswith("DELTA:"):
+                return [("stdout", line[len("DELTA:") :], "thinking", "Drafting output", None, True)]
+            if line == "DELTA_SPACE":
+                return [("stdout", " ", "thinking", "Drafting output", None, True)]
+            if line == "DELTA_NL":
+                return [("stdout", "\n", "thinking", "Drafting output", None, True)]
+            if line == "STATUS_NOTE":
+                return [("status", "thinking", "thinking", "Reasoning...", None, False)]
+            if line == "TOOL_NOTE":
+                return [("tool", "read_file", "reading", "read_file", "read_file", False)]
+            if line == "NON_DELTA_STDOUT":
+                return [("stdout", "PLAIN_STDOUT", None, None, None, False)]
+            if line == "DONE_NOTE":
+                return [("status", "result status=SUCCESS", "done", "Turn completed", None, False)]
+            return []
+
+        def finalize(self, output: RunOutput) -> ParsedTurnOutcome:
+            del output
+            return ParsedTurnOutcome(cli_session_id="s-6t", is_error=False, response_text="ok")
+
+    adapter = AgyAdapter("agy", AgentProfileConfig(adapter="agy"))
+    monkeypatch.setattr(adapter, "new_turn_parser", lambda _st: _SixTupleFlushParser())
+    events_1: list[StreamEvent] = []
+    log_1 = tmp_path / "streams" / "six_tuple_done.ndjson"
+    res_1 = asyncio.run(
+        adapter.run_turn(
+            "hi",
+            cwd=tmp_path,
+            staging_dir=tmp_path / "st_6t_1",
+            stream_log_path=log_1,
+            mode="READ_ONLY",
+            on_event=events_1.append,
+        )
+    )
+    assert res_1.status == "OK"
+    assert [
+        (ev.kind, ev.text, ev.activity, ev.detail, ev.sub_activity, ev.delta)
+        for ev in events_1
+    ] == [
+        ("stdout", "", "thinking", "Drafting output", None, True),
+        ("stderr", "STDERR_NOTE", None, None, None, False),
+        ("status", "thinking", "thinking", "Reasoning...", None, False),
+        ("tool", "read_file", "reading", "read_file", "read_file", False),
+        ("stdout", "", "thinking", "Drafting output", None, True),
+        ("stdout", "", "thinking", "Drafting output", None, True),
+        ("stdout", "Authorization: Bearer [REDACTED] \n", "thinking", "Drafting output", None, True),
+        ("stdout", "", "thinking", "Drafting output", None, True),
+        ("stdout", "pre_plain=[REDACTED]", None, None, None, True),
+        ("stdout", "PLAIN_STDOUT", None, None, None, False),
+        ("stdout", "", "thinking", "Drafting output", None, True),
+        ("stdout", "pre_done=[REDACTED]", None, None, None, True),
+        ("status", "result status=SUCCESS", "done", "Turn completed", None, False),
+    ]
+    assert "split_secret_99" not in log_1.read_text(encoding="utf-8")
+
+    # 2) Terminal error flushes buffered delta strictly before error, and EOF flushes
+    #    non-empty whitespace delta ("   ") without dropping it (even with activity=None).
+    fake_err_eof_cli = _write_fake_cli(
+        tmp_path,
+        "agy_err_eof",
+        "print('DELTA:pre_err=sk-err1234567890', flush=True)\n"
+        "print('ERROR_NOTE', flush=True)\n"
+        "print('DELTA_WS', flush=True)\n",
+    )
+    _patch_fake_binary(monkeypatch, {"agy": fake_err_eof_cli})
+
+    class _ErrAndEofParser:
+        def on_stdout_stream_events(self, line: str, *, mode: str):
+            del mode
+            if line.startswith("DELTA:"):
+                return [("stdout", line[len("DELTA:") :], "thinking", "Drafting output", None, True)]
+            if line == "ERROR_NOTE":
+                return [("status", "result status=ERROR", "error", "Backend failure", None, False)]
+            if line == "DELTA_WS":
+                return [("stdout", "   ", None, None, None, True)]
+            return []
+
+        def finalize(self, output: RunOutput) -> ParsedTurnOutcome:
+            del output
+            return ParsedTurnOutcome(
+                cli_session_id="s-err",
+                is_error=True,
+                response_text=None,
+                error_detail="Backend failure",
+            )
+
+    monkeypatch.setattr(adapter, "new_turn_parser", lambda _st: _ErrAndEofParser())
+    events_2: list[StreamEvent] = []
+    res_2 = asyncio.run(
+        adapter.run_turn(
+            "hi",
+            cwd=tmp_path,
+            staging_dir=tmp_path / "st_6t_2",
+            stream_log_path=tmp_path / "streams" / "six_tuple_err_eof.ndjson",
+            mode="READ_ONLY",
+            on_event=events_2.append,
+        )
+    )
+    assert res_2.status == "ERROR"
+    assert [
+        (ev.kind, ev.text, ev.activity, ev.detail, ev.sub_activity, ev.delta)
+        for ev in events_2
+    ] == [
+        ("stdout", "", "thinking", "Drafting output", None, True),
+        ("stdout", "pre_err=[REDACTED]", None, None, None, True),
+        ("status", "result status=ERROR", "error", "Backend failure", None, False),
+        ("stdout", "   ", None, None, None, True),
+    ]
+
+    # 3) 5-tuple on_stdout_events and 2-tuple on_stdout_line parsers both emit delta=False.
+    fake_legacy_cli = _write_fake_cli(
+        tmp_path,
+        "agy_tuple_fallback",
+        "print('ONE', flush=True)\n",
+    )
+    _patch_fake_binary(monkeypatch, {"agy": fake_legacy_cli})
+
+    class _FiveTupleParser:
+        def on_stdout_events(self, line: str, *, mode: str):
+            del mode
+            return [("stdout", line, "thinking", "Five tuple", "step")]
+
+        def finalize(self, output: RunOutput) -> ParsedTurnOutcome:
+            del output
+            return ParsedTurnOutcome(cli_session_id=None, is_error=False, response_text="ok")
+
+    class _TwoTupleParser:
+        def on_stdout_line(self, line: str):
+            return [("stdout", line)]
+
+        def finalize(self, output: RunOutput) -> ParsedTurnOutcome:
+            del output
+            return ParsedTurnOutcome(cli_session_id=None, is_error=False, response_text="ok")
+
+    monkeypatch.setattr(adapter, "new_turn_parser", lambda _st: _FiveTupleParser())
+    events_5t: list[StreamEvent] = []
+    asyncio.run(
+        adapter.run_turn(
+            "hi",
+            cwd=tmp_path,
+            staging_dir=tmp_path / "st_5t",
+            stream_log_path=tmp_path / "streams" / "five_tuple.ndjson",
+            mode="READ_ONLY",
+            on_event=events_5t.append,
+        )
+    )
+    assert [(ev.kind, ev.text, ev.activity, ev.detail, ev.sub_activity, ev.delta) for ev in events_5t] == [
+        ("stdout", "ONE", "thinking", "Five tuple", "step", False)
+    ]
+
+    monkeypatch.setattr(adapter, "new_turn_parser", lambda _st: _TwoTupleParser())
+    events_2t: list[StreamEvent] = []
+    asyncio.run(
+        adapter.run_turn(
+            "hi",
+            cwd=tmp_path,
+            staging_dir=tmp_path / "st_2t",
+            stream_log_path=tmp_path / "streams" / "two_tuple.ndjson",
+            mode="READ_ONLY",
+            on_event=events_2t.append,
+        )
+    )
+    assert [(ev.kind, ev.text, ev.activity, ev.detail, ev.sub_activity, ev.delta) for ev in events_2t] == [
+        ("stdout", "ONE", None, None, None, False)
+    ]
+
+
 
 
 
