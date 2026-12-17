@@ -626,26 +626,31 @@ def read_hot_context(repo_root: Path) -> dict[str, Any]:
     }
 
 
-def collect_room_state(repo_root: Path) -> dict[str, Any]:
-    """Assemble full `v0.1.0`-compatible room state payload in a single read-only snapshot."""
-    repo_root, rika_dir, real_rika, db_path, cfg, artifacts_info = _prepare_room_access(repo_root)
-    brief_md, manifest_md = _read_hot_docs(rika_dir, real_rika)
-
-    with ReadOnlyDatabase(db_path).snapshot() as ro_db:
-        summary = _build_summary_components(repo_root, cfg, ro_db, artifacts_info=artifacts_info)
-        decisions = ro_db.list_decisions()
-        rounds = sorted(ro_db.list_rounds(), key=lambda r: int(r["round_no"]))
-        events = ro_db.list_events()
-        round_agents = ro_db.list_round_agents()
-        lease_active = ro_db.is_lease_active()
-        total_turns_by_agent = ro_db.count_agent_total_turns()
-        active_by_agent: dict[str, dict[str, Any]] = {}
-        for row in ro_db.list_active_processes():
-            agent_name = str(row["agent_name"])
-            if agent_name in active_by_agent:
-                continue
-            if _is_process_alive(int(row["pid"]), row["process_create_time"]):
-                active_by_agent[agent_name] = row
+def _collect_room_state_in_snapshot(
+    *,
+    repo_root: Path,
+    rika_dir: Path,
+    cfg: RikaConfig,
+    artifacts_info: tuple[Path, Path] | None,
+    ro_db: ReadOnlyDatabase,
+    brief_md: str,
+    manifest_md: str,
+) -> dict[str, Any]:
+    """Collect the `12`-key room state payload using an already-open `ro_db` snapshot."""
+    summary = _build_summary_components(repo_root, cfg, ro_db, artifacts_info=artifacts_info)
+    decisions = ro_db.list_decisions()
+    rounds = sorted(ro_db.list_rounds(), key=lambda r: int(r["round_no"]))
+    events = ro_db.list_events()
+    round_agents = ro_db.list_round_agents()
+    lease_active = ro_db.is_lease_active()
+    total_turns_by_agent = ro_db.count_agent_total_turns()
+    active_by_agent: dict[str, dict[str, Any]] = {}
+    for row in ro_db.list_active_processes():
+        agent_name = str(row["agent_name"])
+        if agent_name in active_by_agent:
+            continue
+        if _is_process_alive(int(row["pid"]), row["process_create_time"]):
+            active_by_agent[agent_name] = row
 
     for agent in summary["agents"]:
         proc_row = active_by_agent.get(agent["name"])
@@ -711,6 +716,23 @@ def collect_room_state(repo_root: Path) -> dict[str, Any]:
         "artifacts": artifacts,
         "worktrees": summary["worktrees"],
     }
+
+
+def collect_room_state(repo_root: Path) -> dict[str, Any]:
+    """Assemble full `v0.1.0`-compatible room state payload in a single read-only snapshot."""
+    repo_root, rika_dir, real_rika, db_path, cfg, artifacts_info = _prepare_room_access(repo_root)
+    brief_md, manifest_md = _read_hot_docs(rika_dir, real_rika)
+
+    with ReadOnlyDatabase(db_path).snapshot() as ro_db:
+        return _collect_room_state_in_snapshot(
+            repo_root=repo_root,
+            rika_dir=rika_dir,
+            cfg=cfg,
+            artifacts_info=artifacts_info,
+            ro_db=ro_db,
+            brief_md=brief_md,
+            manifest_md=manifest_md,
+        )
 
 
 def read_round_delta(repo_root: Path, round_no: int) -> dict[str, Any]:
@@ -855,6 +877,32 @@ def _redact_swarm_value(value: Any, *, key: str | None = None) -> Any:
     return value
 
 
+def _read_swarm_state_in_snapshot(
+    ro_db: ReadOnlyDatabase,
+    *,
+    board_md: str,
+) -> dict[str, Any]:
+    """Read the `5`-key swarm state payload using an already-open `ro_db` snapshot."""
+    run = ro_db.get_latest_swarm_run()
+    if run is None:
+        tasks: list[dict[str, Any]] = []
+        controls: list[dict[str, Any]] = []
+        attempts: list[dict[str, Any]] = []
+    else:
+        run_id = str(run["id"])
+        tasks = ro_db.list_swarm_tasks(run_id)
+        controls = ro_db.list_swarm_controls(run_id)
+        attempts = ro_db.list_swarm_task_attempts(run_id)
+
+    return {
+        "run": _redact_swarm_value(run) if run is not None else None,
+        "tasks": [_redact_swarm_value(task) for task in tasks],
+        "controls": [_redact_swarm_value(ctrl) for ctrl in controls],
+        "attempts": [_redact_swarm_value(att) for att in attempts],
+        "board_md": board_md,
+    }
+
+
 def read_swarm_state(repo_root: Path) -> dict[str, Any]:
     """Read the latest swarm run, tasks, controls, attempts, and board in one snapshot."""
     _, rika_dir, real_rika, db_path = _prepare_db_access(repo_root)
@@ -866,24 +914,45 @@ def read_swarm_state(repo_root: Path) -> dict[str, Any]:
     )
 
     with ReadOnlyDatabase(db_path).snapshot() as ro_db:
-        run = ro_db.get_latest_swarm_run()
-        if run is None:
-            tasks: list[dict[str, Any]] = []
-            controls: list[dict[str, Any]] = []
-            attempts: list[dict[str, Any]] = []
-        else:
-            run_id = str(run["id"])
-            tasks = ro_db.list_swarm_tasks(run_id)
-            controls = ro_db.list_swarm_controls(run_id)
-            attempts = ro_db.list_swarm_task_attempts(run_id)
+        return _read_swarm_state_in_snapshot(ro_db, board_md=board_md)
 
+
+def read_memory_state(repo_root: Path) -> dict[str, Any]:
+    """Read empirical domain memories and memory configuration for `repo_root`."""
+    _, rika_dir, real_rika, db_path = _prepare_db_access(repo_root)
+    cfg = load_optional_config(rika_dir, real_rika=real_rika)
+    with ReadOnlyDatabase(db_path).snapshot() as ro_db:
+        entries = ro_db.list_domain_memories()
+    redacted_entries = [_redact_swarm_value(entry) for entry in entries]
     return {
-        "run": _redact_swarm_value(run) if run is not None else None,
-        "tasks": [_redact_swarm_value(task) for task in tasks],
-        "controls": [_redact_swarm_value(ctrl) for ctrl in controls],
-        "attempts": [_redact_swarm_value(att) for att in attempts],
-        "board_md": board_md,
+        "entries": redacted_entries,
+        "count": len(redacted_entries),
+        "enabled": bool(cfg.memory.enabled),
     }
+
+
+def _read_consistent_ui_bundle(repo_root: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Read room and swarm states together inside a single read-only SQLite snapshot."""
+    repo_root, rika_dir, real_rika, db_path, cfg, artifacts_info = _prepare_room_access(repo_root)
+    brief_md, manifest_md = _read_hot_docs(rika_dir, real_rika)
+    board_md = read_contained_text(
+        rika_dir / "SWARM_BOARD.md",
+        real_rika,
+        missing_is_ok=True,
+        redact=True,
+    )
+    with ReadOnlyDatabase(db_path).snapshot() as ro_db:
+        room_state = _collect_room_state_in_snapshot(
+            repo_root=repo_root,
+            rika_dir=rika_dir,
+            cfg=cfg,
+            artifacts_info=artifacts_info,
+            ro_db=ro_db,
+            brief_md=brief_md,
+            manifest_md=manifest_md,
+        )
+        swarm_state = _read_swarm_state_in_snapshot(ro_db, board_md=board_md)
+    return room_state, swarm_state
 
 
 def read_swarm_task_diff(
@@ -1047,6 +1116,7 @@ __all__ = [
     "prepare_domain_config",
     "read_contained_text",
     "read_hot_context",
+    "read_memory_state",
     "read_registered_artifact",
     "read_room_summary",
     "read_round_delta",

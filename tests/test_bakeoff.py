@@ -1915,5 +1915,55 @@ def test_bakeoff_clean_excludes_swarm_branches_and_staging_and_blocks_running_sw
     assert swarm_dir.is_dir()
 
 
+def test_bakeoff_injects_domain_memory_and_never_creates_or_touches_memory_md(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rika.bakeoff as bakeoff_mod
+    from rika.adapters import TurnResult
+    from rika.bakeoff import run_bakeoff
+    from rika.proc import get_process_create_time
+
+    repo, _ = _prepare_locked_git_repo(tmp_path, monkeypatch)
+    db = Database(repo / ".rika" / "state.sqlite")
+    token = db.acquire_lease("memory", os.getpid(), get_process_create_time(os.getpid()), ttl_sec=60)
+    db.upsert_domain_memory(
+        kind="convention",
+        title="Use src/ sys.path",
+        body="conftest body",
+        path_prefixes=["*"],
+        lease_token=token,
+    )
+    db.release_lease(token)
+    assert not (repo / ".rika" / "MEMORY.md").exists()
+    seen_prompt: list[str] = []
+
+    class _MemInspectAdapter:
+        def __init__(self, name: str) -> None:
+            self.agent_name = name
+
+        async def run_turn(self, prompt: str, *args: object, **kwargs: object) -> TurnResult:
+            del args, kwargs
+            seen_prompt.append(prompt)
+            return TurnResult(
+                status="OK",
+                cli_session_id=None,
+                artifact_path=None,
+                exit_code=0,
+                stderr_snippet="",
+                cooldown_sec=None,
+                duration_ms=5,
+            )
+
+    monkeypatch.setattr(
+        bakeoff_mod.worktrees,
+        "prepare_ready_adapters",
+        lambda cfg, ready, **kw: {n: (_MemInspectAdapter(n), n) for n in ready},
+    )
+    run_bakeoff(repo)
+    assert seen_prompt and "Use src/ sys.path" in seen_prompt[0]
+    assert not (repo / ".rika" / "MEMORY.md").exists()
+
+
+
 
 

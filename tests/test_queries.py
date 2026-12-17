@@ -1294,3 +1294,24 @@ def test_read_swarm_state_and_task_diff_containment(tmp_path: Path) -> None:
     with pytest.raises(ForbiddenPathError):
         read_swarm_task_diff(repo, t1_id)
 
+
+def test_consistent_ui_bundle_and_read_memory_state(tmp_path: Path) -> None:
+    from rika.blackboard import init_blackboard
+    from rika.db import Database
+    from rika.proc import get_process_create_time
+    from rika.queries import _read_consistent_ui_bundle, collect_room_state, read_memory_state, read_swarm_state
+
+    rika_dir = init_blackboard(tmp_path)
+    db = Database(rika_dir / "state.sqlite")
+    token = db.acquire_lease("memory", os.getpid(), get_process_create_time(os.getpid()), ttl_sec=60)
+    db.upsert_domain_memory(kind="convention", title="C1", body="B1", path_prefixes=["*"], lease_token=token)
+    db.release_lease(token)
+
+    assert len(collect_room_state(tmp_path)) == 12
+    assert len(read_swarm_state(tmp_path)) == 5
+    mem_state = read_memory_state(tmp_path)
+    assert mem_state["count"] == 1 and mem_state["enabled"] is True
+    room, swarm = _read_consistent_ui_bundle(tmp_path)
+    assert len(room) == 12 and len(swarm) == 5
+
+

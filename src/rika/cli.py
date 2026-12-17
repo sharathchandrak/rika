@@ -1,4 +1,4 @@
-"""Rika CLI entrypoint (`init`, `doctor`, `status`, `council`, `critique`, `retry`, `lock`, `bakeoff`, `clean`, `swarm`, `ui`, `mcp`, `skill`)."""
+"""Rika CLI entrypoint (`init`, `doctor`, `status`, `council`, `critique`, `retry`, `lock`, `bakeoff`, `clean`, `swarm`, `memory`, `ui`, `mcp`, `skill`)."""
 
 from __future__ import annotations
 
@@ -37,6 +37,12 @@ swarm_app = typer.Typer(
     no_args_is_help=True,
 )
 app.add_typer(swarm_app, name="swarm")
+memory_app = typer.Typer(
+    name="memory",
+    help="Inspect and manage scoped empirical domain memory.",
+    no_args_is_help=True,
+)
+app.add_typer(memory_app, name="memory")
 
 _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "queries": ("rika.queries", None),
@@ -85,6 +91,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "UiServerHandle": ("rika.ui_server", "UiServerHandle"),
     "serve_ui": ("rika.ui_server", "serve_ui"),
     "run_stdio_server": ("rika.mcp_server", "run_stdio_server"),
+    "sync_memory_md": ("rika.memory", "sync_memory_md"),
 }
 
 _HANDLED_ERROR_SPECS: tuple[tuple[str, str, bool], ...] = (
@@ -1170,6 +1177,95 @@ def swarm_clean() -> None:
     _reject_if_nested("swarm clean")
     summary = _run_cli_action(lambda: _lazy("clean_swarm")(Path.cwd()))
     _echo_swarm_clean_summary(summary)
+
+
+@memory_app.command("list")
+def memory_list(
+    kind: Annotated[
+        str | None,
+        typer.Option(
+            "--kind",
+            help="Filter entries by kind ('convention' or 'invariant').",
+        ),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Emit machine-readable domain memory JSON.",
+        ),
+    ] = False,
+) -> None:
+    """List empirical domain memory entries (read-only)."""
+    _reject_if_nested("memory list")
+    kind_filter: str | None = None
+    if kind is not None:
+        kind_filter = kind.strip().lower()
+        if kind_filter not in ("convention", "invariant"):
+            typer.echo(
+                f"Error: invalid --kind '{kind}'. Expected 'convention' or 'invariant'.",
+                err=True,
+            )
+            raise typer.Exit(code=2)
+
+    queries_mod = _lazy("queries")
+    state = _run_cli_action(lambda: queries_mod.read_memory_state(Path.cwd()))
+    entries = list(state.get("entries") or [])
+    if kind_filter is not None:
+        entries = [entry for entry in entries if entry.get("kind") == kind_filter]
+
+    payload = {
+        "enabled": bool(state.get("enabled", True)),
+        "count": len(entries),
+        "entries": entries,
+    }
+    if json_output:
+        typer.echo(json.dumps(payload, indent=2))
+        return
+
+    typer.echo(f"Domain memory: enabled={payload['enabled']} count={payload['count']}")
+    if not entries:
+        typer.echo("  (none)")
+        return
+    for entry in entries:
+        prefixes = ", ".join(str(p) for p in (entry.get("path_prefixes") or ["*"]))
+        typer.echo(
+            f"  #{entry['id']} [{entry['kind']}] {entry['title']} "
+            f"(scope={prefixes}, hits={entry.get('hit_count', 1)})"
+        )
+        typer.echo(f"    {entry['body']}")
+
+
+@memory_app.command("clear")
+def memory_clear(
+    memory_id: Annotated[
+        int | None,
+        typer.Argument(
+            min=1,
+            help="Optional numeric memory ID to remove (clears all room memories if omitted).",
+        ),
+    ] = None,
+) -> None:
+    """Remove one or all empirical domain memory entries and sync `.rika/MEMORY.md`."""
+    _reject_if_nested("memory clear")
+
+    def _clear_action() -> int:
+        queries_mod = _lazy("queries")
+        resolved_root = queries_mod.resolve_repo_root(pinned_repo=Path.cwd())
+        db_path = resolved_root / ".rika" / "state.sqlite"
+        db = _lazy("Database")(db_path)
+        db.reconcile_startup_recovery(_lazy("reap_process_tree"))
+        create_time = _lazy("get_process_create_time")(os.getpid())
+        with db.lease_session("memory", os.getpid(), create_time, ttl_sec=30) as token:
+            cleared = db.clear_domain_memories(memory_id=memory_id, lease_token=token)
+            _lazy("sync_memory_md")(resolved_root, db, lease_token=token)
+        return cleared
+
+    cleared_count = _run_cli_action(_clear_action)
+    if memory_id is not None:
+        typer.echo(f"Cleared domain memory #{memory_id} ({cleared_count} removed).")
+    else:
+        typer.echo(f"Cleared all domain memories ({cleared_count} removed).")
 
 
 @app.command()

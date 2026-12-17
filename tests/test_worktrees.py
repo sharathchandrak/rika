@@ -537,3 +537,59 @@ def test_worktrees_git_validation_diff_cmd_failure_and_abort_on_heartbeat_done(
     assert (target_dir / "keep.txt").read_text(encoding="utf-8") == "keep"
     assert warn_sym == []
 
+
+def test_diff_tree_status_paths_handles_renames_c_escapes_and_missing_refs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rika.worktrees as worktrees_mod
+    from rika.worktrees import WorktreeOpError, diff_tree_status_paths, run_git
+
+    assert diff_tree_status_paths(tmp_path, None, "abc") == []
+    assert diff_tree_status_paths(tmp_path, "abc", "abc") == []
+
+    subprocess.run(["git", "init", "-b", "main"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "T"], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@t"], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "a.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "café file.py").write_text("q = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=tmp_path, check=True, capture_output=True)
+    subprocess.run(["git", "commit", "-m", "c1"], cwd=tmp_path, check=True, capture_output=True)
+    c1 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True, capture_output=True, text=True).stdout.strip()
+
+    subprocess.run(["git", "mv", "a.py", "a_renamed.py"], cwd=tmp_path, check=True, capture_output=True)
+    (tmp_path / "café file.py").write_text("q = 2\n", encoding="utf-8")
+    subprocess.run(["git", "commit", "-a", "-m", "c2"], cwd=tmp_path, check=True, capture_output=True)
+    c2 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=tmp_path, check=True, capture_output=True, text=True).stdout.strip()
+
+    statuses = diff_tree_status_paths(tmp_path, c1, c2)
+    assert ("A", "a_renamed.py") in statuses or any(p == "a_renamed.py" for _, p in statuses)
+    assert ("M", "café file.py") in statuses
+    with pytest.raises(WorktreeOpError):
+        diff_tree_status_paths(tmp_path, "0" * 40, c2)
+
+    # Verify R*/C* 2-path NUL token consumption and quoted-filename decoding
+    monkeypatch.setattr(
+        worktrees_mod,
+        "run_git",
+        lambda cwd, args, **kw: subprocess.CompletedProcess(
+            ["git", *args],
+            0,
+            b'R100\x00old.py\x00new_r.py\x00C100\x00src.py\x00new_c.py\x00M\x00q "file".py\x00',
+            b"",
+        ),
+    )
+    assert diff_tree_status_paths(tmp_path, c1, c2) == [
+        ("R", "new_r.py"),
+        ("C", "new_c.py"),
+        ("M", 'q "file".py'),
+    ]
+
+    # Verify run_git(..., timeout=...) translates TimeoutExpired to WorktreeOpError
+    def _raise_timeout(*args: Any, **kwargs: Any) -> Any:
+        raise subprocess.TimeoutExpired(cmd=["git", "status"], timeout=0.1)
+
+    monkeypatch.setattr(subprocess, "run", _raise_timeout)
+    with pytest.raises(WorktreeOpError, match="timed out"):
+        run_git(tmp_path, ["status"], timeout=0.1)
+
+

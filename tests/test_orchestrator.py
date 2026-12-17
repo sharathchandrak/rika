@@ -2187,3 +2187,47 @@ print(json.dumps({{"type": "result", "is_error": False, "result": resp, "session
     for cmd in ("council", "critique", "retry", "bakeoff"):
         check_swarm_phase_compatibility(db, command=cmd, error_cls=OrchestrationError)
 
+
+def test_orchestrator_injects_domain_memory_on_fresh_round_and_skips_resumed(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rika.config import load_config, save_config
+    from rika.orchestrator import run_council, run_critique
+    from rika.proc import get_process_create_time
+
+    _setup_cache_env(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    init_blackboard(repo)
+    db = Database(repo / ".rika" / "state.sqlite")
+    token = db.acquire_lease("memory", os.getpid(), get_process_create_time(os.getpid()), ttl_sec=60)
+    db.upsert_domain_memory(
+        kind="convention",
+        title="Always add src/ to sys.path",
+        body="Use conftest.py",
+        path_prefixes=["*"],
+        lease_token=token,
+    )
+    db.release_lease(token)
+
+    cfg = load_config(repo / ".rika")
+    cfg.agents["claude"] = AgentProfileConfig(adapter="claude", enabled=False)
+    save_config(repo / ".rika", cfg)
+    prompts_seen: Path = tmp_path / "prompts"
+    prompts_seen.mkdir()
+    fake_agy = _make_agy_script(
+        tmp_path,
+        f"Path({repr(str(prompts_seen))}).joinpath(f'agy_{{\"res\" if is_resume else \"fresh\"}}.txt').write_text(prompt, encoding='utf-8'); print(json.dumps({{'event':'result','result':{{'conversation_id':session_id,'status':'SUCCESS','response':{_brief_reply('S1','C1')!r}}}}}), flush=True)",
+    )
+    fake_codex = _make_codex_script(
+        tmp_path,
+        f"out_path.write_text({_brief_reply('S2','C2')!r}, encoding='utf-8'); print(json.dumps({{'type':'thread.started','thread_id':session_id}})); print(json.dumps({{'type':'item.completed','item':{{'type':'agent_message','text':{_brief_reply('S2','C2')!r}}}}}))",
+    )
+    _patch_fake_binaries(monkeypatch, {"agy": fake_agy, "codex": fake_codex})
+    run_council(repo, task="Design app")
+    run_critique(repo)
+    assert "Always add src/ to sys.path" in (prompts_seen / "agy_fresh.txt").read_text(encoding="utf-8")
+    assert "Always add src/ to sys.path" not in (prompts_seen / "agy_res.txt").read_text(encoding="utf-8")
+    assert not (repo / ".rika" / "MEMORY.md").exists()
+
+

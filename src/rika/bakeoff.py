@@ -19,6 +19,7 @@ from rika.adapters import ActivityState, BaseAdapter, StreamEvent, TurnResult
 from rika.blackboard import get_staging_root, get_worktree_root, redact_secrets
 from rika.config import RikaConfig
 from rika.db import Database, LeaseError
+from rika.memory import load_prompt_memory
 from rika.prompts import build_bakeoff_prompt
 from rika.queries import QueryError
 
@@ -932,10 +933,12 @@ def run_bakeoff(
             )
         except QueryError as exc:
             raise BakeoffError(str(exc)) from exc
+        repo_memory = load_prompt_memory(repo_root, cfg, db=db)
         prompt = build_bakeoff_prompt(
             brief_md=brief_md,
             decisions_md=decisions_md,
             spec_addendum=spec,
+            repo_memory=repo_memory,
         )
 
         candidate_results = asyncio.run(

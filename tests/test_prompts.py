@@ -595,5 +595,90 @@ def test_wrap_untrusted_data_and_swarm_prompts_enforce_nonced_isolation_and_no_s
     assert ("D" * 41) not in worker_bounded
 
 
+def test_prompt_memory_and_handoff_prefix_cache_and_sanitization() -> None:
+    from rika.prompts import (
+        build_bakeoff_prompt,
+        build_discussion_prompt,
+        build_swarm_orchestrator_prompt,
+        build_swarm_verifier_prompt,
+        build_swarm_worker_prompt,
+    )
+
+    clean = build_swarm_worker_prompt(
+        decisions_md="D-1",
+        task_key="t1",
+        title="T",
+        description="D",
+        acceptance_criteria=[],
+        allowed_paths=["src"],
+    )
+    assert clean.count("</rika_untrusted_data>") == 0
+
+    with_mem_and_handoff = build_swarm_worker_prompt(
+        decisions_md="D-1",
+        task_key="t1",
+        title="# H1\n```js",
+        description="> desc",
+        acceptance_criteria=["1. ok"],
+        allowed_paths=["src"],
+        repo_memory="Use src/ sys.path",
+        task_handoff="Upstream changed src/a.py",
+    )
+    assert with_mem_and_handoff.count("</rika_untrusted_data>") == 2
+    assert 'role="repo_memory"' in with_mem_and_handoff
+    assert 'role="task_handoff"' in with_mem_and_handoff
+    assert "```js" not in with_mem_and_handoff.split('role="repo_memory"')[0]
+
+    resumed = build_discussion_prompt(
+        mode="CRITIQUE",
+        round_no=2,
+        brief_md="B",
+        decisions_md="D",
+        manifest_md="M",
+        delta_md="Delta",
+        is_resumed=True,
+        repo_memory="Do not inject",
+    )
+    assert "Do not inject" not in resumed
+    fresh = build_discussion_prompt(
+        mode="CRITIQUE",
+        round_no=2,
+        brief_md="B",
+        decisions_md="D",
+        manifest_md="M",
+        delta_md="Delta",
+        is_resumed=False,
+        repo_memory="Inject fresh",
+    )
+    assert "Inject fresh" in fresh
+    assert (
+        fresh.index("## Artifact Manifest (MANIFEST.md)")
+        < fresh.index('role="repo_memory"')
+        < fresh.index("## Round 2 Task (CRITIQUE)")
+    )
+    assert "Inject bake" in build_bakeoff_prompt(brief_md="B", decisions_md="D", repo_memory="Inject bake")
+    assert (
+        build_swarm_orchestrator_prompt(
+            goal_md="G",
+            decisions_md="D",
+            board_md="B",
+            cycle_no=0,
+            repo_memory="Orch mem",
+        ).count("</rika_untrusted_data>")
+        == 2
+    )
+    assert (
+        "# Inject"
+        not in build_swarm_verifier_prompt(
+            task_key="t1",
+            title="# Inject",
+            acceptance_criteria=["- item"],
+            tier1_summary="PASS",
+            diff_text="d",
+        ).split("## Tier 1")[0]
+    )
+
+
+
 
 

@@ -735,7 +735,7 @@ def test_python_m_rika_and_cli_lazy_imports() -> None:
                 "'rika.adapters','rika.bakeoff','rika.blackboard',"
                 "'rika.cleanliness','rika.lock','rika.orchestrator',"
                 "'rika.proc','rika.ui_server','rika.queries','rika.mcp_server',"
-                "'rika.swarm','rika.worktrees','rika.swarm_schemas'"
+                "'rika.swarm','rika.worktrees','rika.swarm_schemas','rika.memory'"
                 "} & set(sys.modules); "
                 "print(','.join(sorted(eager)))"
             ),
@@ -1323,5 +1323,41 @@ def test_cli_init_handles_lease_error_cleanly(tmp_path: Path, monkeypatch: pytes
         assert "Traceback" not in result.output
     finally:
         db.release_lease(token)
+
+
+def test_cli_memory_list_and_clear_lazy_and_nested_guard(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from typer.testing import CliRunner
+    from rika.blackboard import init_blackboard
+    from rika.cli import app
+    from rika.db import Database
+    from rika.memory import sync_memory_md
+    from rika.proc import get_process_create_time
+
+    rika_dir = init_blackboard(tmp_path)
+    db = Database(rika_dir / "state.sqlite")
+    token = db.acquire_lease("memory", os.getpid(), get_process_create_time(os.getpid()), ttl_sec=60)
+    mid = db.upsert_domain_memory(kind="convention", title="Conv A", body="Body A", path_prefixes=["*"], lease_token=token)
+    sync_memory_md(tmp_path, db, lease_token=token)
+    db.release_lease(token)
+
+    monkeypatch.chdir(tmp_path)
+    res_list = CliRunner().invoke(app, ["memory", "list", "--json"])
+    assert res_list.exit_code == 0 and "Conv A" in res_list.output
+    res_filtered = CliRunner().invoke(app, ["memory", "list", "--kind", "invariant", "--json"])
+    assert res_filtered.exit_code == 0 and json.loads(res_filtered.output)["count"] == 0
+    assert CliRunner().invoke(app, ["memory", "list", "--kind", "bogus"]).exit_code == 2
+
+    res_clear = CliRunner().invoke(app, ["memory", "clear", str(mid)])
+    assert res_clear.exit_code == 0
+    assert (rika_dir / "MEMORY.md").read_text(encoding="utf-8") == "# Domain Memory\n\n(none)\n"
+
+    # Clear all when empty also succeeds cleanly
+    res_clear_all = CliRunner().invoke(app, ["memory", "clear"])
+    assert res_clear_all.exit_code == 0
+
+    monkeypatch.setenv("RIKA_NESTED", "1")
+    assert CliRunner().invoke(app, ["memory", "clear"]).exit_code == 2
+    assert CliRunner().invoke(app, ["memory", "list"]).exit_code == 2
+
 
 

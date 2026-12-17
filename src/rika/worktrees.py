@@ -123,6 +123,7 @@ def run_git(
     *,
     env: dict[str, str] | None = None,
     text: bool = True,
+    timeout: float | None = None,
 ) -> subprocess.CompletedProcess[Any]:
     """Run `git -C <cwd> ...` without a shell using `DEVNULL` stdin."""
     kwargs: dict[str, Any] = {
@@ -132,10 +133,18 @@ def run_git(
         "env": env,
         "check": False,
     }
+    if timeout is not None:
+        kwargs["timeout"] = timeout
     if text:
         kwargs["encoding"] = "utf-8"
         kwargs["errors"] = "replace"
-    return subprocess.run(["git", "-C", str(cwd), *args], **kwargs)
+    try:
+        return subprocess.run(["git", "-C", str(cwd), *args], **kwargs)
+    except subprocess.TimeoutExpired as exc:
+        cmd_label = " ".join(args[:2]) if args else "command"
+        raise WorktreeOpError(
+            redact_secrets(f"git {cmd_label} timed out after {timeout}s")
+        ) from exc
 
 
 def ensure_within_root(
@@ -640,6 +649,71 @@ async def run_verification_checks(
         async with check_lock:
             return await _execute_checks()
     return await _execute_checks()
+
+
+def diff_tree_status_paths(
+    worktree_path: Path,
+    base_commit: str | None,
+    head_commit: str | None,
+    *,
+    timeout: float = 1.5,
+) -> list[tuple[str, str]]:
+    """Return `[(status, rel_posix_path), ...]` between `base_commit` and `head_commit`."""
+    base_ref = (base_commit or "").strip()
+    head_ref = (head_commit or "").strip()
+    if not base_ref or not head_ref or base_ref == head_ref:
+        return []
+
+    args = [
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "diff.renames=false",
+        "diff-tree",
+        "--no-commit-id",
+        "--name-status",
+        "--no-renames",
+        "-z",
+        "-r",
+        base_ref,
+        head_ref,
+    ]
+    try:
+        proc = run_git(worktree_path, args, text=False, timeout=timeout)
+    except OSError as exc:
+        raise WorktreeOpError(redact_secrets(f"git diff-tree failed: {exc}")) from exc
+
+    if proc.returncode != 0:
+        stderr_bytes = proc.stderr or b""
+        stdout_bytes = proc.stdout or b""
+        raw_err = (stderr_bytes or stdout_bytes).decode("utf-8", errors="replace").strip()
+        detail = truncate_snippet(raw_err or f"exit={proc.returncode}")
+        raise WorktreeOpError(
+            redact_secrets(f"git diff-tree failed (exit={proc.returncode}): {detail}")
+        )
+
+    raw_out = proc.stdout or b""
+    tokens = raw_out.split(b"\x00")
+    if tokens and tokens[-1] == b"":
+        tokens.pop()
+
+    statuses: list[tuple[str, str]] = []
+    idx = 0
+    while idx < len(tokens):
+        status_tok = tokens[idx].decode("utf-8", errors="replace").strip()
+        idx += 1
+        if not status_tok or idx >= len(tokens):
+            continue
+        kind = status_tok[0].upper()
+        if kind in ("R", "C"):
+            idx += 1
+            if idx >= len(tokens):
+                break
+        path_str = tokens[idx].decode("utf-8", errors="replace").replace("\\", "/")
+        idx += 1
+        if path_str:
+            statuses.append((kind, path_str))
+    return statuses
 
 
 def capture_git_diff_sync(

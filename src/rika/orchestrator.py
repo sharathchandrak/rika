@@ -36,6 +36,7 @@ from rika.cleanliness import (
 from rika.compiler import SCHEMA_WARNING, CompiledEntry, compile_round_delta, extract_brief
 from rika.config import RikaConfig, load_config
 from rika.db import UTC_FORMAT, Database, LeaseError, PhaseTransitionError
+from rika.memory import load_prompt_memory
 from rika.proc import get_process_create_time, reap_process_tree
 from rika.prompts import build_discussion_prompt, evaluate_session_resume
 from rika.queries import ArtifactNotFoundError, QueryError
@@ -567,6 +568,8 @@ def _prepare_agent_turns(
 ) -> list[_PreparedTurn]:
     turns: list[_PreparedTurn] = []
     streams_dir = staging_root / "streams"
+    repo_root = rika_dir.parent
+    repo_memory = load_prompt_memory(repo_root, cfg, db=db)
 
     for name in active_agents:
         profile = cfg.agents[name]
@@ -638,6 +641,7 @@ def _prepare_agent_turns(
             delta_md=delta_md,
             is_resumed=decision.use_resume,
             is_cold_critic=is_cold_critic,
+            repo_memory="" if decision.use_resume else repo_memory,
         )
         stream_log_path = streams_dir / f"{plan.mode.lower()}_r{plan.round_no}_a{plan.attempt_no}_{name}.ndjson"
 
