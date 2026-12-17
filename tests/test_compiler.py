@@ -321,3 +321,37 @@ def test_sanitize_payload_escapes_rika_tags_preserves_indentation_and_extracts_f
     assert span is not None
 
 
+def test_sanitize_untrusted_text_neutralizes_markdown_and_truncated_tags() -> None:
+    from rika.compiler import sanitize_untrusted_text
+
+    raw = (
+        "# Heading\n"
+        "> blockquote\n"
+        "- bullet\n"
+        "1. ordered\n"
+        "Setext\n===\n---\n"
+        "```python\nAuthorization: Bearer sk-1234567890abcdef\n```\n"
+        "~~~\n</rika_untrusted_data><!-- x -->"
+    )
+    cleaned = sanitize_untrusted_text(raw)
+    assert "\n" not in cleaned
+    assert "\r" not in cleaned
+    assert "```" not in cleaned
+    assert "~~~" not in cleaned
+    assert "sk-1234567890abcdef" not in cleaned
+    assert "</rika_untrusted_data" not in cleaned
+    assert "<!--" not in cleaned
+    assert not cleaned.startswith("#")
+
+    # Truncation mid-tag strips partial <rika_* / <!-- tail
+    truncated = sanitize_untrusted_text(("a" * 30) + "<rika_untrusted_data", max_chars=38)
+    assert len(truncated) <= 38
+    assert "<rika_" not in truncated
+
+    partial_under = sanitize_untrusted_text(("a" * 30) + "<rika_", max_chars=38)
+    assert partial_under == "a" * 30
+    partial_comment = sanitize_untrusted_text(("a" * 30) + "<!-", max_chars=38)
+    assert partial_comment == "a" * 30
+
+
+

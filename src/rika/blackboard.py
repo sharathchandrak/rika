@@ -10,8 +10,8 @@ from pathlib import Path
 from typing import Any
 
 from rika.config import load_config, write_default_config
-from rika.db import Database
-from rika.fs_safety import atomic_write_text
+from rika.db import Database, LeaseError, ReadOnlyDatabase
+from rika.fs_safety import assert_contained_dir, assert_contained_file, atomic_write_text
 
 REQUIRED_GITIGNORE_ENTRIES: tuple[str, ...] = (".rika/", ".worktrees/", "*.sqlite*")
 STARTER_BRIEF = "# Brief\n\n"
@@ -120,9 +120,21 @@ def get_worktree_root(repo_root: Path, configured_root: str = "") -> Path:
     return worktree_root
 
 
+def _assert_contained_gitignore(repo_root: Path) -> Path:
+    """Validate that `repo_root/.gitignore` is non-symlinked and contained inside `repo_root`."""
+    repo_path = Path(repo_root)
+    gitignore_path = repo_path / ".gitignore"
+    assert_contained_file(
+        gitignore_path,
+        Path(os.path.realpath(repo_path)),
+        missing_is_ok=True,
+    )
+    return gitignore_path
+
+
 def ensure_gitignore(repo_root: Path) -> list[str]:
     """Idempotently ensure Rika ignore entries exist in `repo_root/.gitignore`."""
-    gitignore_path = Path(repo_root) / ".gitignore"
+    gitignore_path = _assert_contained_gitignore(repo_root)
     if gitignore_path.exists():
         existing_text = gitignore_path.read_text(encoding="utf-8")
         existing_lines = {
@@ -309,7 +321,34 @@ def render_manifest_md(entries: list[str], max_chars: int) -> str:
 def init_blackboard(repo_root: Path) -> Path:
     """Idempotently initialize `.rika/`, starter docs, `.gitignore`, and `state.sqlite`."""
     repo_root = Path(repo_root)
+    _assert_contained_gitignore(repo_root)
+
+    real_repo = Path(os.path.realpath(repo_root))
     rika_dir = repo_root / ".rika"
+    assert_contained_dir(rika_dir, real_repo, missing_is_ok=True)
+    real_rika = Path(os.path.realpath(rika_dir))
+
+    for subdir in ("archive", "deltas", "artifacts"):
+        assert_contained_dir(rika_dir / subdir, real_rika, missing_is_ok=True)
+    for rel_file in (
+        Path("state.sqlite"),
+        Path("state.sqlite-wal"),
+        Path("state.sqlite-shm"),
+        Path("config.toml"),
+        Path("BRIEF.md"),
+        Path("DECISIONS.md"),
+        Path("MANIFEST.md"),
+        Path("MEMORY.md"),
+        Path("archive") / "decisions_archive.md",
+    ):
+        assert_contained_file(rika_dir / rel_file, real_rika, missing_is_ok=True)
+
+    db_path = rika_dir / "state.sqlite"
+    if ReadOnlyDatabase(db_path).is_lease_active():
+        raise LeaseError(
+            "Cannot initialize Rika domain while another command holds the room lease"
+        )
+
     rika_dir.mkdir(parents=True, exist_ok=True)
     for subdir in ("archive", "deltas", "artifacts"):
         (rika_dir / subdir).mkdir(parents=True, exist_ok=True)

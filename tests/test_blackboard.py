@@ -383,3 +383,44 @@ def test_starter_brief_placeholder_detection_and_model_cache_path(
         monkeypatch.setenv("XDG_CACHE_HOME", str(cache_dir))
     assert get_model_cache_path() == cache_dir / "rika" / "model_cache.json"
 
+
+def test_init_blackboard_containment_preflight_and_gitignore_symlink(tmp_path: Path) -> None:
+    from rika.blackboard import init_blackboard
+    from rika.db import Database, LeaseError
+    from rika.fs_safety import SymlinkEscapeError
+    from rika.proc import get_process_create_time
+
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret", encoding="utf-8")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    try:
+        (repo / ".gitignore").symlink_to(outside)
+    except OSError:
+        pytest.skip("Symlinks require privilege")
+
+    with pytest.raises(SymlinkEscapeError):
+        init_blackboard(repo)
+    assert not (repo / ".rika").exists()
+
+    repo2 = tmp_path / "repo2"
+    repo2.mkdir()
+    rika_dir = init_blackboard(repo2)
+    assert not (rika_dir / "MEMORY.md").exists()
+    db = Database(rika_dir / "state.sqlite")
+    token = db.acquire_lease("council", os.getpid(), get_process_create_time(os.getpid()), ttl_sec=60)
+    with pytest.raises(LeaseError):
+        init_blackboard(repo2)
+    db.release_lease(token)
+
+    # Symlinked .rika/MEMORY.md or state.sqlite-wal is caught by preflight
+    (rika_dir / "MEMORY.md").symlink_to(outside)
+    with pytest.raises(SymlinkEscapeError):
+        init_blackboard(repo2)
+    (rika_dir / "MEMORY.md").unlink()
+    (rika_dir / "state.sqlite-wal").symlink_to(outside)
+    with pytest.raises(SymlinkEscapeError):
+        init_blackboard(repo2)
+    (rika_dir / "state.sqlite-wal").unlink()
+
+

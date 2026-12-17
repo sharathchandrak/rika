@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from collections import deque
 from typing import Any, Literal
 
@@ -22,6 +23,7 @@ WINDOWS_RESERVED_NAMES: frozenset[str] = frozenset(
 )
 
 _GLOB_CHARS = frozenset("*?[]")
+_TASK_KEY_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$")
 _FORBIDDEN_SEGMENTS = frozenset({"", ".", ".."})
 _FORBIDDEN_META_SEGMENTS = frozenset({".git", ".rika"})
 
@@ -59,7 +61,7 @@ def _normalize_single_rel_path(raw: str) -> str | None:
         return None
     if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw):
         return None
-    if "\\" in raw or ":" in raw:
+    if "\\" in raw or ":" in raw or "`" in raw:
         return None
     if raw.startswith("/") or "//" in raw:
         return None
@@ -182,8 +184,10 @@ class SwarmPlanTask(BaseModel):
     @classmethod
     def _validate_key(cls, value: str) -> str:
         cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("task key must be non-empty")
+        if _TASK_KEY_RE.fullmatch(cleaned) is None:
+            raise ValueError(
+                "task key must match ^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$"
+            )
         return cleaned
 
     @field_validator("title")
@@ -243,8 +247,10 @@ class SwarmTaskUpdate(BaseModel):
     @classmethod
     def _validate_task_key(cls, value: str) -> str:
         cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("task_key must be non-empty")
+        if _TASK_KEY_RE.fullmatch(cleaned) is None:
+            raise ValueError(
+                "task_key must match ^[A-Za-z0-9][A-Za-z0-9_.:-]{0,79}$"
+            )
         return cleaned
 
     @field_validator("title")

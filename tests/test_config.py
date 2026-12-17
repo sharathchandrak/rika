@@ -442,3 +442,31 @@ def test_swarm_config_defaults_budget_fields_and_legacy_toml_tolerance(tmp_path:
     reloaded = load_config(custom_dir)
     assert reloaded == custom_cfg
 
+
+def test_memory_config_defaults_and_backward_compatible_toml(tmp_path: Path) -> None:
+    from rika.config import MemoryConfig, RikaConfig, load_config, write_default_config
+
+    cfg = RikaConfig()
+    assert cfg.memory.enabled is True
+    assert cfg.budgets.memory_max_chars == 3500
+    assert cfg.budgets.handoff_total_max_chars == 3000
+
+    with pytest.raises(ValidationError):
+        MemoryConfig(enabled=True, unknown_key=1)  # type: ignore[call-arg]
+
+    rika_dir = tmp_path / ".rika"
+    rika_dir.mkdir()
+    write_default_config(rika_dir)
+    loaded = load_config(rika_dir)
+    assert loaded.memory.enabled is True
+    assert loaded.budgets.memory_max_chars == 3500
+    assert loaded.budgets.handoff_total_max_chars == 3000
+
+    # Legacy config.toml without [memory] or new budget keys still loads cleanly
+    (rika_dir / "config.toml").write_text("[room]\nmin_quorum = 2\n", encoding="utf-8")
+    legacy = load_config(rika_dir)
+    assert legacy.memory.enabled is True
+    assert legacy.budgets.memory_max_chars == 3500
+    assert legacy.budgets.handoff_total_max_chars == 3000
+
+

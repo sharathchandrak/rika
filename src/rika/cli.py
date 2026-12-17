@@ -96,6 +96,8 @@ _HANDLED_ERROR_SPECS: tuple[tuple[str, str, bool], ...] = (
     ("rika.lock", "LockError", False),
     ("rika.db", "LeaseError", False),
     ("rika.db", "PhaseTransitionError", False),
+    ("sqlite3", "Error", False),
+    ("rika.queries", "QueryError", False),
 )
 
 
@@ -252,12 +254,7 @@ def _format_health_model_effort_suffix(health: AdapterHealth) -> str:
 def init() -> None:
     """Initialize `.rika/` blackboard, config, `.gitignore`, and SQLite state."""
     _reject_if_nested("init")
-    try:
-        rika_dir = _lazy("init_blackboard")(Path.cwd())
-    except (OSError, ValueError, tomllib.TOMLDecodeError) as exc:
-        typer.echo(f"Failed to initialize Rika domain: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
-
+    rika_dir = _run_cli_action(lambda: _lazy("init_blackboard")(Path.cwd()))
     typer.echo(f"Initialized Rika domain at {rika_dir}")
 
 

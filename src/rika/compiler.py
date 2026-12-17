@@ -33,6 +33,20 @@ _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 
 _RIKA_TAG_RE = re.compile(r"(?i)<(\s*/?\s*rika_[A-Za-z0-9_]+)")
 _HTML_COMMENT_RE = re.compile(r"<!--|-->")
+_MD_FENCE_TOKEN_RE = re.compile(r"`{3,}|~{3,}")
+_MD_BLOCKQUOTE_PREFIX_RE = re.compile(r"^[ \t]{0,3}(?:>[ \t]*)+")
+_MD_SETEXT_LINE_RE = re.compile(r"^[ \t]{0,3}(?:={2,}|-{2,})[ \t]*$")
+_MD_ATX_HEADING_PREFIX_RE = re.compile(r"^[ \t]{0,3}#{1,6}(?:\s|$)")
+_MD_LIST_PREFIX_RE = re.compile(r"^[ \t]{0,3}(?:[-*+]|\d+[.)])\s+")
+_PARTIAL_RIKA_PREFIXES = "|".join(
+    "rika_untrusted_data"[:i] for i in range(len("rika_untrusted_data"), 0, -1)
+)
+_PARTIAL_UNTRUSTED_TAIL_RE = re.compile(
+    r"(?:<(?:/?rika_untrusted_data|!--)[^>\n]*|<(?:/?(?:"
+    + _PARTIAL_RIKA_PREFIXES
+    + r")?|!-{0,2}))$",
+    re.IGNORECASE,
+)
 
 
 class BriefData(BaseModel):
@@ -155,6 +169,32 @@ def _clamp_with_fences(text: str, max_chars: int) -> str:
 
 def _collapse_ws(text: str) -> str:
     return " ".join(text.split())
+
+
+def _neutralize_markdown_line(line: str) -> str:
+    """Replace Markdown structural breakout tokens on a single line with spaces."""
+    cleaned = _MD_FENCE_TOKEN_RE.sub(" ", line)
+    while True:
+        prev = cleaned
+        cleaned = _MD_BLOCKQUOTE_PREFIX_RE.sub(" ", cleaned)
+        cleaned = _MD_SETEXT_LINE_RE.sub(" ", cleaned)
+        cleaned = _MD_LIST_PREFIX_RE.sub(" ", cleaned)
+        cleaned = _MD_ATX_HEADING_PREFIX_RE.sub(" ", cleaned)
+        if cleaned == prev:
+            break
+    return cleaned
+
+
+def sanitize_untrusted_text(text: str, *, max_chars: int | None = None) -> str:
+    """Neutralize Markdown structural breakouts, redact secrets, and bound untrusted text."""
+    normalized = _normalize_newlines(text)
+    neutralized = "\n".join(
+        _neutralize_markdown_line(line) for line in normalized.split("\n")
+    )
+    cleaned = _collapse_ws(_sanitize_payload(neutralized))
+    if max_chars is not None:
+        cleaned = _truncate_unicode_safe(cleaned, max_chars)
+    return _PARTIAL_UNTRUSTED_TAIL_RE.sub("", cleaned).rstrip()
 
 
 def _join_within_budget(

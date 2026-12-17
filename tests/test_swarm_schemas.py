@@ -484,3 +484,33 @@ def test_extract_swarm_verdict_validation() -> None:
     ):
         with pytest.raises(SwarmSchemaError):
             extract_swarm_verdict(bad_md)
+
+
+def test_backtick_rejected_and_bracketed_routes_allowed_and_task_key_pattern() -> None:
+    from pydantic import ValidationError
+    from rika.swarm_schemas import (
+        SwarmPlanTask,
+        SwarmSchemaError,
+        SwarmTaskUpdate,
+        _normalize_single_rel_path,
+        validate_allowed_paths,
+    )
+
+    assert _normalize_single_rel_path("src/app/`id`/page.tsx") is None
+    with pytest.raises(SwarmSchemaError):
+        validate_allowed_paths(["src/`bad`"])
+    with pytest.raises(SwarmSchemaError, match="Glob"):
+        validate_allowed_paths(["src/app/[id]/page.tsx"])
+    assert _normalize_single_rel_path("src/app/[id]/page.tsx") == "src/app/[id]/page.tsx"
+
+    with pytest.raises(ValidationError):
+        SwarmPlanTask(key="bad key with space", title="T", allowed_paths=["src"])
+    with pytest.raises(ValidationError):
+        SwarmTaskUpdate(task_key="bad/slash", status="QUEUED")
+    with pytest.raises(ValidationError):
+        SwarmPlanTask(key="-leading-dash", title="T", allowed_paths=["src"])
+    with pytest.raises(ValidationError):
+        SwarmPlanTask(key="a" * 81, title="T", allowed_paths=["src"])
+    ok = SwarmPlanTask(key="task_1.v2:core-a", title="T", allowed_paths=["src"])
+    assert ok.key == "task_1.v2:core-a"
+

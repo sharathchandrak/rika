@@ -1305,3 +1305,23 @@ def test_swarm_cli_subcommands_help_nested_guard_and_dispatch(
     assert err_res.exit_code == 3
     assert "Swarm boom" in err_res.output
 
+
+def test_cli_init_handles_lease_error_cleanly(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from typer.testing import CliRunner
+    from rika.blackboard import init_blackboard
+    from rika.cli import app
+    from rika.db import Database
+    from rika.proc import get_process_create_time
+
+    init_blackboard(tmp_path)
+    db = Database(tmp_path / ".rika" / "state.sqlite")
+    token = db.acquire_lease("swarm", os.getpid(), get_process_create_time(os.getpid()), ttl_sec=60)
+    try:
+        monkeypatch.chdir(tmp_path)
+        result = CliRunner().invoke(app, ["init"])
+        assert result.exit_code != 0
+        assert "Traceback" not in result.output
+    finally:
+        db.release_lease(token)
+
+

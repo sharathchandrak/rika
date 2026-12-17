@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 import tomli_w
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from rika.fs_safety import assert_contained_dir, assert_contained_file, atomic_write_text
 
@@ -87,6 +87,16 @@ class BudgetConfig(BaseModel):
     swarm_diff_max_chars: int = Field(default=16000, ge=1)
     swarm_tier1_max_chars: int = Field(default=2000, ge=1)
     swarm_feedback_max_chars: int = Field(default=1500, ge=1)
+    memory_max_chars: int = Field(default=3500, ge=1)
+    handoff_total_max_chars: int = Field(default=3000, ge=1)
+
+
+class MemoryConfig(BaseModel):
+    """Scoped empirical domain memory configuration."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    enabled: bool = True
 
 
 class SwarmConfig(BaseModel):
@@ -192,6 +202,7 @@ class RikaConfig(BaseModel):
     budgets: BudgetConfig = Field(default_factory=BudgetConfig)
     bakeoff: BakeoffConfig = Field(default_factory=BakeoffConfig)
     swarm: SwarmConfig = Field(default_factory=SwarmConfig)
+    memory: MemoryConfig = Field(default_factory=MemoryConfig)
     ui: UiConfig = Field(default_factory=UiConfig)
     agents: dict[str, AgentProfileConfig] = Field(default_factory=_default_agents)
 

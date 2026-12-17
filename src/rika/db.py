@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import sqlite3
@@ -282,7 +283,30 @@ _SWARM_SCHEMA_STATEMENTS: tuple[str, ...] = (
     """,
 )
 
-_SCHEMA_STATEMENTS = (*_SCHEMA_STATEMENTS, *_SWARM_SCHEMA_STATEMENTS)
+_MEMORY_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS domain_memories (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        room_id TEXT NOT NULL DEFAULT 'default' REFERENCES rooms(id),
+        memory_key TEXT NOT NULL,
+        kind TEXT NOT NULL CHECK (kind IN ('convention', 'invariant')),
+        title TEXT NOT NULL,
+        body TEXT NOT NULL,
+        path_prefixes_json TEXT NOT NULL DEFAULT '["*"]',
+        source_ref TEXT NOT NULL DEFAULT '',
+        hit_count INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL,
+        last_confirmed_at TEXT NOT NULL,
+        UNIQUE (room_id, memory_key)
+    )
+    """,
+    """
+    CREATE INDEX IF NOT EXISTS idx_domain_memories_room_confirmed
+        ON domain_memories (room_id, last_confirmed_at DESC, id DESC)
+    """,
+)
+
+_SCHEMA_STATEMENTS = (*_SCHEMA_STATEMENTS, *_SWARM_SCHEMA_STATEMENTS, *_MEMORY_SCHEMA_STATEMENTS)
 
 
 class LeaseError(RuntimeError):
@@ -403,6 +427,11 @@ _SWARM_RUNS_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("promoted_at", "TEXT"),
     ("cleaned_at", "TEXT"),
 )
+
+_DOMAIN_MEMORY_KINDS: frozenset[str] = frozenset({"convention", "invariant"})
+_MAX_DOMAIN_MEMORIES_PER_ROOM = 40
+_MAX_INVARIANT_MEMORIES_PER_ROOM = 24
+_RESERVED_CONVENTION_SLOTS = 16
 
 _SWARM_RUN_STATUSES: frozenset[str] = frozenset(
     {"RUNNING", "PAUSING", "PAUSED", "COMPLETED", "FAILED", "CANCELLED", "INTERRUPTED"}
@@ -553,6 +582,8 @@ def _ensure_schema_migrations(conn: sqlite3.Connection) -> bool:
             conn.execute(statement)
         if not _ensure_table_columns(conn, "swarm_runs", _SWARM_RUNS_MIGRATIONS):
             all_present = False
+        for statement in _MEMORY_SCHEMA_STATEMENTS:
+            conn.execute(statement)
     else:
         all_present = False
     return all_present
@@ -946,10 +977,61 @@ def _sql_count_agent_total_turns(conn: sqlite3.Connection, room_id: str) -> dict
     return {str(row["author"]): int(row["cnt"]) for row in rows}
 
 
+def _decode_domain_memory_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    data = _row_to_dict(row) if isinstance(row, sqlite3.Row) else dict(row)
+    data["path_prefixes"] = _decode_json_str_list(data.get("path_prefixes_json"), ["*"])
+    return data
+
+
+def _sql_list_domain_memories(
+    conn: sqlite3.Connection,
+    kind: Literal["convention", "invariant"] | None,
+    room_id: str,
+) -> list[dict[str, Any]]:
+    if kind is not None and kind not in _DOMAIN_MEMORY_KINDS:
+        raise ValueError(f"Invalid domain memory kind: {kind!r}")
+    if not _table_exists(conn, "domain_memories"):
+        return []
+    if kind is None:
+        rows = conn.execute(
+            """
+            SELECT * FROM domain_memories
+            WHERE room_id = ?
+            ORDER BY last_confirmed_at DESC, id DESC
+            """,
+            (room_id,),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT * FROM domain_memories
+            WHERE room_id = ? AND kind = ?
+            ORDER BY last_confirmed_at DESC, id DESC
+            """,
+            (room_id, kind),
+        ).fetchall()
+    return [_decode_domain_memory_row(row) for row in rows]
+
+
 def _is_lease_row_live(row: sqlite3.Row, now: datetime) -> bool:
     is_unexpired = _parse_utc(row["expires_at"]) > now
     is_alive = _is_process_alive(int(row["owner_pid"]), row["owner_create_time"])
     return is_unexpired and is_alive
+
+
+def _is_lease_active_conn(
+    conn: sqlite3.Connection,
+    room_id: str = "default",
+    now_utc: datetime | None = None,
+) -> bool:
+    """Return whether `room_id` currently holds a live, unexpired lease on `conn`."""
+    if not _table_exists(conn, "leases"):
+        return False
+    row = conn.execute(
+        "SELECT owner_pid, owner_create_time, expires_at FROM leases WHERE room_id = ?",
+        (room_id,),
+    ).fetchone()
+    return row is not None and _is_lease_row_live(row, _normalize_utc(now_utc))
 
 
 class _ReadQueryMixin:
@@ -1073,15 +1155,17 @@ class _ReadQueryMixin:
         now_utc: datetime | None = None,
     ) -> bool:
         """Return whether `room_id` currently holds a live, unexpired lease."""
-        now = _normalize_utc(now_utc)
         with self._read_connection() as conn:
-            row = conn.execute(
-                "SELECT owner_pid, owner_create_time, expires_at FROM leases WHERE room_id = ?",
-                (room_id,),
-            ).fetchone()
-            if row is None:
-                return False
-            return _is_lease_row_live(row, now)
+            return _is_lease_active_conn(conn, room_id=room_id, now_utc=now_utc)
+
+    def list_domain_memories(
+        self,
+        kind: Literal["convention", "invariant"] | None = None,
+        room_id: str = "default",
+    ) -> list[dict[str, Any]]:
+        """List empirical domain memories for `room_id` ordered newest-confirmed first."""
+        with self._read_connection() as conn:
+            return _sql_list_domain_memories(conn, kind, room_id)
 
     def get_latest_swarm_run(self, room_id: str = "default") -> dict[str, Any] | None:
         """Return the latest swarm run for `room_id`, or `None` if absent/unmigrated."""
@@ -1182,6 +1266,21 @@ class ReadOnlyDatabase(_ReadQueryMixin):
         with self.connect_read_only() as conn:
             yield conn
 
+    def is_lease_active(
+        self,
+        room_id: str = "default",
+        now_utc: datetime | None = None,
+    ) -> bool:
+        """Return whether `room_id` holds a live lease without opening missing/0-byte DBs."""
+        if not self.db_path.is_file():
+            return False
+        try:
+            if self.db_path.stat().st_size == 0:
+                return False
+        except OSError:
+            return False
+        return super().is_lease_active(room_id=room_id, now_utc=now_utc)
+
     def get_agent_health(
         self,
         agent_name: str,
@@ -1240,6 +1339,8 @@ class Database(_ReadQueryMixin):
         self,
         lease_token: str | None = None,
         room_id: str = "default",
+        reject_if_leased: bool = False,
+        auto_migrate: bool = True,
     ) -> Iterator[sqlite3.Connection]:
         """Run a `BEGIN IMMEDIATE` write transaction with optional lease fencing."""
         with self.connect() as conn:
@@ -1248,9 +1349,12 @@ class Database(_ReadQueryMixin):
             try:
                 if lease_token is not None:
                     self.assert_lease_held(conn, lease_token, room_id=room_id)
-                with self._migration_lock:
-                    if not self._schema_migrated:
-                        migrated_now = _ensure_schema_migrations(conn)
+                elif reject_if_leased and _is_lease_active_conn(conn, room_id=room_id):
+                    raise LeaseError(f"Room '{room_id}' is currently leased")
+                if auto_migrate:
+                    with self._migration_lock:
+                        if not self._schema_migrated:
+                            migrated_now = _ensure_schema_migrations(conn)
                 yield conn
             except BaseException:
                 if conn.in_transaction:
@@ -1265,8 +1369,10 @@ class Database(_ReadQueryMixin):
 
     def init_schema(self) -> None:
         """Create all tables and indexes idempotently."""
+        if ReadOnlyDatabase(self.db_path).is_lease_active():
+            raise LeaseError("Room 'default' is currently leased")
         migrated = False
-        with self._write_tx() as conn:
+        with self._write_tx(auto_migrate=False, reject_if_leased=True) as conn:
             for statement in _SCHEMA_STATEMENTS:
                 conn.execute(statement)
             migrated = _ensure_schema_migrations(conn)
@@ -1277,7 +1383,7 @@ class Database(_ReadQueryMixin):
     def ensure_default_room(self) -> None:
         """Insert the default room row if it does not already exist."""
         now_str = _format_utc(_utc_now())
-        with self._write_tx() as conn:
+        with self._write_tx(reject_if_leased=True) as conn:
             conn.execute(
                 """
                 INSERT OR IGNORE INTO rooms (
@@ -1343,13 +1449,7 @@ class Database(_ReadQueryMixin):
         now: datetime | None = None,
     ) -> bool:
         """Return whether `room_id` currently has an unexpired lease with a live owner."""
-        row = conn.execute(
-            "SELECT owner_pid, owner_create_time, expires_at FROM leases WHERE room_id = ?",
-            (room_id,),
-        ).fetchone()
-        if row is None:
-            return False
-        return _is_lease_row_live(row, _normalize_utc(now))
+        return _is_lease_active_conn(conn, room_id=room_id, now_utc=now)
 
     def acquire_lease(
         self,
@@ -2459,6 +2559,8 @@ class Database(_ReadQueryMixin):
         """Reclaim dead leases, reap orphaned processes, and recover interrupted runs."""
         now = _utc_now()
         now_str = _format_utc(now)
+        if ReadOnlyDatabase(self.db_path).is_lease_active(room_id=room_id):
+            return []
 
         with self._write_tx() as conn:
             lease = conn.execute(
@@ -3318,3 +3420,150 @@ class Database(_ReadQueryMixin):
                 pass
         with self._write_tx(room_id=room_id) as conn:
             return _apply(conn)
+
+    def _evict_domain_memories(
+        self,
+        conn: sqlite3.Connection,
+        room_id: str,
+        keep_id: int,
+    ) -> None:
+        """Enforce room memory caps (`invariant <= 24`, total `<= 40` keeping `>= 16` conventions)."""
+        inv_rows = conn.execute(
+            """
+            SELECT id FROM domain_memories
+            WHERE room_id = ? AND kind = 'invariant'
+            ORDER BY last_confirmed_at ASC, id ASC
+            """,
+            (room_id,),
+        ).fetchall()
+        inv_excess = len(inv_rows) - _MAX_INVARIANT_MEMORIES_PER_ROOM
+        if inv_excess > 0:
+            to_delete = [
+                int(row["id"])
+                for row in inv_rows
+                if int(row["id"]) != keep_id
+            ][:inv_excess]
+            for del_id in to_delete:
+                conn.execute("DELETE FROM domain_memories WHERE id = ?", (del_id,))
+
+        all_rows = conn.execute(
+            """
+            SELECT id, kind FROM domain_memories
+            WHERE room_id = ?
+            ORDER BY last_confirmed_at ASC, id ASC
+            """,
+            (room_id,),
+        ).fetchall()
+        total = len(all_rows)
+        if total <= _MAX_DOMAIN_MEMORIES_PER_ROOM:
+            return
+        convention_count = sum(1 for row in all_rows if row["kind"] == "convention")
+        for row in all_rows:
+            if total <= _MAX_DOMAIN_MEMORIES_PER_ROOM:
+                break
+            row_id = int(row["id"])
+            if row_id == keep_id:
+                continue
+            if row["kind"] == "convention":
+                if convention_count <= _RESERVED_CONVENTION_SLOTS:
+                    continue
+                convention_count -= 1
+            conn.execute("DELETE FROM domain_memories WHERE id = ?", (row_id,))
+            total -= 1
+
+    def upsert_domain_memory(
+        self,
+        *,
+        kind: Literal["convention", "invariant"],
+        title: str,
+        body: str,
+        path_prefixes: list[str],
+        source_ref: str = "",
+        lease_token: str,
+        room_id: str = "default",
+    ) -> int:
+        """Upsert a scoped empirical domain memory under lease fencing and enforce slot caps."""
+        if kind not in _DOMAIN_MEMORY_KINDS:
+            raise ValueError(f"Invalid domain memory kind: {kind!r}")
+
+        from rika.compiler import _sanitize_payload
+        from rika.swarm_schemas import validate_allowed_paths
+
+        normalized_prefixes = sorted(validate_allowed_paths(path_prefixes), key=str.casefold)
+        clean_title = _sanitize_payload(title).strip()
+        clean_body = _sanitize_payload(body).strip()
+        clean_source_ref = _sanitize_payload(source_ref).strip()
+        if not clean_title or clean_title == "[REDACTED]":
+            raise ValueError("Domain memory title cannot be empty or purely redacted")
+        if not clean_body or clean_body == "[REDACTED]":
+            raise ValueError("Domain memory body cannot be empty or purely redacted")
+
+        collapsed_title = " ".join(clean_title.split()).casefold()
+        sorted_folded_prefixes = [prefix.casefold() for prefix in normalized_prefixes]
+        key_payload = json.dumps(
+            [kind, sorted_folded_prefixes, collapsed_title],
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        memory_key = hashlib.sha256(key_payload.encode("utf-8")).hexdigest()[:32]
+        prefixes_json = json.dumps(normalized_prefixes)
+        now_str = _format_utc(_utc_now())
+
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            conn.execute(
+                """
+                INSERT INTO domain_memories (
+                    room_id, memory_key, kind, title, body, path_prefixes_json,
+                    source_ref, hit_count, created_at, last_confirmed_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                ON CONFLICT(room_id, memory_key) DO UPDATE SET
+                    title = excluded.title,
+                    body = excluded.body,
+                    path_prefixes_json = excluded.path_prefixes_json,
+                    source_ref = excluded.source_ref,
+                    hit_count = domain_memories.hit_count + 1,
+                    last_confirmed_at = excluded.last_confirmed_at
+                """,
+                (
+                    room_id,
+                    memory_key,
+                    kind,
+                    clean_title,
+                    clean_body,
+                    prefixes_json,
+                    clean_source_ref,
+                    now_str,
+                    now_str,
+                ),
+            )
+            row = conn.execute(
+                "SELECT id FROM domain_memories WHERE room_id = ? AND memory_key = ?",
+                (room_id, memory_key),
+            ).fetchone()
+            assert row is not None
+            memory_id = int(row["id"])
+            self._evict_domain_memories(conn, room_id, memory_id)
+            return memory_id
+
+    def clear_domain_memories(
+        self,
+        *,
+        memory_id: int | None = None,
+        lease_token: str,
+        room_id: str = "default",
+    ) -> int:
+        """Delete one domain memory row (`KeyError` if absent) or all room memories under lease."""
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            if memory_id is not None:
+                cur = conn.execute(
+                    "DELETE FROM domain_memories WHERE room_id = ? AND id = ?",
+                    (room_id, int(memory_id)),
+                )
+                if cur.rowcount == 0:
+                    raise KeyError(f"Domain memory not found: {memory_id}")
+                return int(cur.rowcount)
+            cur = conn.execute(
+                "DELETE FROM domain_memories WHERE room_id = ?",
+                (room_id,),
+            )
+            return int(cur.rowcount)

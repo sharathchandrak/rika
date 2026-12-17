@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -1468,6 +1469,119 @@ def test_swarm_controls_matrix_upsert_notes_and_pre_rooms_safety(tmp_path: Path)
     for terminal_cmd in ("PAUSE", "RESUME", "INJECT"):
         with pytest.raises(ValueError):
             db.submit_swarm_control("sw-matrix", terminal_cmd)
+
+
+def test_domain_memories_schema_upsert_eviction_and_ro_compatibility(tmp_path: Path) -> None:
+    from rika.db import Database, ReadOnlyDatabase
+    from rika.proc import get_process_create_time
+
+    legacy_path = tmp_path / "legacy.sqlite"
+    with contextlib.closing(sqlite3.connect(legacy_path)) as conn:
+        with conn:
+            conn.execute(
+                "CREATE TABLE rooms (id TEXT PRIMARY KEY, name TEXT, phase TEXT, status TEXT, "
+                "current_round INTEGER, decisions_rev INTEGER, created_at TEXT, updated_at TEXT)"
+            )
+    ro_legacy = ReadOnlyDatabase(legacy_path)
+    assert ro_legacy.list_domain_memories() == []
+    assert ro_legacy.is_lease_active() is False
+    assert ReadOnlyDatabase(tmp_path / "missing.sqlite").is_lease_active() is False
+
+    db = Database(tmp_path / "state.sqlite")
+    db.init_schema()
+    db.ensure_default_room()
+    token = db.acquire_lease("swarm", os.getpid(), get_process_create_time(os.getpid()), ttl_sec=60)
+    db.upsert_session(
+        "codex", cli_session_id="sess-1", last_seen_seq=0, turn_count=1,
+        decisions_rev=0, cwd=str(tmp_path), last_turn_status="OK",
+        last_turn_at="2026-12-17T12:00:00Z", lease_token=token,
+    )
+
+    with pytest.raises(ValueError):
+        db.upsert_domain_memory(
+            kind="convention",
+            title="sk-1234567890abcdef",
+            body="still invalid because title redacted to [REDACTED]",
+            path_prefixes=["src"],
+            lease_token=token,
+        )
+    with pytest.raises(ValueError):
+        db.upsert_domain_memory(
+            kind="invariant",
+            title="Valid title",
+            body="sk-1234567890abcdef",
+            path_prefixes=["src"],
+            lease_token=token,
+        )
+
+    mem_id_1 = db.upsert_domain_memory(
+        kind="convention",
+        title="Add src/ to sys.path in pytest",
+        body="Use tests/conftest.py to add src/ cleanly.",
+        path_prefixes=["tests", "src/"],
+        source_ref="swarm:r1:t1",
+        lease_token=token,
+    )
+    mem_id_2 = db.upsert_domain_memory(
+        kind="convention",
+        title="  Add   src/ to  sys.path in PYTEST ",
+        body="Updated body.",
+        path_prefixes=["src", "tests"],
+        source_ref="swarm:r1:t2",
+        lease_token=token,
+    )
+    assert mem_id_1 == mem_id_2
+    assert db.get_active_session("codex")["cli_session_id"] == "sess-1"
+
+    rows = ReadOnlyDatabase(tmp_path / "state.sqlite").list_domain_memories()
+    assert len(rows) == 1
+    assert rows[0]["hit_count"] == 2
+    assert rows[0]["path_prefixes"] == ["src", "tests"]
+
+    # Fill 26 invariants + 16 conventions -> cap invariants at 24 and total at 40 keeping 16 convention slots
+    for idx in range(15):
+        db.upsert_domain_memory(
+            kind="convention", title=f"Convention #{idx}", body=f"Conv body {idx}",
+            path_prefixes=["*"], lease_token=token,
+        )
+    for idx in range(26):
+        db.upsert_domain_memory(
+            kind="invariant", title=f"Invariant #{idx}", body=f"Inv body {idx}",
+            path_prefixes=[f"src/m{idx}.py"], lease_token=token,
+        )
+    ro = ReadOnlyDatabase(tmp_path / "state.sqlite")
+    assert len(ro.list_domain_memories(kind="convention")) == 16
+    assert len(ro.list_domain_memories(kind="invariant")) == 24
+    assert len(ro.list_domain_memories()) == 40
+    assert db.clear_domain_memories(memory_id=mem_id_1, lease_token=token) == 1
+    with pytest.raises(KeyError):
+        db.clear_domain_memories(memory_id=999999, lease_token=token)
+    assert db.clear_domain_memories(lease_token=token) == 39
+    assert ro.list_domain_memories() == []
+    db.release_lease(token)
+
+
+def test_pre_wal_and_transactional_lease_guards(tmp_path: Path) -> None:
+    from rika.db import Database, LeaseError, ReadOnlyDatabase
+    from rika.proc import get_process_create_time
+
+    zero_byte = tmp_path / "empty.sqlite"
+    zero_byte.write_bytes(b"")
+    assert ReadOnlyDatabase(zero_byte).is_lease_active() is False
+
+    db_path = tmp_path / "state.sqlite"
+    db = Database(db_path)
+    db.init_schema()
+    db.ensure_default_room()
+    token = db.acquire_lease("swarm", os.getpid(), get_process_create_time(os.getpid()), ttl_sec=120)
+    assert ReadOnlyDatabase(db_path).is_lease_active() is True
+    with pytest.raises(LeaseError):
+        db.init_schema()
+    with pytest.raises(LeaseError):
+        db.ensure_default_room()
+    assert db.reconcile_startup_recovery(lambda _pid, _pgid, _ct: True) == []
+    db.release_lease(token)
+
 
 
 
