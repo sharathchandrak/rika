@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import functools
 import inspect
+import json
 import os
 import re
 import secrets
@@ -78,6 +80,19 @@ _MANUAL_OVERRIDE_HANDOFF_NOTE = "[Manually overridden to FINISHED; no automated 
 _TASK_WT_DIR_RE = re.compile(r"^t\d+_a\d+$")
 _FORBIDDEN_META_SEGMENTS = frozenset({".git", ".rika"})
 _FORBIDDEN_INDEX_MODES = frozenset({"120000", "160000"})
+_TIER1_CAPTURE_MAX_CHARS = 65_536
+_TIER1_FAILURE_PAIR_LIMIT = 50
+_TIER1_SKIP_SEGMENTS = frozenset(
+    {".venv", "venv", "node_modules", ".pytest_cache", "__pycache__", ".git", ".rika"}
+)
+_ANSI_CSI_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+_TIER1_FAILED_NODE_RE = re.compile(r"^\s*FAILED\s+(.+?)::(.+?)(?:\s+-\s+.*)?$")
+_TIER1_ERROR_COLLECT_RE = re.compile(r"^\s*ERROR\s+collecting\s+(.+?)(?:\s+-\s+.*)?$")
+_TIER1_TRACE_FILE_RE = re.compile(r'File\s+"([^"]+)",\s+line\s+\d+')
+_TIER1_LINE_COL_RE = re.compile(r"^\s*((?:[A-Za-z]:)?[^:\r\n]+?):\d+(?::\d+)?:")
+_LEADING_PASS_SUMMARY_RE = re.compile(
+    r"^(?:(?:lint_cmd|test_cmd|bootstrap_cmd):\s*PASS(?:\s*\(.*?\))?;\s*)+"
+)
 _EDITABLE_TASK_STATUSES = frozenset({"QUEUED", "REDO", "UNFINISHED", "INTERRUPTED"})
 _ALLOWED_OVERRIDE_STATUSES = frozenset(
     {"QUEUED", "INVALID", "CANCELLED", "UNFINISHED", "FINISHED"}
@@ -151,6 +166,8 @@ class WorkerDiffCommitResult:
     diff_abs: Path | None = None
     diff_text: str = ""
     error: str | None = None
+    empty_diff: bool = False
+    violating_paths: tuple[str, ...] = ()
 
 
 def _utc_now() -> datetime:
@@ -224,7 +241,9 @@ def _is_ignored_artifact_rel_path(raw_path: str) -> bool:
     return segments[-1].lower().endswith(".pyc")
 
 
-def parse_porcelain_z_paths(raw_bytes: bytes) -> list[str]:
+def parse_porcelain_z_paths(
+    raw_bytes: bytes, *, include_ignored: bool = False
+) -> list[str]:
     """Parse `git status --porcelain=v1 -z -uall` bytes, returning all affected paths."""
     if not raw_bytes:
         return []
@@ -245,7 +264,7 @@ def parse_porcelain_z_paths(raw_bytes: bytes) -> list[str]:
             if second_path:
                 candidates.append(second_path)
         for cand in candidates:
-            if cand and not _is_ignored_artifact_rel_path(cand):
+            if cand and (include_ignored or not _is_ignored_artifact_rel_path(cand)):
                 paths.append(cand)
     return list(dict.fromkeys(paths))
 
@@ -260,12 +279,11 @@ def _has_forbidden_segment(rel_path: str) -> bool:
     return False
 
 
-def _inspect_worktree_path_safety(
+def _inspect_worktree_path_security(
     worktree_path: Path,
     rel_path: str,
-    allowed_paths: list[str],
 ) -> str | None:
-    """Validate path containment, non-symlink/junction segments, no nested `.git`, and `allowed_paths`."""
+    """Validate path containment, non-symlink/junction segments, and no nested `.git`."""
     if _has_forbidden_segment(rel_path):
         return f"Forbidden metadata or unsafe path: {rel_path!r}"
 
@@ -290,8 +308,6 @@ def _inspect_worktree_path_safety(
             if nested_git.exists() or is_link_or_junction(nested_git):
                 return f"Nested git repository is forbidden: {rel_path!r}"
 
-    if not path_within_allowed_prefixes(norm_rel, allowed_paths):
-        return f"Path outside task allowed_paths ({allowed_paths}): {rel_path!r}"
     return None
 
 
@@ -338,8 +354,8 @@ def _validate_staged_index_entries(
     *,
     env: dict[str, str] | None,
     require_non_empty: bool,
-) -> tuple[bool, str | None]:
-    """Validate staged diff entries vs HEAD for scope, `.git`/`.rika`, and `120000`/`160000` modes."""
+) -> tuple[bool, str | None, tuple[str, ...]]:
+    """Validate staged diff entries vs HEAD for security first, then non-ignored OOS scope."""
     names_proc = worktrees.run_git(
         worktree_path,
         ["-c", "core.quotepath=false", "diff", "--cached", "--name-only", "-z", "HEAD"],
@@ -348,7 +364,7 @@ def _validate_staged_index_entries(
     )
     if names_proc.returncode != 0:
         detail = names_proc.stderr.decode("utf-8", errors="replace").strip()
-        return False, f"git diff --cached --name-only failed: {detail}"
+        return False, f"git diff --cached --name-only failed: {detail}", ()
 
     changed_names = [
         tok.decode("utf-8", errors="replace")
@@ -356,15 +372,13 @@ def _validate_staged_index_entries(
         if tok
     ]
     if require_non_empty and not changed_names:
-        return False, "No committable changes remain after excluding cache/bytecode artifacts"
+        return (
+            False,
+            "No committable changes remain after excluding cache/bytecode artifacts",
+            (),
+        )
     if not changed_names:
-        return True, None
-
-    for rel in changed_names:
-        if _has_forbidden_segment(rel):
-            return False, f"Forbidden metadata or unsafe staged path: {rel!r}"
-        if not path_within_allowed_prefixes(rel, allowed_paths):
-            return False, f"Staged path outside allowed_paths ({allowed_paths}): {rel!r}"
+        return True, None, ()
 
     raw_proc = worktrees.run_git(
         worktree_path,
@@ -374,16 +388,9 @@ def _validate_staged_index_entries(
     )
     if raw_proc.returncode != 0:
         detail = raw_proc.stderr.decode("utf-8", errors="replace").strip()
-        return False, f"git diff --cached --raw failed: {detail}"
+        return False, f"git diff --cached --raw failed: {detail}", ()
 
     raw_entries = _parse_cached_raw_z(raw_proc.stdout)
-    for new_mode, _status, path in raw_entries:
-        if _has_forbidden_segment(path):
-            return False, f"Forbidden metadata or unsafe staged path: {path!r}"
-        if not path_within_allowed_prefixes(path, allowed_paths):
-            return False, f"Staged path outside allowed_paths ({allowed_paths}): {path!r}"
-        if new_mode in _FORBIDDEN_INDEX_MODES:
-            return False, f"Symlink (120000) or gitlink (160000) change is forbidden: {path!r}"
 
     changed_set = set(changed_names)
     stage_proc = worktrees.run_git(
@@ -394,14 +401,33 @@ def _validate_staged_index_entries(
     )
     if stage_proc.returncode != 0:
         detail = stage_proc.stderr.decode("utf-8", errors="replace").strip()
-        return False, f"git ls-files --stage failed: {detail}"
+        return False, f"git ls-files --stage failed: {detail}", ()
 
-    for mode, path in _parse_ls_files_stage_z(stage_proc.stdout):
+    stage_entries = _parse_ls_files_stage_z(stage_proc.stdout)
+
+    # Security checks run unconditionally across ALL touched entries strictly before OOS scope checks.
+    for rel in changed_names:
+        if _has_forbidden_segment(rel):
+            return False, f"Forbidden metadata or unsafe staged path: {rel!r}", ()
+    for new_mode, _status, path in raw_entries:
+        if _has_forbidden_segment(path):
+            return False, f"Forbidden metadata or unsafe staged path: {path!r}", ()
+        if new_mode in _FORBIDDEN_INDEX_MODES:
+            return False, f"Symlink (120000) or gitlink (160000) change is forbidden: {path!r}", ()
+    for mode, path in stage_entries:
         # Filter strictly to worker-touched paths so pre-existing HEAD symlinks/submodules never false-fail.
         if path in changed_set and mode in _FORBIDDEN_INDEX_MODES:
-            return False, f"Symlink (120000) or gitlink (160000) entry is forbidden: {path!r}"
+            return False, f"Symlink (120000) or gitlink (160000) entry is forbidden: {path!r}", ()
 
-    return True, None
+    # Collect non-ignored out-of-scope staged entries after all security checks pass.
+    oos_set: set[str] = set()
+    for p in (*changed_names, *(path for _, _, path in raw_entries)):
+        if not _is_ignored_artifact_rel_path(p) and not path_within_allowed_prefixes(
+            p, allowed_paths
+        ):
+            oos_set.add(p)
+
+    return True, None, tuple(sorted(oos_set))
 
 
 def _resolve_swarm_diff_artifact_path(
@@ -563,28 +589,64 @@ def validate_and_commit_worker_diff(
             ok=False, error=f"git status failed in worker worktree: {detail}"
         )
 
-    affected_paths = parse_porcelain_z_paths(status_proc.stdout)
-    if not affected_paths:
+    affected_all = parse_porcelain_z_paths(status_proc.stdout, include_ignored=True)
+
+    # 1. Inspect ALL working-tree paths (including ignored artifacts) for security issues FIRST.
+    sec_violations: list[str] = []
+    for rel in affected_all:
+        err = _inspect_worktree_path_security(worktree_path, rel)
+        if err is not None:
+            sec_violations.append(err)
+    if sec_violations:
         return WorkerDiffCommitResult(
-            ok=False, error="Worker produced empty diff (no committable file changes)"
+            ok=False,
+            error="; ".join(sec_violations),
+            empty_diff=False,
+            violating_paths=(),
         )
 
-    violations: list[str] = []
-    for rel in affected_paths:
-        err = _inspect_worktree_path_safety(worktree_path, rel, allowed_paths)
-        if err is not None:
-            violations.append(err)
-    if violations:
-        return WorkerDiffCommitResult(ok=False, error="; ".join(violations))
-
-    # Inspect any pre-staged entries in the worktree index (e.g. git update-index --cacheinfo 120000)
-    wt_stage_ok, wt_stage_err = _validate_staged_index_entries(
+    # 2. Inspect pre-staged index security strictly before any OOS scope rejection.
+    wt_stage_ok, wt_stage_err, pre_staged_oos = _validate_staged_index_entries(
         worktree_path, allowed_paths, env=None, require_non_empty=False
     )
     if not wt_stage_ok:
-        return WorkerDiffCommitResult(ok=False, error=wt_stage_err)
+        return WorkerDiffCommitResult(
+            ok=False,
+            error=wt_stage_err,
+            empty_diff=False,
+            violating_paths=(),
+        )
 
-    # Validate clean staging into an isolated temporary index initialized from HEAD
+    # 3. Collect non-ignored working-tree + pre-staged OOS paths, or report clean empty diff.
+    affected_committable = [
+        rel for rel in affected_all if not _is_ignored_artifact_rel_path(rel)
+    ]
+    wt_oos = [
+        rel
+        for rel in affected_committable
+        if not path_within_allowed_prefixes(rel, allowed_paths)
+    ]
+    oos_paths = tuple(sorted(set(wt_oos) | set(pre_staged_oos)))
+    if oos_paths:
+        return WorkerDiffCommitResult(
+            ok=False,
+            error="; ".join(
+                f"Path outside task allowed_paths ({allowed_paths}): {p!r}"
+                for p in oos_paths
+            ),
+            empty_diff=False,
+            violating_paths=oos_paths,
+        )
+
+    if not affected_committable:
+        return WorkerDiffCommitResult(
+            ok=False,
+            error="Worker produced empty diff (no committable file changes)",
+            empty_diff=True,
+            violating_paths=(),
+        )
+
+    # 4. Validate clean staging into an isolated temporary index initialized from HEAD.
     with tempfile.TemporaryDirectory(prefix="rika_swarm_idx_") as tmp_dir:
         tmp_index = Path(tmp_dir) / "index"
         tmp_env = {**os.environ, "GIT_INDEX_FILE": str(tmp_index)}
@@ -605,11 +667,29 @@ def validate_and_commit_worker_diff(
                 ok=False, error=f"Failed to stage candidate changes in temp index: {detail}"
             )
 
-        temp_ok, temp_err = _validate_staged_index_entries(
+        temp_ok, temp_err, temp_oos = _validate_staged_index_entries(
             worktree_path, allowed_paths, env=tmp_env, require_non_empty=True
         )
         if not temp_ok:
-            return WorkerDiffCommitResult(ok=False, error=temp_err)
+            is_empty = (
+                temp_err == "No committable changes remain after excluding cache/bytecode artifacts"
+            )
+            return WorkerDiffCommitResult(
+                ok=False,
+                error=temp_err,
+                empty_diff=is_empty,
+                violating_paths=(),
+            )
+        if temp_oos:
+            return WorkerDiffCommitResult(
+                ok=False,
+                error="; ".join(
+                    f"Staged path outside allowed_paths ({allowed_paths}): {p!r}"
+                    for p in temp_oos
+                ),
+                empty_diff=False,
+                violating_paths=temp_oos,
+            )
 
     # Stage & commit into the worker branch BEFORE Tier 1 checks execute
     wt_add = worktrees.run_git(
@@ -655,6 +735,163 @@ def validate_and_commit_worker_diff(
         diff_abs=diff_abs,
         diff_text=redacted_diff,
     )
+
+
+def _bound_head_tail(text: str, max_chars: int = _TIER1_CAPTURE_MAX_CHARS) -> str:
+    if len(text) <= max_chars:
+        return text
+    marker = "\n... [truncated] ...\n"
+    if max_chars <= len(marker) + 2:
+        return text[:max_chars]
+    half = (max_chars - len(marker)) // 2
+    tail_len = max_chars - len(marker) - half
+    return f"{text[:half]}{marker}{text[-tail_len:]}"
+
+
+def _strip_leading_pass_summaries(summary: str) -> str:
+    return _LEADING_PASS_SUMMARY_RE.sub("", summary).lstrip()
+
+
+def _resolve_contained_tier1_file(
+    raw_path: str,
+    worktree_path: Path,
+    real_wt: Path,
+    wt_prefixes: tuple[str, ...],
+) -> str | None:
+    cand = raw_path.strip().strip("'\"").replace("\\", "/")
+    if not cand or "\x00" in cand:
+        return None
+    cand_cf = cand.casefold()
+    for pref in wt_prefixes:
+        pref_slash = f"{pref}/"
+        if cand_cf.startswith(pref_slash.casefold()):
+            cand = cand[len(pref_slash) :]
+            break
+    while cand.startswith("./"):
+        cand = cand[2:]
+    if not cand or cand.startswith("/") or ":" in cand:
+        return None
+    parts = [seg for seg in cand.split("/") if seg]
+    if not parts or any(
+        seg in (".", "..") or seg.casefold() in _TIER1_SKIP_SEGMENTS for seg in parts
+    ):
+        return None
+
+    cur = worktree_path
+    for seg in parts:
+        cur = cur / seg
+        if is_link_or_junction(cur):
+            return None
+    try:
+        real_file = assert_contained_file(cur, real_wt, missing_is_ok=False)
+    except (OSError, ValueError):
+        return None
+    if real_file is None:
+        return None
+    try:
+        return real_file.relative_to(real_wt).as_posix()
+    except ValueError:
+        return None
+
+
+def parse_tier1_failures(text: str, worktree_path: Path) -> list[tuple[str, str]]:
+    """Extract canonical `(rel_posix_path, node_token)` failure pairs from Tier 1 output."""
+    if not text:
+        return []
+    worktree_path = Path(worktree_path)
+    if is_link_or_junction(worktree_path) or not worktree_path.is_dir():
+        return []
+    real_wt = Path(os.path.realpath(worktree_path))
+    wt_prefixes = tuple(
+        dict.fromkeys(
+            p
+            for p in (
+                str(worktree_path).replace("\\", "/").rstrip("/"),
+                str(real_wt).replace("\\", "/").rstrip("/"),
+            )
+            if p
+        )
+    )
+
+    clean = _ANSI_CSI_RE.sub("", text)
+    raw_pairs: set[tuple[str, str]] = set()
+    files_with_node_or_collect: set[str] = set()
+
+    for line in clean.splitlines():
+        if not line.strip():
+            continue
+        m_node = _TIER1_FAILED_NODE_RE.match(line)
+        if m_node is not None:
+            rel = _resolve_contained_tier1_file(
+                m_node.group(1), worktree_path, real_wt, wt_prefixes
+            )
+            node = m_node.group(2).strip()
+            if rel is not None and node:
+                raw_pairs.add((rel, node))
+                files_with_node_or_collect.add(rel.casefold())
+            continue
+
+        m_collect = _TIER1_ERROR_COLLECT_RE.match(line)
+        if m_collect is not None:
+            rel = _resolve_contained_tier1_file(
+                m_collect.group(1), worktree_path, real_wt, wt_prefixes
+            )
+            if rel is not None:
+                raw_pairs.add((rel, "collect"))
+                files_with_node_or_collect.add(rel.casefold())
+            continue
+
+        m_trace = _TIER1_TRACE_FILE_RE.search(line)
+        if m_trace is not None:
+            rel = _resolve_contained_tier1_file(
+                m_trace.group(1), worktree_path, real_wt, wt_prefixes
+            )
+            if rel is not None:
+                raw_pairs.add((rel, "line_error"))
+            continue
+
+        m_line_col = _TIER1_LINE_COL_RE.match(line)
+        if m_line_col is not None:
+            rel = _resolve_contained_tier1_file(
+                m_line_col.group(1), worktree_path, real_wt, wt_prefixes
+            )
+            if rel is not None:
+                raw_pairs.add((rel, "line_error"))
+
+    filtered = [
+        (rel, node)
+        for (rel, node) in raw_pairs
+        if not (node == "line_error" and rel.casefold() in files_with_node_or_collect)
+    ]
+    return sorted(filtered)[:_TIER1_FAILURE_PAIR_LIMIT]
+
+
+def filter_oos_failures(
+    pairs: list[tuple[str, str]], allowed_paths: list[str]
+) -> list[tuple[str, str]]:
+    """Filter parsed Tier 1 failure pairs to those outside `allowed_paths`."""
+    return [
+        (rel, node)
+        for (rel, node) in pairs
+        if not path_within_allowed_prefixes(rel, allowed_paths)
+    ]
+
+
+def _format_scope_prefix(tag: str, paths: list[str]) -> str:
+    """Format `[TAG paths=<csv>]` bounded `<= 200` chars (first path) / `100` csv for extras."""
+    unique = sorted({p.strip() for p in paths if p and p.strip()})
+    if not unique:
+        return f"[{tag}]"
+    header = f"[{tag} paths="
+    trailer = "]"
+    max_first_len = max(1, 200 - len(header) - len(trailer))
+    csv = unique[0][:max_first_len]
+    for extra in unique[1:]:
+        candidate = f"{csv},{extra}"
+        if len(candidate) > 100 or len(header) + len(candidate) + len(trailer) > 200:
+            break
+        csv = candidate
+    return f"{header}{csv}{trailer}"
 
 
 def render_swarm_board_md(
@@ -1160,7 +1397,6 @@ def prepare_swarm_start(
 ) -> tuple[str, str | None, dict[str, Any]]:
     """Validate preconditions, create swarm integration worktree + DB row, and optionally hold lease."""
     repo_root, rika_dir, real_rika, db = _recover_and_open_domain(repo_root)
-    goal_md = _resolve_goal_markdown(rika_dir, real_rika, goal, from_brief=from_brief)
 
     try:
         lease_token = db.acquire_lease(
@@ -1174,26 +1410,22 @@ def prepare_swarm_start(
 
     released = False
     try:
-        cfg = worktrees.load_config_or_raise(rika_dir, error_cls=SwarmError)
+        queries.check_swarm_phase_compatibility(
+            db,
+            command="swarm",
+            error_cls=functools.partial(SwarmError, status_code=409),
+        )
         room = db.get_room()
-        latest = db.get_latest_swarm_run()
-        if latest is not None:
-            st = str(latest["status"])
-            if st in _PREVENT_NEW_START_STATUSES:
-                raise SwarmError(
-                    f"Swarm run '{latest['id']}' is currently {st}; pause or cancel it first.",
-                    status_code=409,
-                )
-            if (
-                st in ("PAUSED", "INTERRUPTED")
-                and latest.get("cleaned_at") is None
-                and latest.get("promoted_at") is None
-            ):
-                raise SwarmError(
-                    f"Unfinished swarm run '{latest['id']}' ({st}) exists; "
-                    "run 'rika swarm resume', 'promote', or 'clean' first.",
-                    status_code=409,
-                )
+        if room["status"] == "ERROR":
+            raise SwarmError(
+                "Cannot start swarm while domain status is ERROR. "
+                "Resolve repository cleanliness issues and run 'rika critique' first "
+                "(or 'rika lock' then 'rika critique' if in BAKEOFF).",
+                status_code=400,
+            )
+
+        goal_md = _resolve_goal_markdown(rika_dir, real_rika, goal, from_brief=from_brief)
+        cfg = worktrees.load_config_or_raise(rika_dir, error_cls=SwarmError)
 
         orch_agent, ver_agent, resolved_workers = _resolve_swarm_roles_and_workers(
             cfg,
@@ -1379,11 +1611,18 @@ def prepare_swarm_resume(
 
         for task in db.list_swarm_tasks(run_id):
             if task["status"] == "INTERRUPTED":
-                db.update_swarm_task(int(task["id"]), status="QUEUED", lease_token=lease_token)
+                db.update_swarm_task(
+                    int(task["id"]),
+                    status="QUEUED",
+                    remediate=False,
+                    lease_token=lease_token,
+                )
 
         no_progress = int(run["no_progress_count"])
+        scope_grace_used = int(run.get("scope_grace_used", 0))
         if no_progress >= cfg.swarm.no_progress_cycle_limit:
             no_progress = 0
+            scope_grace_used = 0
 
         updated_run = db.update_swarm_run(
             run_id,
@@ -1391,6 +1630,7 @@ def prepare_swarm_resume(
             stop_reason=None,
             finished_at=None,
             no_progress_count=no_progress,
+            scope_grace_used=scope_grace_used,
             lease_token=lease_token,
         )
         _write_swarm_board(repo_root, cfg, db, run_id, lease_token)
@@ -1909,6 +2149,7 @@ def _build_override_update_fields(
 
     if to_status == "FINISHED":
         updates["merged_commit"] = None
+        updates["verifier_agent"] = None
         updates["cross_cli_verified"] = 0
         manual_note = f"[MANUAL: {reason_clean or 'Human override'}]"
         combined = f"{existing_fb}\n{manual_note}".strip() if existing_fb else manual_note
@@ -1964,7 +2205,12 @@ def override_swarm_task(
             reason=reason,
             feedback_max_chars=cfg.budgets.swarm_feedback_max_chars,
         )
-        updated = db.update_swarm_task(task_id, lease_token=ctrl_token, **updates)
+        updated = db.update_swarm_task(
+            task_id,
+            lease_token=ctrl_token,
+            remediate=(to_status == "QUEUED"),
+            **updates,
+        )
         db.update_swarm_run(run_id, orchestrator_session_id=None, lease_token=ctrl_token)
         ctrl_id = db.record_applied_swarm_control(
             run_id,
@@ -2705,8 +2951,10 @@ class _SwarmRuntime:
         self.total_llm_turns = int(run["total_llm_turns"])
         self.cycle_count = int(run["cycle_count"])
         self.no_progress_count = int(run["no_progress_count"])
+        self.scope_grace_used = int(run.get("scope_grace_used", 0))
         self.cycle_merged_count = 0
         self.cycle_dispatched = False
+        self.cycle_scope_escalated = False
         self.orch_failure_context: str | None = None
 
         self.active_worker_tasks: dict[asyncio.Task[None], int] = {}
@@ -2991,7 +3239,10 @@ class _SwarmRuntime:
                 feedback_max_chars=self.cfg.budgets.swarm_feedback_max_chars,
             )
             self.db.update_swarm_task(
-                int(task_id), lease_token=self.lease_token, **updates
+                int(task_id),
+                lease_token=self.lease_token,
+                remediate=(to_status == "QUEUED"),
+                **updates,
             )
             self.db.update_swarm_run(
                 self.run_id, orchestrator_session_id=None, lease_token=self.lease_token
@@ -3664,22 +3915,25 @@ class _SwarmRuntime:
         diff_rel: str | None = None,
     ) -> None:
         bounded_fb = redact_secrets(feedback)[: self.cfg.budgets.swarm_feedback_max_chars]
+        extra: dict[str, Any] = {}
+        if diff_rel is not None:
+            extra["last_diff_path"] = diff_rel
         if retry_count < self.cfg.swarm.max_retries_per_task:
             self.db.update_swarm_task(
                 task_id,
                 status="QUEUED",
                 retry_count=retry_count + 1,
                 last_feedback=bounded_fb,
-                last_diff_path=diff_rel,
                 lease_token=self.lease_token,
+                **extra,
             )
         else:
             self.db.update_swarm_task(
                 task_id,
                 status="UNFINISHED",
                 last_feedback=bounded_fb,
-                last_diff_path=diff_rel,
                 lease_token=self.lease_token,
+                **extra,
             )
         self._write_board()
 
@@ -3693,6 +3947,7 @@ class _SwarmRuntime:
         feedback: str,
         tier1_status: str | None = None,
         tier1_summary: str | None = None,
+        tier1_failures_json: str | None = None,
         tier2_verdict: str | None = None,
         tier2_summary: str | None = None,
         verdict_json: str | None = None,
@@ -3706,6 +3961,7 @@ class _SwarmRuntime:
             verifier_agent=verifier_agent,
             tier1_status=tier1_status,
             tier1_summary=tier1_summary,
+            tier1_failures_json=tier1_failures_json,
             tier2_verdict=tier2_verdict,
             tier2_summary=tier2_summary,
             verdict_json=verdict_json,
@@ -3727,9 +3983,22 @@ class _SwarmRuntime:
         slot_env: dict[str, str],
         task_id: int,
         role: RoleType,
-    ) -> tuple[Literal["PASSED", "FAILED", "NONE_CONFIGURED"], str]:
+    ) -> tuple[Literal["PASSED", "FAILED", "NONE_CONFIGURED"], str, str]:
         if not self.cfg.bakeoff.lint_cmd and not self.cfg.bakeoff.test_cmd:
-            return "NONE_CONFIGURED", "No lint_cmd or test_cmd configured; Tier 1 checks skipped."
+            return (
+                "NONE_CONFIGURED",
+                "No lint_cmd or test_cmd configured; Tier 1 checks skipped.",
+                "",
+            )
+        captured_chunks: list[str] = []
+
+        def _capture_step_output(_label: str, out: worktrees.RunOutput | None) -> None:
+            if out is None:
+                return
+            combined = "\n".join(part for part in (out.stdout, out.stderr) if part)
+            if combined:
+                captured_chunks.append(combined)
+
         status, _, summary, _ = await worktrees.run_verification_checks(
             cwd=worker_wt,
             agent_name=agent_name,
@@ -3746,9 +4015,64 @@ class _SwarmRuntime:
             task_id=task_id,
             role=role,
             on_event=self.on_event,
+            on_step_output=_capture_step_output,
             error_cls=SwarmError,
         )
-        return status, summary
+        raw_failure_text = ""
+        if status == "FAILED":
+            if captured_chunks:
+                raw_failure_text = _bound_head_tail(
+                    "\n".join(captured_chunks), _TIER1_CAPTURE_MAX_CHARS
+                )
+            else:
+                raw_failure_text = _strip_leading_pass_summaries(summary)
+        return status, summary, raw_failure_text
+
+    def _collect_prior_oos_failures(
+        self, task: dict[str, Any], task_id: int
+    ) -> list[tuple[str, str]]:
+        """Collect OOS failures from Step-B `FAILED` attempts after the latest remediation/pass."""
+        allowed_paths = list(task.get("allowed_paths") or ["*"])
+        cutoff_attempt_no = int(task.get("remediated_after_attempt_no") or 0)
+        attempts = self.db.list_swarm_task_attempts(self.run_id, task_id)
+        for att in attempts:
+            if (
+                att.get("tier1_status") == "PASSED"
+                or att.get("tier2_verdict") == "FINISHED"
+                or att.get("outcome") == "OK"
+            ):
+                cutoff_attempt_no = max(cutoff_attempt_no, int(att["attempt_no"]))
+
+        collected: list[tuple[str, str]] = []
+        seen: set[tuple[str, str]] = set()
+        for att in attempts:
+            if int(att["attempt_no"]) <= cutoff_attempt_no:
+                continue
+            if att.get("tier1_status") != "FAILED":
+                continue
+            raw_json = att.get("tier1_failures_json")
+            if not isinstance(raw_json, str) or not raw_json.strip():
+                continue
+            try:
+                parsed = json.loads(raw_json)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(parsed, list):
+                continue
+            pairs: list[tuple[str, str]] = []
+            for item in parsed:
+                if (
+                    isinstance(item, list)
+                    and len(item) == 2
+                    and isinstance(item[0], str)
+                    and isinstance(item[1], str)
+                ):
+                    pairs.append((item[0], item[1]))
+            for pair in filter_oos_failures(pairs, allowed_paths):
+                if pair not in seen:
+                    seen.add(pair)
+                    collected.append(pair)
+        return collected
 
     def _try_rebase_onto_integration(
         self, worker_wt: Path, target_commit: str
@@ -3846,129 +4170,149 @@ class _SwarmRuntime:
 
             parse_tries = 0
             failed_to_next_peer = False
-            while not failed_to_next_peer:
-                if self.abort_mode is not None:
-                    return None
-
-                prof = self.cfg.agents[verifier_agent]
-                adapter, executable = self._get_adapter_tuple(verifier_agent)
-                stream_log_path = (
-                    self.streams_dir
-                    / f"swarm_{self.run_id}_t{task_id}_a{attempt_no}_verifier_{verifier_agent}.ndjson"
+            verdict_obtained = False
+            try:
+                self.db.update_swarm_task(
+                    task_id,
+                    verifier_agent=verifier_agent,
+                    lease_token=self.lease_token,
                 )
-                ver_staging = self.run_staging_dir / f"t{task_id}_a{attempt_no}_ver_{verifier_agent}_{parse_tries}"
-                prompt = build_swarm_verifier_prompt(
-                    task_key=task_key,
-                    title=str(task["title"]),
-                    acceptance_criteria=list(task.get("acceptance_criteria") or []),
-                    tier1_summary=tier1_summary,
-                    diff_text=diff_text,
-                    tier1_max_chars=self.cfg.budgets.swarm_tier1_max_chars,
-                    diff_max_chars=self.cfg.budgets.swarm_diff_max_chars,
-                )
+                self._write_board()
+                while not failed_to_next_peer:
+                    if self.abort_mode is not None:
+                        return None
 
-                self.active_cli_counts[verifier_agent] = self.active_cli_counts.get(verifier_agent, 0) + 1
-                try:
-                    async with self.cli_semaphores[verifier_agent]:
-                        if self.abort_mode is not None:
-                            return None
-                        # Re-check cooldown after acquiring semaphore in case another role hit 429
-                        if self.db.get_agent_health(verifier_agent).get("cooldown_until") is not None:
-                            excluded.add(verifier_agent)
-                            failed_to_next_peer = True
-                            break
-                        ok_budget, budget_reason = self._reserve_llm_turn()
-                        if not ok_budget:
-                            self.limit_interrupted_reason = budget_reason
-                            return None
-
-                        self._emit_event(
-                            stream_log_path=stream_log_path,
-                            agent_name=verifier_agent,
-                            text=f"Tier 2 verification started for task #{task_id}",
-                            activity="validating",
-                            detail=_format_lifecycle_detail("verifier", f"task #{task_id}"),
-                            sub_activity="verify",
-                            task_id=task_id,
-                            role="verifier",
-                        )
-                        snap_repo = capture_cleanliness_snapshot(self.repo_root, include_rika=False)
-                        snap_wt = capture_cleanliness_snapshot(worker_wt, include_rika=True)
-                        turn_res = await _run_adapter_turn(
-                            adapter,
-                            executable=executable,
-                            agent_name=verifier_agent,
-                            prompt=prompt,
-                            cwd=worker_wt,
-                            staging_dir=ver_staging,
-                            stream_log_path=stream_log_path,
-                            mode="READ_ONLY",
-                            session_id=None,
-                            timeout_sec=self.cfg.swarm.verify_timeout_sec,
-                            env=None,
-                            db=self.db,
-                            lease_token=self.lease_token,
-                            task_id=task_id,
-                            role="verifier",
-                            on_event=self.on_event,
-                        )
-                        drift_repo = verify_cleanliness_unchanged(
-                            snap_repo, self.repo_root, include_rika=False
-                        )
-                        drift_wt = verify_cleanliness_unchanged(
-                            snap_wt, worker_wt, include_rika=True
-                        )
-                        if drift_wt:
-                            _reset_git_worktree_clean(worker_wt, abort_ops=True)
-                        if drift_repo or drift_wt:
-                            drift_msg = "; ".join([*drift_repo, *drift_wt])
-                            self.db.set_agent_health(
-                                verifier_agent,
-                                "ERROR",
-                                last_error=f"Tier 2 READ_ONLY drift: {drift_msg}",
-                                lease_token=self.lease_token,
-                                configured_model=prof.model,
-                                configured_effort=prof.effort,
-                                clear_on_provenance_mismatch=True,
-                            )
-                            excluded.add(verifier_agent)
-                            failed_to_next_peer = True
-                            break
-                finally:
-                    self.active_cli_counts[verifier_agent] = max(
-                        0, self.active_cli_counts.get(verifier_agent, 1) - 1
+                    prof = self.cfg.agents[verifier_agent]
+                    adapter, executable = self._get_adapter_tuple(verifier_agent)
+                    stream_log_path = (
+                        self.streams_dir
+                        / f"swarm_{self.run_id}_t{task_id}_a{attempt_no}_verifier_{verifier_agent}.ndjson"
+                    )
+                    ver_staging = self.run_staging_dir / f"t{task_id}_a{attempt_no}_ver_{verifier_agent}_{parse_tries}"
+                    prompt = build_swarm_verifier_prompt(
+                        task_key=task_key,
+                        title=str(task["title"]),
+                        acceptance_criteria=list(task.get("acceptance_criteria") or []),
+                        tier1_summary=tier1_summary,
+                        diff_text=diff_text,
+                        tier1_max_chars=self.cfg.budgets.swarm_tier1_max_chars,
+                        diff_max_chars=self.cfg.budgets.swarm_diff_max_chars,
                     )
 
-                turn_err = worktrees.record_turn_outcome(
-                    db=self.db,
-                    cfg=self.cfg,
-                    agent_name=verifier_agent,
-                    res=turn_res,
-                    lease_token=self.lease_token,
-                    mode_label="Swarm Verifier",
-                    error_cls=SwarmError,
-                )
-                if turn_err is not None:
-                    excluded.add(verifier_agent)
-                    failed_to_next_peer = True
-                    break
+                    self.active_cli_counts[verifier_agent] = self.active_cli_counts.get(verifier_agent, 0) + 1
+                    try:
+                        async with self.cli_semaphores[verifier_agent]:
+                            if self.abort_mode is not None:
+                                return None
+                            # Re-check cooldown after acquiring semaphore in case another role hit 429
+                            if self.db.get_agent_health(verifier_agent).get("cooldown_until") is not None:
+                                excluded.add(verifier_agent)
+                                failed_to_next_peer = True
+                                break
+                            ok_budget, budget_reason = self._reserve_llm_turn()
+                            if not ok_budget:
+                                self.limit_interrupted_reason = budget_reason
+                                return None
 
-                raw_md = ""
-                if turn_res.artifact_path:
-                    art_path = Path(turn_res.artifact_path)
-                    if art_path.is_file():
-                        raw_md = art_path.read_text(encoding="utf-8", errors="replace")
+                            self._emit_event(
+                                stream_log_path=stream_log_path,
+                                agent_name=verifier_agent,
+                                text=f"Tier 2 verification started for task #{task_id}",
+                                activity="validating",
+                                detail=_format_lifecycle_detail("verifier", f"task #{task_id}"),
+                                sub_activity="verify",
+                                task_id=task_id,
+                                role="verifier",
+                            )
+                            snap_repo = capture_cleanliness_snapshot(self.repo_root, include_rika=False)
+                            snap_wt = capture_cleanliness_snapshot(worker_wt, include_rika=True)
+                            turn_res = await _run_adapter_turn(
+                                adapter,
+                                executable=executable,
+                                agent_name=verifier_agent,
+                                prompt=prompt,
+                                cwd=worker_wt,
+                                staging_dir=ver_staging,
+                                stream_log_path=stream_log_path,
+                                mode="READ_ONLY",
+                                session_id=None,
+                                timeout_sec=self.cfg.swarm.verify_timeout_sec,
+                                env=None,
+                                db=self.db,
+                                lease_token=self.lease_token,
+                                task_id=task_id,
+                                role="verifier",
+                                on_event=self.on_event,
+                            )
+                            drift_repo = verify_cleanliness_unchanged(
+                                snap_repo, self.repo_root, include_rika=False
+                            )
+                            drift_wt = verify_cleanliness_unchanged(
+                                snap_wt, worker_wt, include_rika=True
+                            )
+                            if drift_wt:
+                                _reset_git_worktree_clean(worker_wt, abort_ops=True)
+                            if drift_repo or drift_wt:
+                                drift_msg = "; ".join([*drift_repo, *drift_wt])
+                                self.db.set_agent_health(
+                                    verifier_agent,
+                                    "ERROR",
+                                    last_error=f"Tier 2 READ_ONLY drift: {drift_msg}",
+                                    lease_token=self.lease_token,
+                                    configured_model=prof.model,
+                                    configured_effort=prof.effort,
+                                    clear_on_provenance_mismatch=True,
+                                )
+                                excluded.add(verifier_agent)
+                                failed_to_next_peer = True
+                                break
+                    finally:
+                        self.active_cli_counts[verifier_agent] = max(
+                            0, self.active_cli_counts.get(verifier_agent, 1) - 1
+                        )
 
-                try:
-                    verdict = extract_swarm_verdict(raw_md)
-                    return verifier_agent, is_cross_cli, verdict
-                except SwarmSchemaError:
-                    if parse_tries < _MAX_VERIFIER_PARSE_RETRIES:
-                        parse_tries += 1
-                        continue
-                    excluded.add(verifier_agent)
-                    failed_to_next_peer = True
-                    break
+                    turn_err = worktrees.record_turn_outcome(
+                        db=self.db,
+                        cfg=self.cfg,
+                        agent_name=verifier_agent,
+                        res=turn_res,
+                        lease_token=self.lease_token,
+                        mode_label="Swarm Verifier",
+                        error_cls=SwarmError,
+                    )
+                    if turn_err is not None:
+                        excluded.add(verifier_agent)
+                        failed_to_next_peer = True
+                        break
+
+                    raw_md = ""
+                    if turn_res.artifact_path:
+                        art_path = Path(turn_res.artifact_path)
+                        if art_path.is_file():
+                            raw_md = art_path.read_text(encoding="utf-8", errors="replace")
+
+                    try:
+                        verdict = extract_swarm_verdict(raw_md)
+                        verdict_obtained = True
+                        return verifier_agent, is_cross_cli, verdict
+                    except SwarmSchemaError:
+                        if parse_tries < _MAX_VERIFIER_PARSE_RETRIES:
+                            parse_tries += 1
+                            continue
+                        excluded.add(verifier_agent)
+                        failed_to_next_peer = True
+                        break
+            finally:
+                if not verdict_obtained:
+                    try:
+                        self.db.update_swarm_task(
+                            task_id,
+                            verifier_agent=None,
+                            lease_token=self.lease_token,
+                        )
+                        self._write_board()
+                    except (LeaseError, KeyError, sqlite3.Error):
+                        pass
 
     async def _atomic_merge_under_lock(
         self,
@@ -4048,7 +4392,7 @@ class _SwarmRuntime:
             )
             if self._is_teardown_active():
                 return False
-            retest_status, retest_summary = await self._run_tier1_checks(
+            retest_status, retest_summary, _ = await self._run_tier1_checks(
                 worker_wt=worker_wt,
                 agent_name=verifier_agent,
                 stream_log_path=ver_log_path,
@@ -4066,9 +4410,10 @@ class _SwarmRuntime:
                     attempt_id=attempt_id,
                     retry_count=retry_count,
                     outcome="REDO",
-                    feedback=retest_summary,
+                    feedback=f"[POST_REBASE_RETEST]\n{retest_summary}",
                     tier1_status="FAILED",
                     tier1_summary=retest_summary,
+                    tier1_failures_json="[]",
                     tier2_verdict=verdict.verdict,
                     tier2_summary=verdict.summary,
                     verdict_json=verdict.model_dump_json(),
@@ -4516,11 +4861,15 @@ class _SwarmRuntime:
                 return
 
             # Step A: Pre-test diff validation and branch commit BEFORE Tier 1
+            prior_oos = self._collect_prior_oos_failures(task, task_id)
+            prior_oos_files = sorted({rel for rel, _ in prior_oos})
+            prior_oos_cf = {rel.casefold() for rel in prior_oos_files}
+
             val_res = validate_and_commit_worker_diff(
                 repo_root=self.repo_root,
                 worktree_path=worker_wt,
                 start_commit=start_commit,
-                allowed_paths=list(task.get("allowed_paths") or ["*"]),
+                allowed_paths=allowed_paths,
                 run_id=self.run_id,
                 task_id=task_id,
                 attempt_no=attempt_no,
@@ -4529,12 +4878,46 @@ class _SwarmRuntime:
                 task_key=str(task["task_key"]),
             )
             if not val_res.ok:
+                raw_err = val_res.error or "Worker diff validation failed"
+                escalate_paths: list[str] = []
+                if prior_oos and val_res.empty_diff:
+                    escalate_paths = prior_oos_files
+                elif prior_oos and val_res.violating_paths:
+                    escalate_paths = sorted(
+                        {
+                            p
+                            for p in val_res.violating_paths
+                            if p.casefold() in prior_oos_cf
+                        }
+                    )
+
+                if escalate_paths:
+                    prefix = _format_scope_prefix("SCOPE_ESCALATION", escalate_paths)
+                    fb = f"{prefix}\n{raw_err}"
+                    self.cycle_scope_escalated = True
+                    self.db.finish_swarm_attempt(
+                        attempt_id,
+                        lease_token=self.lease_token,
+                        outcome="UNFINISHED",
+                        tier1_status="SKIPPED",
+                    )
+                    self.db.update_swarm_task(
+                        task_id,
+                        status="UNFINISHED",
+                        last_feedback=redact_secrets(fb)[
+                            : self.cfg.budgets.swarm_feedback_max_chars
+                        ],
+                        lease_token=self.lease_token,
+                    )
+                    self._write_board()
+                    return
+
                 self._finish_attempt_and_requeue_or_unfinished(
                     task_id=task_id,
                     attempt_id=attempt_id,
                     retry_count=retry_count,
                     outcome="REDO",
-                    feedback=val_res.error or "Worker diff validation failed",
+                    feedback=raw_err,
                     tier1_status="SKIPPED",
                 )
                 return
@@ -4543,10 +4926,10 @@ class _SwarmRuntime:
             diff_rel = val_res.diff_rel
             diff_text = val_res.diff_text
 
-            # Transition to VERIFYING (keeps allowed_paths lock active!)
+            # Keep status RUNNING through Step B while persisting last_diff_path
             self.db.update_swarm_task(
                 task_id,
-                status="VERIFYING",
+                status="RUNNING",
                 last_diff_path=diff_rel,
                 lease_token=self.lease_token,
             )
@@ -4596,8 +4979,14 @@ class _SwarmRuntime:
                 )
                 if self._is_teardown_active():
                     return
+                self.db.update_swarm_task(
+                    task_id,
+                    last_diff_path=diff_rel,
+                    lease_token=self.lease_token,
+                )
+                self._write_board()
 
-            tier1_status, tier1_summary = await self._run_tier1_checks(
+            tier1_status, tier1_summary, raw_tier1_failure = await self._run_tier1_checks(
                 worker_wt=worker_wt,
                 agent_name=worker_agent,
                 stream_log_path=worker_stream_log,
@@ -4609,19 +4998,74 @@ class _SwarmRuntime:
                 return
 
             if tier1_status == "FAILED":
+                failure_source = raw_tier1_failure or _strip_leading_pass_summaries(tier1_summary)
+                all_failures = parse_tier1_failures(failure_source, worker_wt)
+                tier1_failures_json = json.dumps(all_failures)
+                cur_oos = filter_oos_failures(all_failures, allowed_paths)
+                if cur_oos:
+                    prior_keys = {(rel.casefold(), node) for rel, node in prior_oos}
+                    overlap_pairs = [
+                        (rel, node)
+                        for (rel, node) in cur_oos
+                        if (rel.casefold(), node) in prior_keys
+                    ]
+                    if overlap_pairs:
+                        overlap_files = sorted({rel for rel, _ in overlap_pairs})
+                        prefix = _format_scope_prefix("SCOPE_ESCALATION", overlap_files)
+                        fb = f"{prefix}\n{tier1_summary}"
+                        self.cycle_scope_escalated = True
+                        self.db.finish_swarm_attempt(
+                            attempt_id,
+                            lease_token=self.lease_token,
+                            outcome="UNFINISHED",
+                            tier1_status="FAILED",
+                            tier1_summary=tier1_summary,
+                            tier1_failures_json=tier1_failures_json,
+                            diff_path=diff_rel,
+                        )
+                        self.db.update_swarm_task(
+                            task_id,
+                            status="UNFINISHED",
+                            last_feedback=redact_secrets(fb)[
+                                : self.cfg.budgets.swarm_feedback_max_chars
+                            ],
+                            last_diff_path=diff_rel,
+                            lease_token=self.lease_token,
+                        )
+                        self._write_board()
+                        return
+
+                    cur_oos_files = sorted({rel for rel, _ in cur_oos})
+                    if retry_count >= self.cfg.swarm.max_retries_per_task:
+                        prefix = _format_scope_prefix("SCOPE_ESCALATION", cur_oos_files)
+                        self.cycle_scope_escalated = True
+                    else:
+                        prefix = _format_scope_prefix("OUT_OF_SCOPE_TEST_HINT", cur_oos_files)
+                    fb = f"{prefix}\n{tier1_summary}"
+                else:
+                    fb = tier1_summary
+
                 self._finish_attempt_and_requeue_or_unfinished(
                     task_id=task_id,
                     attempt_id=attempt_id,
                     retry_count=retry_count,
                     outcome="REDO",
-                    feedback=tier1_summary,
+                    feedback=fb,
                     tier1_status="FAILED",
                     tier1_summary=tier1_summary,
+                    tier1_failures_json=tier1_failures_json,
                     diff_rel=diff_rel,
                 )
                 return
 
-            # Step C: Tier 2 Verifier
+            # Step C: Enter VERIFYING and run Tier 2 Verifier (keeps allowed_paths lock active!)
+            self.db.update_swarm_task(
+                task_id,
+                status="VERIFYING",
+                last_diff_path=diff_rel,
+                lease_token=self.lease_token,
+            )
+            self._write_board()
             ver_result = await self._run_tier2_verifier_loop(
                 task=task,
                 attempt_id=attempt_id,
@@ -5016,19 +5460,39 @@ class _SwarmRuntime:
                     continue
 
                 # Evaluate batch progress at drain
+                deferred_no_progress = False
                 if self.cycle_dispatched:
                     if self.cycle_merged_count >= 1:
                         self.no_progress_count = 0
+                        self.scope_grace_used = 0
+                        self.db.update_swarm_run(
+                            self.run_id,
+                            no_progress_count=self.no_progress_count,
+                            scope_grace_used=self.scope_grace_used,
+                            lease_token=self.lease_token,
+                        )
+                    elif self.cycle_scope_escalated and self.scope_grace_used == 0:
+                        self.scope_grace_used = 1
+                        deferred_no_progress = True
+                        self.db.update_swarm_run(
+                            self.run_id,
+                            scope_grace_used=self.scope_grace_used,
+                            lease_token=self.lease_token,
+                        )
                     else:
                         self.no_progress_count += 1
+                        self.db.update_swarm_run(
+                            self.run_id,
+                            no_progress_count=self.no_progress_count,
+                            lease_token=self.lease_token,
+                        )
                     self.cycle_merged_count = 0
                     self.cycle_dispatched = False
-                    self.db.update_swarm_run(
-                        self.run_id,
-                        no_progress_count=self.no_progress_count,
-                        lease_token=self.lease_token,
-                    )
-                    if self.no_progress_count >= self.cfg.swarm.no_progress_cycle_limit:
+                    self.cycle_scope_escalated = False
+                    if (
+                        not deferred_no_progress
+                        and self.no_progress_count >= self.cfg.swarm.no_progress_cycle_limit
+                    ):
                         return await self._finalize_interrupted(
                             f"Reached no_progress_cycle_limit ({self.cfg.swarm.no_progress_cycle_limit})"
                         )
@@ -5057,6 +5521,17 @@ class _SwarmRuntime:
                     return await self._finalize_failed(reason or "Failed")
                 if outcome == "INTERRUPTED":
                     return await self._finalize_interrupted(reason or "Interrupted")
+                if deferred_no_progress and not self._has_runnable_or_pending_tasks():
+                    self.no_progress_count += 1
+                    self.db.update_swarm_run(
+                        self.run_id,
+                        no_progress_count=self.no_progress_count,
+                        lease_token=self.lease_token,
+                    )
+                    if self.no_progress_count >= self.cfg.swarm.no_progress_cycle_limit:
+                        return await self._finalize_interrupted(
+                            f"Reached no_progress_cycle_limit ({self.cfg.swarm.no_progress_cycle_limit})"
+                        )
         finally:
             self.teardown_start = time.monotonic()
             self._aborted_cleanup = True
@@ -5400,9 +5875,11 @@ __all__ = [
     "clean_swarm",
     "edit_swarm_task",
     "execute_swarm_coordinator",
+    "filter_oos_failures",
     "inject_swarm_task",
     "override_swarm_task",
     "parse_porcelain_z_paths",
+    "parse_tier1_failures",
     "pause_swarm",
     "prepare_swarm_resume",
     "prepare_swarm_start",

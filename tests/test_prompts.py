@@ -679,6 +679,22 @@ def test_prompt_memory_and_handoff_prefix_cache_and_sanitization() -> None:
     )
 
 
+def test_orchestrator_and_verifier_protocols_include_coupled_test_and_no_shell_rules() -> None:
+    from rika.prompts import _SWARM_ORCHESTRATOR_PROTOCOL, _SWARM_VERIFIER_PROTOCOL
+
+    assert (
+        "coupled" in _SWARM_ORCHESTRATOR_PROTOCOL.lower()
+        or "widen" in _SWARM_ORCHESTRATOR_PROTOCOL.lower()
+    )
+    updates_section = _SWARM_ORCHESTRATOR_PROTOCOL.split("task_updates", 1)[1]
+    assert '"allowed_paths"' in updates_section
+    assert '"depends_on"' in updates_section
+    assert "Tier 1" in _SWARM_VERIFIER_PROTOCOL and "shell" in _SWARM_VERIFIER_PROTOCOL.lower()
+    assert "</rika_untrusted_data>" not in _SWARM_ORCHESTRATOR_PROTOCOL
+    assert "</rika_untrusted_data>" not in _SWARM_VERIFIER_PROTOCOL
+
+
+
 
 
 

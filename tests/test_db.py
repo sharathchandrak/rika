@@ -1629,6 +1629,166 @@ def test_finalize_swarm_task_merge_atomic_and_unredacted_keys(tmp_path: Path) ->
     db.release_lease(token)
 
 
+def test_centralized_remediation_and_verifier_attribution_resets(tmp_path: Path) -> None:
+    from rika.blackboard import init_blackboard
+    from rika.db import Database, ReadOnlyDatabase
+    from rika.proc import get_process_create_time
+
+    rika_dir = init_blackboard(tmp_path)
+    db = Database(rika_dir / "state.sqlite")
+    token = db.acquire_lease("swarm", os.getpid(), get_process_create_time(os.getpid()), ttl_sec=60)
+    try:
+        run = db.create_swarm_run(
+            run_id="r1",
+            goal_md="g",
+            base_branch="main",
+            base_commit="c0",
+            integration_branch="rika/swarm/r1/integration",
+            integration_worktree=str(tmp_path),
+            orchestrator_agent="agy",
+            verifier_agent="codex",
+            max_total_workers=1,
+            review_plan=False,
+            lease_token=token,
+        )
+        assert run["scope_grace_used"] == 0
+        t1 = db.upsert_swarm_tasks(
+            "r1",
+            new_tasks=[
+                {
+                    "task_key": "t1",
+                    "title": "T1",
+                    "description": "",
+                    "acceptance_criteria": [],
+                    "allowed_paths": ["src/a.py"],
+                    "depends_on": [],
+                    "preferred_agent": None,
+                    "priority": 100,
+                }
+            ],
+            updates=[],
+            lease_token=token,
+        )[0]
+        tid = int(t1["id"])
+        assert t1["remediated_after_attempt_no"] == 0
+        att1 = db.create_swarm_attempt(tid, "r1", 1, "codex", start_commit="c0", lease_token=token)
+        db.finish_swarm_attempt(
+            att1,
+            lease_token=token,
+            outcome="REDO",
+            tier1_status="FAILED",
+            tier1_summary="failed",
+            tier1_failures_json='[["tests/test_a.py", "test_1"]]',
+        )
+        db.update_swarm_task(
+            tid,
+            status="UNFINISHED",
+            retry_count=2,
+            verifier_agent="agy",
+            cross_cli_verified=True,
+            lease_token=token,
+        )
+
+        # Rule 1 widening resets retry_count, updates remediated_after_attempt_no, clears verifier attribution
+        updated = db.upsert_swarm_tasks(
+            "r1",
+            new_tasks=[],
+            updates=[
+                {
+                    "task_key": "t1",
+                    "status": "QUEUED",
+                    "allowed_paths": ["src/a.py", "tests/test_a.py"],
+                }
+            ],
+            lease_token=token,
+        )[0]
+        assert updated["retry_count"] == 0
+        assert updated["remediated_after_attempt_no"] == 1
+        assert updated["verifier_agent"] is None and updated["cross_cli_verified"] is None
+
+        # Rule 2 non-widening UNFINISHED -> QUEUED resets retry_count & clears verifier attribution, keeps remediated_after_attempt_no
+        db.create_swarm_attempt(tid, "r1", 2, "codex", start_commit="c0", lease_token=token)
+        db.update_swarm_task(
+            tid,
+            status="UNFINISHED",
+            retry_count=2,
+            verifier_agent="agy",
+            cross_cli_verified=True,
+            lease_token=token,
+        )
+        rule2 = db.upsert_swarm_tasks(
+            "r1",
+            new_tasks=[],
+            updates=[{"task_key": "t1", "status": "QUEUED"}],
+            lease_token=token,
+        )[0]
+        assert rule2["retry_count"] == 0
+        assert rule2["remediated_after_attempt_no"] == 1
+        assert rule2["verifier_agent"] is None and rule2["cross_cli_verified"] is None
+
+        # Plain REDO -> QUEUED keeps retry_count and remediated_after_attempt_no unchanged, clears verifier attribution
+        db.update_swarm_task(
+            tid,
+            status="REDO",
+            retry_count=1,
+            verifier_agent="claude",
+            cross_cli_verified=False,
+            lease_token=token,
+        )
+        plain_redo = db.upsert_swarm_tasks(
+            "r1",
+            new_tasks=[],
+            updates=[{"task_key": "t1", "status": "QUEUED"}],
+            lease_token=token,
+        )[0]
+        assert plain_redo["retry_count"] == 1
+        assert plain_redo["remediated_after_attempt_no"] == 1
+        assert plain_redo["verifier_agent"] is None and plain_redo["cross_cli_verified"] is None
+
+        # update_swarm_task preserves verifier attribution on VERIFYING / UNFINISHED / INVALID / REDO->CANCELLED
+        v_row = db.update_swarm_task(
+            tid, status="VERIFYING", verifier_agent="agy", lease_token=token
+        )
+        assert v_row["verifier_agent"] == "agy"
+        inv_row = db.update_swarm_task(
+            tid, status="INVALID", verifier_agent="agy", cross_cli_verified=True, lease_token=token
+        )
+        assert inv_row["verifier_agent"] == "agy" and inv_row["cross_cli_verified"] == 1
+        canc_post = db.update_swarm_task(tid, status="CANCELLED", lease_token=token)
+        assert canc_post["verifier_agent"] == "agy"
+
+        # update_swarm_task(..., remediate=True) resets retry_count, bumps remediated_after_attempt_no, clears verifier attribution
+        rem_row = db.update_swarm_task(
+            tid, status="QUEUED", remediate=True, lease_token=token
+        )
+        assert rem_row["retry_count"] == 0
+        assert rem_row["remediated_after_attempt_no"] == 2
+        assert rem_row["verifier_agent"] is None and rem_row["cross_cli_verified"] is None
+
+        # Cancelling pre-verdict VERIFYING clears verifier attribution
+        db.update_swarm_task(tid, status="VERIFYING", verifier_agent="codex", lease_token=token)
+        canc_pre = db.update_swarm_task(tid, status="CANCELLED", lease_token=token)
+        assert canc_pre["verifier_agent"] is None and canc_pre["cross_cli_verified"] is None
+
+        # Bulk INTERRUPTED SQL update (recover_aborted_swarm_run) clears verifier attribution
+        db.update_swarm_task(tid, status="VERIFYING", verifier_agent="codex", lease_token=token)
+        assert db.recover_aborted_swarm_run(
+            "r1", status="INTERRUPTED", stop_reason="abort", lease_token=token
+        )
+        after_abort = db.get_swarm_task(tid)
+        assert after_abort is not None and after_abort["status"] == "INTERRUPTED"
+        assert after_abort["verifier_agent"] is None and after_abort["cross_cli_verified"] is None
+
+        # ?mode=ro ReadOnlyDatabase sees defaults and tier1_failures_json
+        ro = ReadOnlyDatabase(rika_dir / "state.sqlite")
+        atts = ro.list_swarm_task_attempts("r1", tid)
+        assert atts[0]["tier1_failures_json"] == '[["tests/test_a.py", "test_1"]]'
+        assert atts[1]["tier1_failures_json"] is None
+    finally:
+        db.release_lease(token)
+
+
+
 
 
 

@@ -1315,3 +1315,55 @@ def test_consistent_ui_bundle_and_read_memory_state(tmp_path: Path) -> None:
     assert len(room) == 12 and len(swarm) == 5
 
 
+def test_check_swarm_phase_compatibility_checks_running_rounds_without_swarm_runs_table(
+    tmp_path: Path,
+) -> None:
+    from rika.db import Database
+    from rika.proc import get_process_create_time
+    from rika.queries import QueryError, check_swarm_phase_compatibility
+
+    db = Database(tmp_path / "state.sqlite")
+    db.init_schema()
+    db.ensure_default_room()
+    token = db.acquire_lease("council", os.getpid(), get_process_create_time(os.getpid()), ttl_sec=60)
+    try:
+        db.create_round(1, 1, "COUNCIL", quorum_required=2, lease_token=token)
+        with db.connect() as conn:
+            conn.execute("DROP TABLE IF EXISTS swarm_runs")
+            conn.commit()
+        with pytest.raises(QueryError, match="RUNNING"):
+            check_swarm_phase_compatibility(db, command="swarm")
+    finally:
+        db.release_lease(token)
+
+    # Verify swarm command also blocked by RUNNING and uncleaned PAUSED swarm_runs
+    db2 = Database(tmp_path / "state2.sqlite")
+    db2.init_schema()
+    db2.ensure_default_room()
+    tok2 = db2.acquire_lease("swarm", os.getpid(), get_process_create_time(os.getpid()), ttl_sec=60)
+    try:
+        db2.create_swarm_run(
+            run_id="r_blk",
+            goal_md="g",
+            base_branch="main",
+            base_commit="c0",
+            integration_branch="rika/swarm/r_blk/integration",
+            integration_worktree=str(tmp_path),
+            orchestrator_agent="agy",
+            verifier_agent="codex",
+            max_total_workers=1,
+            review_plan=False,
+            lease_token=tok2,
+        )
+        with pytest.raises(QueryError, match="RUNNING"):
+            check_swarm_phase_compatibility(db2, command="swarm")
+        db2.update_swarm_run("r_blk", status="PAUSED", lease_token=tok2)
+        with pytest.raises(QueryError, match="PAUSED"):
+            check_swarm_phase_compatibility(db2, command="swarm")
+        db2.update_swarm_run("r_blk", cleaned_at="2026-12-17T00:00:00Z", lease_token=tok2)
+        check_swarm_phase_compatibility(db2, command="swarm")
+    finally:
+        db2.release_lease(tok2)
+
+
+

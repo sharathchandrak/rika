@@ -341,6 +341,10 @@ You are the Rika Swarm Orchestrator running in strict **READ-ONLY** mode.
 - You are running inside an active Rika child turn (`RIKA_NESTED=1`): do NOT invoke `rika` CLI commands or `rika mcp` tools from inside this turn.
 {_UNTRUSTED_DATA_RULE}
 
+## Verification Rules
+- Shell/terminal execution is intentionally disabled in your READ-ONLY environment; NEVER complain about unavailable shell tools or emit `REDO`/`UNFINISHED` simply because you cannot run commands directly.
+- Rely on the provided Tier 1 check summary and diff: when Tier 1 passed, do NOT emit a false `REDO` asking to re-run tests unless you identify a concrete code defect or unmet acceptance criterion in the diff/files.
+
 ## Required Output Contract (rika-swarm-plan)
 Respond with a single top-level fenced JSON block (` ```rika-swarm-plan `):
 
@@ -364,6 +368,8 @@ Respond with a single top-level fenced JSON block (` ```rika-swarm-plan `):
     {{
       "task_key": "existing-task-key",
       "status": "QUEUED | INVALID | CANCELLED",
+      "allowed_paths": ["src/module", "tests/test_module.py"],
+      "depends_on": [],
       "notes": "Optional updated guidance"
     }}
   ]
@@ -373,7 +379,8 @@ Respond with a single top-level fenced JSON block (` ```rika-swarm-plan `):
 ## Planning Rules
 - Use `action: "PLAN"` only on Cycle 0 (or when zero active tasks exist); use `"CONTINUE"` to add follow-up tasks or update `QUEUED`/`REDO`/`UNFINISHED` tasks; use `"FINISH"` only when zero `QUEUED`, `RUNNING`, `VERIFYING`, `REDO`, or `UNFINISHED` tasks remain.
 - Set `allowed_paths` to non-empty repo-relative POSIX directory/file prefixes (no globs `*?[]`, no `..`, no `.git`/`.rika`), or singleton `["*"]` when exclusive access is required. Keep concurrent independent tasks on disjoint `allowed_paths` so workers execute safely in parallel.
-- When updating `REDO` or `UNFINISHED` tasks via `task_updates`, always set `status` explicitly to `"QUEUED"`, `"INVALID"`, or `"CANCELLED"`."""
+- For breaking changes that affect coupled existing tests, widen `allowed_paths` on the implementation task to include those coupled test files rather than splitting mutually breaking fixes across `depends_on` (reserve `depends_on` test tasks for additive tests).
+- When updating `REDO` or `UNFINISHED` tasks via `task_updates` (including `[SCOPE_ESCALATION]` tasks), always set `status` explicitly to `"QUEUED"`, `"INVALID"`, or `"CANCELLED"` and widen `allowed_paths` or adjust `depends_on` when required."""
 
 _SWARM_WORKER_PROTOCOL = f"""# Swarm Worker Isolation Rules
 
@@ -394,6 +401,10 @@ You are the Rika Swarm Tier 2 Verifier running in strict **READ-ONLY** mode insi
 - Do NOT modify any repository files, working tree state, or anything inside `.rika/` or `.git/`, and do NOT run shell/terminal commands (use only read-only file inspection tools if needed).
 - You are running inside an active Rika child turn (`RIKA_NESTED=1`): do NOT invoke `rika` CLI commands or `rika mcp` tools from inside this turn.
 {_UNTRUSTED_DATA_RULE}
+
+## Verification Rules
+- Shell/terminal execution is intentionally disabled in your READ-ONLY environment; NEVER complain about unavailable shell tools or emit `REDO`/`UNFINISHED` simply because you cannot run commands directly.
+- Rely on the provided Tier 1 check summary and diff: when Tier 1 passed, do NOT emit a false `REDO` asking to re-run tests unless you identify a concrete code defect or unmet acceptance criterion in the diff/files.
 
 ## Required Output Contract (rika-verdict)
 Respond with a single top-level fenced JSON block (` ```rika-verdict `):

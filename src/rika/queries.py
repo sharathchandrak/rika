@@ -1033,6 +1033,29 @@ def check_swarm_phase_compatibility(
 ) -> None:
     """Block incompatible room commands when an active or unfinished swarm run exists."""
     with db.connect() as conn:
+        if command == "swarm":
+            has_rounds = (
+                conn.execute(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'rounds'"
+                ).fetchone()
+                is not None
+            )
+            if has_rounds:
+                running_round = conn.execute(
+                    """
+                    SELECT round_no, mode FROM rounds
+                    WHERE room_id = ? AND status = 'RUNNING'
+                    ORDER BY id DESC
+                    LIMIT 1
+                    """,
+                    (room_id,),
+                ).fetchone()
+                if running_round is not None:
+                    raise error_cls(
+                        f"Cannot start swarm while round {running_round['round_no']} "
+                        f"({running_round['mode']}) is RUNNING."
+                    )
+
         has_swarm_runs = (
             conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'swarm_runs'"
@@ -1051,13 +1074,19 @@ def check_swarm_phase_compatibility(
             """,
             (room_id,),
         ).fetchone()
-        if active_row is not None and command in ("council", "critique", "retry", "bakeoff"):
+        if active_row is not None and command in (
+            "council",
+            "critique",
+            "retry",
+            "bakeoff",
+            "swarm",
+        ):
             raise error_cls(
                 f"Cannot run '{command}' while swarm run '{active_row['id']}' is "
                 f"{active_row['status']}; pause or cancel the swarm first."
             )
 
-        if command not in ("council", "critique"):
+        if command not in ("council", "critique", "swarm"):
             return
 
         cols = {

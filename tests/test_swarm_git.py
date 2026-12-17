@@ -668,3 +668,86 @@ def test_two_phase_merge_rollback_and_post_commit_guard(
         assert db.get_swarm_task(tid)["status"] == "FINISHED"
     db.release_lease(token)
 
+
+def test_validate_staged_index_checks_security_before_oos_and_exempts_ignored(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rika.swarm import parse_porcelain_z_paths, validate_and_commit_worker_diff
+
+    repo = _init_repo(tmp_path, monkeypatch)
+    db = Database(repo / ".rika" / "state.sqlite")
+    token = db.acquire_lease("swarm", os.getpid(), get_process_create_time(os.getpid()), ttl_sec=60)
+    try:
+        c0 = _git(repo, "rev-parse", "HEAD").stdout.strip()
+
+        # Pre-staged out-of-scope symlink (120000) MUST trigger security rejection even when working tree also has OOS changes
+        (repo / "src" / "other.py").write_text("OTHER = 2\n", encoding="utf-8")
+        blob = subprocess.run(
+            ["git", "-C", str(repo), "hash-object", "-w", "--stdin"],
+            input="/etc/passwd",
+            text=True,
+            check=True,
+            capture_output=True,
+        ).stdout.strip()
+        _git(repo, "update-index", "--add", "--cacheinfo", "120000", blob, "outside_link")
+
+        res = validate_and_commit_worker_diff(
+            repo_root=repo,
+            worktree_path=repo,
+            start_commit=c0,
+            allowed_paths=["src/app.py"],
+            run_id="r1",
+            task_id=1,
+            attempt_no=1,
+            db=db,
+            lease_token=token,
+        )
+        assert res.ok is False
+        assert "120000" in (res.error or "") or "symlink" in (res.error or "").lower()
+        assert res.violating_paths == ()
+        assert res.empty_diff is False
+        assert parse_porcelain_z_paths(b"?? src/__pycache__/x.pyc\x00", include_ignored=True) == [
+            "src/__pycache__/x.pyc"
+        ]
+
+        # Ignored artifacts in working tree are exempt from OOS when valid in-scope edit exists,
+        # while non-ignored OOS paths populate violating_paths and empty_diff=False.
+        wt_base = tmp_path / "wt_exempt"
+        wt_oos = _create_worker_wt(repo, "rika/swarm/r1/t2_a1", wt_base / "t2_a1", c0)
+        (wt_oos / "src" / "other.py").write_text("OTHER = 3\n", encoding="utf-8")
+        res_oos = validate_and_commit_worker_diff(
+            repo_root=repo,
+            worktree_path=wt_oos,
+            start_commit=c0,
+            allowed_paths=["src/app.py"],
+            run_id="r1",
+            task_id=2,
+            attempt_no=1,
+            db=db,
+            lease_token=token,
+        )
+        assert res_oos.ok is False
+        assert res_oos.empty_diff is False
+        assert res_oos.violating_paths == ("src/other.py",)
+
+        wt_empty = _create_worker_wt(repo, "rika/swarm/r1/t3_a1", wt_base / "t3_a1", c0)
+        (wt_empty / "src" / "__pycache__").mkdir(exist_ok=True)
+        (wt_empty / "src" / "__pycache__" / "x.pyc").write_bytes(b"pyc")
+        res_empty = validate_and_commit_worker_diff(
+            repo_root=repo,
+            worktree_path=wt_empty,
+            start_commit=c0,
+            allowed_paths=["src/app.py"],
+            run_id="r1",
+            task_id=3,
+            attempt_no=1,
+            db=db,
+            lease_token=token,
+        )
+        assert res_empty.ok is False
+        assert res_empty.empty_diff is True
+        assert res_empty.violating_paths == ()
+    finally:
+        db.release_lease(token)
+
+

@@ -617,4 +617,134 @@ def test_run_git_async_timeout_and_cancel_and_inspect_signature_remove(tmp_path:
     asyncio.run(_run())
 
 
+def test_run_verification_checks_on_step_output_captures_untruncated_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rika.worktrees as worktrees_mod
+    from rika.blackboard import init_blackboard
+    from rika.db import Database
+    from rika.proc import RunOutput, get_process_create_time
+    from rika.worktrees import format_cmd_failure, run_single_check_step, run_verification_checks
+
+    rika_dir = init_blackboard(tmp_path)
+    db = Database(rika_dir / "state.sqlite")
+    token = db.acquire_lease("swarm", os.getpid(), get_process_create_time(os.getpid()), ttl_sec=60)
+    try:
+        captured: list[tuple[str, str | None]] = []
+
+        async def _fake_step(
+            label: str, argv: list[str], *, on_step_output: Any = None, **kwargs: Any
+        ) -> tuple[bool, int | None, str, int]:
+            del argv, kwargs
+            out = RunOutput(
+                exit_code=1,
+                timed_out=False,
+                stdout=("x" * 3000) + "\nFAILED tests/test_a.py::test_1\n",
+                stderr="",
+                duration_ms=5,
+                pid=1,
+                pgid=None,
+            )
+            if on_step_output:
+                on_step_output(label, out)
+            return (False, 1, f"{label} failed", 5)
+
+        async def _run() -> None:
+            await run_verification_checks(
+                cwd=tmp_path,
+                agent_name="codex",
+                stream_log_path=None,
+                lint_cmd=None,
+                test_cmd=["pytest"],
+                check_timeout_sec=10.0,
+                slot_env={},
+                check_lock=None,
+                db=db,
+                lease_token=token,
+                check_step_fn=_fake_step,
+                on_step_output=lambda lbl, out: captured.append(
+                    (lbl, out.stdout if out else None)
+                ),
+            )
+            assert captured and "FAILED tests/test_a.py::test_1" in (captured[0][1] or "")
+
+            # Direct run_single_check_step contract: omitted on pass, RunOutput on fail, None on OSError
+            direct_calls: list[tuple[str, RunOutput | None]] = []
+
+            async def _fake_subproc_ok(*args: Any, **kwargs: Any) -> RunOutput:
+                return RunOutput(
+                    exit_code=0, timed_out=False, stdout="ok", stderr="", duration_ms=2, pid=1, pgid=None
+                )
+
+            monkeypatch.setattr(worktrees_mod, "run_tracked_subprocess", _fake_subproc_ok)
+            ok_pass, _, _, _ = await run_single_check_step(
+                "lint_cmd",
+                ["ruff"],
+                cwd=tmp_path,
+                agent_name="codex",
+                stream_log_path=None,
+                timeout_sec=10.0,
+                slot_env={},
+                db=db,
+                lease_token=token,
+                on_step_output=lambda lbl, out: direct_calls.append((lbl, out)),
+            )
+            assert ok_pass is True and direct_calls == []
+
+            async def _fake_subproc_fail(*args: Any, **kwargs: Any) -> RunOutput:
+                return RunOutput(
+                    exit_code=1,
+                    timed_out=False,
+                    stdout="FAILED tests/test_early.py::test_head\n" + ("y" * 2500) + "\nFAILED tests/test_b.py::test_2\n",
+                    stderr="",
+                    duration_ms=3,
+                    pid=1,
+                    pgid=None,
+                )
+
+            monkeypatch.setattr(worktrees_mod, "run_tracked_subprocess", _fake_subproc_fail)
+            ok_fail, _, summary_fail, _ = await run_single_check_step(
+                "test_cmd",
+                ["pytest"],
+                cwd=tmp_path,
+                agent_name="codex",
+                stream_log_path=None,
+                timeout_sec=10.0,
+                slot_env={},
+                db=db,
+                lease_token=token,
+                on_step_output=lambda lbl, out: direct_calls.append((lbl, out)),
+            )
+            assert ok_fail is False
+            assert len(direct_calls) == 1 and direct_calls[0][1] is not None
+            assert "FAILED tests/test_early.py::test_head" in direct_calls[0][1].stdout
+            assert "FAILED tests/test_b.py::test_2" in direct_calls[0][1].stdout
+            assert "FAILED tests/test_early.py::test_head" not in summary_fail
+            assert len(format_cmd_failure("test_cmd", out=direct_calls[0][1], timeout_sec=10.0)) <= 600
+
+            async def _fake_subproc_oserror(*args: Any, **kwargs: Any) -> RunOutput:
+                raise FileNotFoundError("no such binary")
+
+            monkeypatch.setattr(worktrees_mod, "run_tracked_subprocess", _fake_subproc_oserror)
+            ok_err, _, _, _ = await run_single_check_step(
+                "test_cmd",
+                ["missing-bin"],
+                cwd=tmp_path,
+                agent_name="codex",
+                stream_log_path=None,
+                timeout_sec=10.0,
+                slot_env={},
+                db=db,
+                lease_token=token,
+                on_step_output=lambda lbl, out: direct_calls.append((lbl, out)),
+            )
+            assert ok_err is False
+            assert len(direct_calls) == 2 and direct_calls[1] == ("test_cmd", None)
+
+        asyncio.run(_run())
+    finally:
+        db.release_lease(token)
+
+
+
 

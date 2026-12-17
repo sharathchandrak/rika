@@ -566,6 +566,7 @@ async def run_single_check_step(
     task_id: int | None = None,
     role: str | None = None,
     on_event: Callable[[StreamEvent], None] | None = None,
+    on_step_output: Callable[[str, RunOutput | None], None] | None = None,
     error_cls: type[Exception] = WorktreeOpError,
 ) -> tuple[bool, int | None, str, int]:
     """Run one verification/bootstrap command step and return `(ok, code, summary, ms)`."""
@@ -586,10 +587,14 @@ async def run_single_check_step(
             error_cls=error_cls,
         )
     except OSError as exc:
+        if on_step_output is not None:
+            on_step_output(label, None)
         msg = format_cmd_failure(label, exc=exc, timeout_sec=timeout_sec)
         return (False, None, msg, 0)
 
     if out.timed_out or out.exit_code != 0:
+        if on_step_output is not None:
+            on_step_output(label, out)
         code = None if out.timed_out else out.exit_code
         msg = format_cmd_failure(label, out=out, timeout_sec=timeout_sec)
         return (False, code, msg, out.duration_ms)
@@ -639,6 +644,7 @@ async def run_verification_checks(
     task_id: int | None = None,
     role: str | None = None,
     on_event: Callable[[StreamEvent], None] | None = None,
+    on_step_output: Callable[[str, RunOutput | None], None] | None = None,
     check_step_fn: Callable[..., Awaitable[tuple[bool, int | None, str, int]]] | None = None,
     error_cls: type[Exception] = WorktreeOpError,
 ) -> tuple[Literal["PASSED", "FAILED"], int | None, str, int]:
@@ -660,6 +666,7 @@ async def run_verification_checks(
         "task_id": task_id,
         "role": role,
         "on_event": on_event,
+        "on_step_output": on_step_output,
         "error_cls": error_cls,
     }
 

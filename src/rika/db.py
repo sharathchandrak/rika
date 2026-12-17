@@ -189,6 +189,7 @@ _SWARM_SCHEMA_STATEMENTS: tuple[str, ...] = (
         status TEXT NOT NULL CHECK (status IN ('RUNNING','PAUSING','PAUSED','COMPLETED','FAILED','CANCELLED','INTERRUPTED')),
         cycle_count INTEGER NOT NULL DEFAULT 0,
         no_progress_count INTEGER NOT NULL DEFAULT 0,
+        scope_grace_used INTEGER NOT NULL DEFAULT 0,
         total_tasks INTEGER NOT NULL DEFAULT 0,
         total_llm_turns INTEGER NOT NULL DEFAULT 0,
         started_at TEXT NOT NULL DEFAULT '',
@@ -222,6 +223,7 @@ _SWARM_SCHEMA_STATEMENTS: tuple[str, ...] = (
             'QUEUED','RUNNING','VERIFYING','FINISHED','REDO','INVALID','UNFINISHED','INTERRUPTED','CANCELLED'
         )),
         retry_count INTEGER NOT NULL DEFAULT 0,
+        remediated_after_attempt_no INTEGER NOT NULL DEFAULT 0,
         rate_limit_count INTEGER NOT NULL DEFAULT 0,
         last_feedback TEXT,
         last_diff_path TEXT,
@@ -250,6 +252,7 @@ _SWARM_SCHEMA_STATEMENTS: tuple[str, ...] = (
         tier1_checks_configured INTEGER NOT NULL DEFAULT 0,
         tier1_status TEXT CHECK (tier1_status IS NULL OR tier1_status IN ('PASSED','FAILED','NONE_CONFIGURED','SKIPPED')),
         tier1_summary TEXT,
+        tier1_failures_json TEXT,
         tier2_verdict TEXT CHECK (tier2_verdict IS NULL OR tier2_verdict IN ('FINISHED','REDO','INVALID','UNFINISHED','SKIPPED')),
         tier2_summary TEXT,
         verdict_json TEXT,
@@ -428,10 +431,15 @@ _SWARM_RUNS_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("orchestrator_effort", "TEXT NOT NULL DEFAULT ''"),
     ("promoted_at", "TEXT"),
     ("cleaned_at", "TEXT"),
+    ("scope_grace_used", "INTEGER NOT NULL DEFAULT 0"),
 )
 _SWARM_TASKS_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("handoff_md", "TEXT"),
     ("merged_base_commit", "TEXT"),
+    ("remediated_after_attempt_no", "INTEGER NOT NULL DEFAULT 0"),
+)
+_SWARM_TASK_ATTEMPTS_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("tier1_failures_json", "TEXT"),
 )
 
 _DOMAIN_MEMORY_KINDS: frozenset[str] = frozenset({"convention", "invariant"})
@@ -477,6 +485,7 @@ _SWARM_RUN_UPDATABLE_FIELDS: frozenset[str] = frozenset(
         "status",
         "cycle_count",
         "no_progress_count",
+        "scope_grace_used",
         "total_tasks",
         "total_llm_turns",
         "updated_at",
@@ -505,6 +514,7 @@ _SWARM_TASK_UPDATABLE_FIELDS: frozenset[str] = frozenset(
         "cross_cli_verified",
         "status",
         "retry_count",
+        "remediated_after_attempt_no",
         "rate_limit_count",
         "last_feedback",
         "last_diff_path",
@@ -592,6 +602,10 @@ def _ensure_schema_migrations(conn: sqlite3.Connection) -> bool:
             all_present = False
         if not _ensure_table_columns(conn, "swarm_tasks", _SWARM_TASKS_MIGRATIONS):
             all_present = False
+        if not _ensure_table_columns(
+            conn, "swarm_task_attempts", _SWARM_TASK_ATTEMPTS_MIGRATIONS
+        ):
+            all_present = False
         for statement in _MEMORY_SCHEMA_STATEMENTS:
             conn.execute(statement)
     else:
@@ -611,6 +625,18 @@ def _decode_json_str_list(raw: Any, default: list[str]) -> list[str]:
     return [str(item) for item in parsed]
 
 
+def _decode_swarm_run_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    data = _row_to_dict(row) if isinstance(row, sqlite3.Row) else dict(row)
+    data.setdefault("scope_grace_used", 0)
+    return data
+
+
+def _decode_swarm_attempt_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
+    data = _row_to_dict(row) if isinstance(row, sqlite3.Row) else dict(row)
+    data.setdefault("tier1_failures_json", None)
+    return data
+
+
 def _decode_swarm_task_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     data = _row_to_dict(row) if isinstance(row, sqlite3.Row) else dict(row)
     data["acceptance_criteria"] = _decode_json_str_list(
@@ -624,6 +650,7 @@ def _decode_swarm_task_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     )
     data.setdefault("handoff_md", None)
     data.setdefault("merged_base_commit", None)
+    data.setdefault("remediated_after_attempt_no", 0)
     return data
 
 
@@ -889,7 +916,7 @@ def _sql_get_latest_swarm_run(conn: sqlite3.Connection, room_id: str) -> dict[st
         "SELECT * FROM swarm_runs WHERE room_id = ? ORDER BY started_at DESC, rowid DESC LIMIT 1",
         (room_id,),
     ).fetchone()
-    return _row_to_dict(row) if row is not None else None
+    return _decode_swarm_run_row(row) if row is not None else None
 
 
 def _sql_get_swarm_run(
@@ -903,7 +930,7 @@ def _sql_get_swarm_run(
         "SELECT * FROM swarm_runs WHERE id = ? AND room_id = ?",
         (run_id, room_id),
     ).fetchone()
-    return _row_to_dict(row) if row is not None else None
+    return _decode_swarm_run_row(row) if row is not None else None
 
 
 def _sql_list_swarm_tasks(conn: sqlite3.Connection, run_id: str) -> list[dict[str, Any]]:
@@ -950,7 +977,7 @@ def _sql_list_swarm_task_attempts(
             "SELECT * FROM swarm_task_attempts WHERE run_id = ? AND task_id = ? ORDER BY attempt_no ASC, id ASC",
             (run_id, task_id),
         ).fetchall()
-    return [_row_to_dict(row) for row in rows]
+    return [_decode_swarm_attempt_row(row) for row in rows]
 
 
 def _sql_list_swarm_controls(
@@ -2656,7 +2683,10 @@ class Database(_ReadQueryMixin):
                     st_cur = conn.execute(
                         """
                         UPDATE swarm_tasks
-                        SET status = 'INTERRUPTED', updated_at = ?
+                        SET status = 'INTERRUPTED',
+                            verifier_agent = NULL,
+                            cross_cli_verified = NULL,
+                            updated_at = ?
                         WHERE run_id IN (SELECT id FROM swarm_runs WHERE room_id = ?)
                           AND status IN ('RUNNING', 'VERIFYING')
                         """,
@@ -2776,7 +2806,7 @@ class Database(_ReadQueryMixin):
                 (run_id, room_id),
             ).fetchone()
             assert row is not None
-            return _row_to_dict(row)
+            return _decode_swarm_run_row(row)
 
     def update_swarm_run(
         self,
@@ -2801,7 +2831,7 @@ class Database(_ReadQueryMixin):
                 ).fetchone()
                 if row is None:
                     raise KeyError(f"Swarm run not found: {run_id}")
-                return _row_to_dict(row)
+                return _decode_swarm_run_row(row)
 
             assignments: dict[str, Any] = dict(fields)
             if "review_plan" in assignments:
@@ -2824,7 +2854,33 @@ class Database(_ReadQueryMixin):
                 (run_id, room_id),
             ).fetchone()
             assert row is not None
-            return _row_to_dict(row)
+            return _decode_swarm_run_row(row)
+
+    @staticmethod
+    def _get_max_swarm_attempt_no(conn: sqlite3.Connection, task_id: int) -> int:
+        row = conn.execute(
+            "SELECT COALESCE(MAX(attempt_no), 0) AS max_att FROM swarm_task_attempts WHERE task_id = ?",
+            (task_id,),
+        ).fetchone()
+        return int(row["max_att"]) if row is not None else 0
+
+    @staticmethod
+    def _is_swarm_scope_widened(
+        existing_row: sqlite3.Row,
+        assignments: dict[str, Any],
+        old_status: str,
+        target_status: str,
+    ) -> bool:
+        editable = ("QUEUED", "REDO", "UNFINISHED", "INTERRUPTED")
+        if (
+            "allowed_paths_json" not in assignments
+            or old_status not in editable
+            or target_status not in editable
+        ):
+            return False
+        old_paths = frozenset(_decode_json_str_list(existing_row["allowed_paths_json"], ["*"]))
+        new_paths = frozenset(_decode_json_str_list(assignments["allowed_paths_json"], ["*"]))
+        return old_paths != new_paths
 
     def upsert_swarm_tasks(
         self,
@@ -2899,12 +2955,13 @@ class Database(_ReadQueryMixin):
                     raise ValueError(f"Unsupported task update key(s): {', '.join(unknown)}")
                 task_key = str(upd["task_key"] if "task_key" in upd else upd["key"])
                 existing = conn.execute(
-                    "SELECT id FROM swarm_tasks WHERE run_id = ? AND task_key = ?",
+                    "SELECT id, status, allowed_paths_json FROM swarm_tasks WHERE run_id = ? AND task_key = ?",
                     (run_id, task_key),
                 ).fetchone()
                 if existing is None:
                     raise KeyError(f"Task '{task_key}' not found in swarm run '{run_id}'")
                 task_id = int(existing["id"])
+                old_status = str(existing["status"])
 
                 assignments: dict[str, Any] = {}
                 if upd.get("status") is not None:
@@ -2924,6 +2981,29 @@ class Database(_ReadQueryMixin):
                     assignments["preferred_agent"] = upd["preferred_agent"]
                 if upd.get("notes") is not None:
                     assignments["last_feedback"] = (_redact_text(str(upd["notes"])) or "")[:max_fb]
+
+                target_status = str(assignments.get("status", old_status))
+                if self._is_swarm_scope_widened(existing, assignments, old_status, target_status):
+                    assignments["retry_count"] = 0
+                    assignments["remediated_after_attempt_no"] = self._get_max_swarm_attempt_no(
+                        conn, task_id
+                    )
+                    assignments["verifier_agent"] = None
+                    assignments["cross_cli_verified"] = None
+                elif target_status == "QUEUED":
+                    assignments["verifier_agent"] = None
+                    assignments["cross_cli_verified"] = None
+                    if old_status == "UNFINISHED":
+                        assignments["retry_count"] = 0
+                elif target_status == "CANCELLED" and old_status in (
+                    "QUEUED",
+                    "RUNNING",
+                    "VERIFYING",
+                    "INTERRUPTED",
+                ):
+                    assignments["verifier_agent"] = None
+                    assignments["cross_cli_verified"] = None
+
                 assignments["updated_at"] = now_str
 
                 cols = list(assignments.keys())
@@ -2958,6 +3038,7 @@ class Database(_ReadQueryMixin):
         *,
         lease_token: str,
         room_id: str = "default",
+        remediate: bool = False,
         **fields: Any,
     ) -> dict[str, Any]:
         """Update allowlisted columns on a `swarm_tasks` row under lease fencing."""
@@ -2988,6 +3069,38 @@ class Database(_ReadQueryMixin):
                 if row is None:
                     raise KeyError(f"Swarm task not found: {task_id}")
                 return _decode_swarm_task_row(row)
+
+            existing = conn.execute(
+                "SELECT id, status, allowed_paths_json FROM swarm_tasks WHERE id = ?",
+                (task_id,),
+            ).fetchone()
+            if existing is None:
+                raise KeyError(f"Swarm task not found: {task_id}")
+
+            old_status = str(existing["status"])
+            target_status = str(assignments.get("status", old_status))
+            widened = self._is_swarm_scope_widened(
+                existing, assignments, old_status, target_status
+            )
+            explicit_remediate = bool(
+                remediate
+                and target_status == "QUEUED"
+                and old_status
+                in ("REDO", "UNFINISHED", "INTERRUPTED", "INVALID", "CANCELLED")
+            )
+            if widened or explicit_remediate:
+                assignments["retry_count"] = 0
+                assignments["remediated_after_attempt_no"] = self._get_max_swarm_attempt_no(
+                    conn, task_id
+                )
+                assignments.setdefault("verifier_agent", None)
+                assignments.setdefault("cross_cli_verified", None)
+            elif target_status in ("QUEUED", "RUNNING", "INTERRUPTED") or (
+                target_status == "CANCELLED"
+                and old_status in ("QUEUED", "RUNNING", "VERIFYING", "INTERRUPTED")
+            ):
+                assignments.setdefault("verifier_agent", None)
+                assignments.setdefault("cross_cli_verified", None)
 
             assignments.setdefault("updated_at", _format_utc(_utc_now()))
             cols = list(assignments.keys())
@@ -3047,6 +3160,7 @@ class Database(_ReadQueryMixin):
         tier1_checks_configured: bool | None = None,
         tier1_status: str | None = None,
         tier1_summary: str | None = None,
+        tier1_failures_json: str | None = None,
         tier2_verdict: str | None = None,
         tier2_summary: str | None = None,
         verdict_json: str | None = None,
@@ -3067,6 +3181,8 @@ class Database(_ReadQueryMixin):
             assignments["tier1_status"] = tier1_status
         if tier1_summary is not None:
             assignments["tier1_summary"] = _redact_text(tier1_summary)
+        if tier1_failures_json is not None:
+            assignments["tier1_failures_json"] = _redact_text(tier1_failures_json)
         if tier2_verdict is not None:
             assignments["tier2_verdict"] = tier2_verdict
         if tier2_summary is not None:
@@ -3492,7 +3608,10 @@ class Database(_ReadQueryMixin):
                 conn.execute(
                     """
                     UPDATE swarm_tasks
-                    SET status = 'INTERRUPTED', updated_at = ?
+                    SET status = 'INTERRUPTED',
+                        verifier_agent = NULL,
+                        cross_cli_verified = NULL,
+                        updated_at = ?
                     WHERE run_id = ? AND status IN ('RUNNING', 'VERIFYING')
                     """,
                     (now_str, run_id),

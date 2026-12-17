@@ -2118,3 +2118,402 @@ def test_abort_teardown_sla_cancel_db_first_and_handoff_replay(
 
     asyncio.run(_run_abort_and_handoff())
 
+
+def test_step_a_step_b_scope_escalation_grace_cycle_and_live_verifier_agent_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rika import swarm as swarm_mod
+
+    repo = _init_swarm_repo(tmp_path, monkeypatch)
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_lex.py").write_text("assert False\n", encoding="utf-8")
+    _git(repo, "add", "tests/test_lex.py")
+    _git(repo, "commit", "-m", "add test_lex")
+
+    # Configure real failing pytest command emitting > 2500 chars before FAILED tests/test_lex.py::test_care
+    test_script = tmp_path / "run_check.py"
+    test_script.write_text(
+        "import sys\nprint('ok ' * 900)\nprint('FAILED tests/test_lex.py::test_care')\nsys.exit(1)\n",
+        encoding="utf-8",
+    )
+    _update_toml(
+        repo,
+        lambda c: (
+            setattr(c.bakeoff, "test_cmd", [sys.executable, str(test_script)]),
+            setattr(c.swarm, "max_retries_per_task", 2),
+            setattr(c.swarm, "no_progress_cycle_limit", 1),
+        ),
+    )
+
+    orch_cycle = 0
+    saw_grace_used: list[int] = []
+    seen_ver_statuses: list[tuple[str, str | None]] = []
+    scope_run_id = ""
+
+    class _ScopeAdapter:
+        def __init__(self, name: str) -> None:
+            self.agent_name = name
+
+        async def run_turn(
+            self,
+            prompt: str,
+            cwd: Path,
+            staging_dir: Path,
+            stream_log_path: Path,
+            mode: Literal["READ_ONLY", "WORKTREE_WRITE"],
+            session_id: Any = None,
+            timeout_sec: int = 300,
+            env: Any = None,
+            on_event: Any = None,
+            on_spawn: Any = None,
+            task_id: Any = None,
+            role: Any = None,
+        ) -> TurnResult:
+            nonlocal orch_cycle
+            staging_dir.mkdir(parents=True, exist_ok=True)
+            if role == "orchestrator":
+                orch_cycle += 1
+                if orch_cycle == 1:
+                    payload: dict[str, Any] = {
+                        "action": "PLAN",
+                        "summary": "Start",
+                        "tasks": [{"key": "t1", "title": "Lex", "allowed_paths": ["src/lex.py"]}],
+                    }
+                elif "SCOPE_ESCALATION paths=" in prompt:
+                    run_now = Database(repo / ".rika" / "state.sqlite").get_swarm_run(scope_run_id)
+                    assert run_now is not None
+                    saw_grace_used.append(int(run_now["scope_grace_used"]))
+                    payload = {
+                        "action": "CONTINUE",
+                        "summary": "Widen",
+                        "task_updates": [
+                            {
+                                "task_key": "t1",
+                                "status": "QUEUED",
+                                "allowed_paths": ["src/lex.py", "tests/test_lex.py"],
+                            }
+                        ],
+                    }
+                else:
+                    payload = {"action": "FINISH", "summary": "Done"}
+                art = staging_dir / f"o_{orch_cycle}.md"
+                art.write_text(f"```rika-swarm-plan\n{json.dumps(payload)}\n```", encoding="utf-8")
+                return TurnResult(
+                    status="OK",
+                    cli_session_id=None,
+                    artifact_path=str(art),
+                    exit_code=0,
+                    stderr_snippet="",
+                    cooldown_sec=None,
+                    duration_ms=5,
+                )
+            if role == "worker":
+                if orch_cycle == 1 and "Attempt Feedback" not in prompt:
+                    (cwd / "src" / "lex.py").write_text("X = 1\n", encoding="utf-8")
+                elif orch_cycle == 1:
+                    pass  # Attempt 2 empty diff -> immediate UNFINISHED [SCOPE_ESCALATION]
+                else:
+                    (cwd / "tests" / "test_lex.py").write_text("assert True\n", encoding="utf-8")
+                    test_script.write_text("print('PASS')\n", encoding="utf-8")
+                return TurnResult(
+                    status="OK",
+                    cli_session_id=None,
+                    artifact_path=None,
+                    exit_code=0,
+                    stderr_snippet="",
+                    cooldown_sec=None,
+                    duration_ms=5,
+                )
+            row = Database(repo / ".rika" / "state.sqlite").get_swarm_task(int(task_id))
+            assert row is not None
+            seen_ver_statuses.append((str(row["status"]), row.get("verifier_agent")))
+            art = staging_dir / f"v_{task_id}.md"
+            art.write_text('```rika-verdict\n{"verdict": "FINISHED", "summary": "Verified"}\n```', encoding="utf-8")
+            return TurnResult(
+                status="OK",
+                cli_session_id=None,
+                artifact_path=str(art),
+                exit_code=0,
+                stderr_snippet="",
+                cooldown_sec=None,
+                duration_ms=5,
+            )
+
+    async def _run() -> None:
+        nonlocal scope_run_id
+        monkeypatch.setattr(
+            swarm_mod.worktrees,
+            "prepare_ready_adapters",
+            lambda cfg, ready, **kw: {n: (_ScopeAdapter(n), n) for n in ready},
+        )
+        scope_run_id, _, _ = prepare_swarm_start(repo, goal="Escalate OOS test")
+        summary = await execute_swarm_coordinator(repo, scope_run_id)
+        assert summary.status == "COMPLETED" and summary.finished_tasks == 1
+        assert any(st == "VERIFYING" and va is not None for st, va in seen_ver_statuses)
+        assert saw_grace_used == [1]
+        final_run = Database(repo / ".rika" / "state.sqlite").get_swarm_run(summary.run_id)
+        assert final_run is not None and final_run["scope_grace_used"] == 0
+        # Diff-less Attempt 2 preserved Attempt 1's last_diff_path until Attempt 3 overwrote it
+        atts = Database(repo / ".rika" / "state.sqlite").list_swarm_task_attempts(summary.run_id)
+        assert len(atts) == 3
+        assert atts[0]["tier1_status"] == "FAILED" and atts[0]["tier1_failures_json"] is not None
+        assert atts[1]["outcome"] == "UNFINISHED" and atts[1]["diff_path"] is None
+        assert atts[2]["outcome"] == "OK"
+
+    asyncio.run(_run())
+
+
+def test_parse_tier1_failures_and_prepare_swarm_start_phase_and_error_guards(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rika.swarm import filter_oos_failures, parse_tier1_failures
+
+    repo = _init_swarm_repo(tmp_path, monkeypatch)
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_a.py").write_text("def test_1(): pass\n", encoding="utf-8")
+    (repo / "tests" / "test_b.py").write_text("def test_2(): pass\n", encoding="utf-8")
+    (repo / ".VENV").mkdir()
+    (repo / ".VENV" / "ignored.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "src" / "app.py").write_text("X = 1\n", encoding="utf-8")
+
+    wt_posix = str(repo).replace("\\", "/")
+    raw = (
+        "\x1b[31mFAILED tests\\test_a.py::test_1 - assert 1 == 2\x1b[0m\n"
+        f'  File "{wt_posix}/tests/test_a.py", line 1, in test_1\n'
+        f"ERROR collecting {wt_posix}/tests/test_b.py\n"
+        "tests/test_b.py:1:5: E999 syntax error\n"
+        "src/app.py:1: error: bad\n"
+        ".VENV/ignored.py:1: skip\n"
+        "tests/missing.py:1: skip\n"
+    )
+    pairs = parse_tier1_failures(raw, repo)
+    # line_error suppressed for test_a.py (has ::node) and test_b.py (has collect), kept for src/app.py
+    assert pairs == [
+        ("src/app.py", "line_error"),
+        ("tests/test_a.py", "test_1"),
+        ("tests/test_b.py", "collect"),
+    ]
+    assert filter_oos_failures(pairs, ["src"]) == [
+        ("tests/test_a.py", "test_1"),
+        ("tests/test_b.py", "collect"),
+    ]
+
+    # prepare_swarm_start rejects uncleaned PAUSED run (409) and room ERROR (400) BEFORE goal resolution
+    db = Database(repo / ".rika" / "state.sqlite")
+    tok = db.acquire_lease("swarm", os.getpid(), get_process_create_time(os.getpid()), ttl_sec=60)
+    db.create_swarm_run(
+        run_id="r_paused",
+        goal_md="g",
+        base_branch="main",
+        base_commit="c0",
+        integration_branch="rika/swarm/r_paused/integration",
+        integration_worktree=str(repo),
+        orchestrator_agent="agy",
+        verifier_agent="codex",
+        max_total_workers=1,
+        review_plan=False,
+        lease_token=tok,
+    )
+    db.update_swarm_run("r_paused", status="PAUSED", lease_token=tok)
+    db.release_lease(tok)
+    with pytest.raises(SwarmError) as exc_phase:
+        prepare_swarm_start(repo, goal=None, from_brief=False)  # missing goal should NOT mask 409!
+    assert exc_phase.value.status_code == 409
+
+    tok2 = db.acquire_lease("swarm", os.getpid(), get_process_create_time(os.getpid()), ttl_sec=60)
+    db.update_swarm_run("r_paused", cleaned_at="2026-12-17T00:00:00Z", lease_token=tok2)
+    db.release_lease(tok2)
+    with db.connect() as conn:
+        conn.execute("UPDATE rooms SET status = 'ERROR'")
+        conn.commit()
+    with pytest.raises(SwarmError) as exc_err:
+        prepare_swarm_start(repo, goal=None, from_brief=False)
+    assert exc_err.value.status_code == 400
+    assert "ERROR" in str(exc_err.value)
+
+
+def test_step_b_canonical_overlap_post_rebase_and_verifier_failover_reset(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rika import swarm as swarm_mod
+    from rika.blackboard import get_worktree_root
+    from rika.swarm_schemas import SwarmVerdictBlock
+
+    repo = _init_swarm_repo(tmp_path, monkeypatch)
+    (repo / "tests").mkdir()
+    (repo / "tests" / "test_lex.py").write_text("assert False\n", encoding="utf-8")
+    _git(repo, "add", "tests/test_lex.py")
+    _git(repo, "commit", "-m", "add test_lex")
+
+    test_script = tmp_path / "check_overlap.py"
+    test_script.write_text(
+        "import sys\nprint('FAILED tests/test_lex.py::test_care')\nsys.exit(1)\n",
+        encoding="utf-8",
+    )
+    _update_toml(
+        repo,
+        lambda c: (
+            setattr(c.bakeoff, "test_cmd", [sys.executable, str(test_script)]),
+            setattr(c.swarm, "max_retries_per_task", 5),
+            setattr(c.swarm, "no_progress_cycle_limit", 2),
+        ),
+    )
+
+    orch_cycle = 0
+    worker_calls = 0
+    ver_calls = 0
+    captured_diff_paths: list[str | None] = []
+
+    class _OverlapAndFailoverAdapter:
+        def __init__(self, name: str) -> None:
+            self.agent_name = name
+
+        async def run_turn(
+            self,
+            prompt: str,
+            cwd: Path,
+            staging_dir: Path,
+            stream_log_path: Path,
+            mode: Literal["READ_ONLY", "WORKTREE_WRITE"],
+            session_id: Any = None,
+            timeout_sec: int = 300,
+            env: Any = None,
+            on_event: Any = None,
+            on_spawn: Any = None,
+            task_id: Any = None,
+            role: Any = None,
+        ) -> TurnResult:
+            nonlocal orch_cycle, worker_calls, ver_calls
+            staging_dir.mkdir(parents=True, exist_ok=True)
+            if role == "orchestrator":
+                orch_cycle += 1
+                if orch_cycle == 1:
+                    payload = {
+                        "action": "PLAN",
+                        "summary": "Start",
+                        "tasks": [{"key": "t1", "title": "Lex", "allowed_paths": ["src/lex.py"]}],
+                    }
+                elif orch_cycle == 2:
+                    t_row = Database(repo / ".rika" / "state.sqlite").list_swarm_tasks(run_id)[0]
+                    captured_diff_paths.append(t_row.get("last_diff_path"))
+                    payload = {
+                        "action": "CONTINUE",
+                        "summary": "Widen",
+                        "task_updates": [
+                            {
+                                "task_key": "t1",
+                                "status": "QUEUED",
+                                "allowed_paths": ["src/lex.py", "tests/test_lex.py"],
+                            }
+                        ],
+                    }
+                else:
+                    payload = {"action": "FINISH", "summary": "Done"}
+                art = staging_dir / f"o_{orch_cycle}.md"
+                art.write_text(f"```rika-swarm-plan\n{json.dumps(payload)}\n```", encoding="utf-8")
+                return TurnResult(
+                    status="OK", cli_session_id=None, artifact_path=str(art),
+                    exit_code=0, stderr_snippet="", cooldown_sec=None, duration_ms=5,
+                )
+            if role == "worker":
+                worker_calls += 1
+                if worker_calls in (1, 2):
+                    # Both attempts edit src/lex.py and hit exact same OOS failure -> Attempt 2 triggers immediate UNFINISHED!
+                    (cwd / "src" / "lex.py").write_text(f"X = {worker_calls}\n", encoding="utf-8")
+                else:
+                    (cwd / "tests" / "test_lex.py").write_text("assert True\n", encoding="utf-8")
+                    test_script.write_text("print('PASS')\n", encoding="utf-8")
+                return TurnResult(
+                    status="OK", cli_session_id=None, artifact_path=None,
+                    exit_code=0, stderr_snippet="", cooldown_sec=None, duration_ms=5,
+                )
+            # First verifier fails (429 / ERROR) -> failover to next verifier -> must reset and overwrite verifier_agent
+            ver_calls += 1
+            if ver_calls == 1:
+                return TurnResult(
+                    status="ERROR", cli_session_id=None, artifact_path=None,
+                    exit_code=1, stderr_snippet="boom", cooldown_sec=None, duration_ms=5,
+                )
+            art = staging_dir / f"v_{task_id}.md"
+            art.write_text('```rika-verdict\n{"verdict": "FINISHED", "summary": "OK"}\n```', encoding="utf-8")
+            return TurnResult(
+                status="OK", cli_session_id=None, artifact_path=str(art),
+                exit_code=0, stderr_snippet="", cooldown_sec=None, duration_ms=5,
+            )
+
+    async def _run() -> None:
+        nonlocal run_id
+        monkeypatch.setattr(
+            swarm_mod.worktrees,
+            "prepare_ready_adapters",
+            lambda cfg, ready, **kw: {n: (_OverlapAndFailoverAdapter(n), n) for n in ready},
+        )
+        run_id, _, _ = prepare_swarm_start(repo, goal="Canonical overlap + verifier reset")
+        summary = await execute_swarm_coordinator(repo, run_id)
+        assert summary.status == "COMPLETED" and summary.finished_tasks == 1
+        # max_retries_per_task=5, yet Attempt 2 stopped immediately on canonical OOS overlap -> only 3 worker calls total!
+        assert worker_calls == 3
+        assert ver_calls == 2
+        assert captured_diff_paths and captured_diff_paths[0] is not None
+
+        # Verify [POST_REBASE_RETEST] forces tier1_failures_json="[]" and never emits [SCOPE_ESCALATION]
+        db = Database(repo / ".rika" / "state.sqlite")
+        cfg = load_config(repo / ".rika")
+        tok = db.acquire_lease("swarm", os.getpid(), get_process_create_time(os.getpid()), ttl_sec=60)
+        try:
+            wt_base = get_worktree_root(repo, cfg.bakeoff.worktree_root)
+            int_wt = wt_base / f"swarm_{run_id}" / "integration"
+            base_sha = _git(int_wt, "rev-parse", "HEAD").strip()
+            # Advance integration HEAD so _atomic_merge_under_lock enters Phase 1 drift rebase + retest
+            (int_wt / "src" / "drift.py").write_text("D = 1\n", encoding="utf-8")
+            _git(int_wt, "add", "src/drift.py")
+            _git(int_wt, "commit", "-m", "drift")
+            worker_wt = wt_base / f"swarm_{run_id}" / "t_post"
+            _git(repo, "worktree", "add", "-b", f"rika/swarm/{run_id}/t_post", str(worker_wt), base_sha)
+            (worker_wt / "src" / "app2.py").write_text("A = 1\n", encoding="utf-8")
+            _git(worker_wt, "add", "src/app2.py")
+            _git(worker_wt, "commit", "-m", "worker")
+            t_post = db.upsert_swarm_tasks(
+                run_id,
+                new_tasks=[{
+                    "task_key": "t_post", "title": "Post", "description": "",
+                    "acceptance_criteria": [], "allowed_paths": ["src/app2.py"],
+                    "depends_on": [], "preferred_agent": None, "priority": 100,
+                }],
+                updates=[],
+                lease_token=tok,
+            )[0]
+            tid_p = int(t_post["id"])
+            db.update_swarm_task(tid_p, status="VERIFYING", lease_token=tok)
+            att_p = db.create_swarm_attempt(tid_p, run_id, 1, "codex", start_commit=base_sha, worktree_path=str(worker_wt), lease_token=tok)
+            test_script.write_text(
+                "import sys\nprint('FAILED tests/test_lex.py::test_care')\nsys.exit(1)\n",
+                encoding="utf-8",
+            )
+            rt = swarm_mod._SwarmRuntime(
+                repo_root=repo, rika_dir=repo / ".rika", real_rika=Path(os.path.realpath(repo / ".rika")),
+                cfg=cfg, db=db, run_id=run_id, lease_token=tok, wake_event=asyncio.Event(), on_event=None,
+            )
+            merged = await rt._atomic_merge_under_lock(
+                task_id=tid_p, attempt_id=att_p, attempt_no=1, retry_count=0,
+                worker_wt=worker_wt, worker_branch=f"rika/swarm/{run_id}/t_post",
+                verifier_agent="agy", is_cross_cli=True,
+                verdict=SwarmVerdictBlock(verdict="FINISHED", summary="ok"),
+                last_seen_int_head=base_sha, tier1_status="PASSED", tier1_summary="ok",
+                diff_rel=".rika/artifacts/d.diff", slot_env={}, ver_log_path=tmp_path / "v.log",
+            )
+            assert merged is False
+            post_att = db.list_swarm_task_attempts(run_id, tid_p)[0]
+            assert post_att["tier1_failures_json"] == "[]"
+            post_task = db.get_swarm_task(tid_p)
+            assert post_task is not None
+            assert "[POST_REBASE_RETEST]" in (post_task["last_feedback"] or "")
+            assert "SCOPE_ESCALATION" not in (post_task["last_feedback"] or "")
+        finally:
+            db.release_lease(tok)
+
+    run_id = ""
+    asyncio.run(_run())
+
+
+
