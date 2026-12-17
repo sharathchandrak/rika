@@ -40,14 +40,24 @@ Delivered in Wave 5 (`62c5a7a`) and released as `v0.3.0`:
 
 ---
 
-## 5. Deferred Future Advancements
+## 5. Wave 8 (`v0.6.0`): Scoped Empirical Domain Memory, DAG Handoffs, Out-of-Scope Tier-1 Escalation & Chibi Mecha Workshop Bots *(Completed in `v0.6.0`)*
+- **Design Doc:** [2026-12-17-wave8-persistent-memory-and-chibi-bots-design.md](superpowers/specs/2026-12-17-wave8-persistent-memory-and-chibi-bots-design.md)
+- **Scope Delivered:**
+  - **Verification-Gated Scoped Empirical Domain Memory (`src/rika/memory.py`, `src/rika/db.py`, `src/rika/config.py`, `src/rika/compiler.py`, `src/rika/cli.py`):** Additive `domain_memories` SQLite table (`40` rows/room cap, `16` reserved `convention` slots), atomic `.rika/MEMORY.md` mirror, `[memory].enabled` & `memory_max_chars = 3500`, zero-extra-LLM Channel A (`convention` module-resolution fixes) and Channel B (`invariant` source <-> test coupling via `diff_tree_status_paths`) harvesting strictly on `final_tier1_status == "PASSED"` merges, `sanitize_untrusted_text()`, path-scoped `<rika_untrusted_data role="repo_memory">` prompt injection (Swarm, fresh discussion rounds, Bake-Off), `queries.read_memory_state()`, and lazy `rika memory list|clear` CLI commands while preserving canonical `decisions` -> `.rika/DECISIONS.md` (`rika lock`).
+  - **Deterministic DAG Handoffs & DB-First Bounded Teardown (`src/rika/swarm.py`, `src/rika/worktrees.py`, `src/rika/db.py`):** Additive `swarm_tasks.{handoff_md, merged_base_commit}` columns, `compile_task_handoff_md()` (`<= 1200` chars/upstream, `handoff_total_max_chars = 3000`) replayed as `<rika_untrusted_data role="task_handoff">`, cancellable Phase-1 `run_git_async()` + zero-`await` Phase-2 `finalize_swarm_task_merge()` critical section, transactional/pre-WAL lease guards + `.gitignore`/`.rika/` containment preflight, and DB-first bounded abort teardown (`fast_teardown`, `allow_cancelled`, `0.25s` worker/reap slices).
+  - **Out-of-Scope (OOS) Tier-1 Early Escalation (`src/rika/swarm.py`, `src/rika/prompts.py`, `src/rika/queries.py`):** Capture-time `on_step_output` pre-truncation `parse_tier1_failures()` + `filter_oos_failures()`, `swarm_task_attempts.tier1_failures_json`, security-first `WorkerDiffCommitResult` checks, Step-A/Step-B `[OUT_OF_SCOPE_TEST_HINT]` & `[SCOPE_ESCALATION]` immediate `UNFINISHED` matrix, centralized `verifier_agent`/`cross_cli_verified` remediation resets (`remediated_after_attempt_no`), `scope_grace_used` single-cycle grace, and `check_swarm_phase_compatibility()` (`sqlite_master` `rounds` guard).
+  - **Chibi Mecha Workshop Bots & Live-Test Telemetry/UI Polish (`src/rika/static/*`, `src/rika/adapters/{base.py,agy.py}`, `src/rika/blackboard.py`, `src/rika/ui_server.py`):** In-place reconciled `buildChibiBotSvg()` SVGs (`viewBox="0 0 180 140"`, `0` `<defs>` IDs, strict CSP), live `verifier_agent` attribution lifecycle, `agy` 6-tuple `on_stdout_stream_events` + `StreamEvent.delta` + line-buffered `StreamingSecretRedactor`, SSE `stdout` delta coalescing, unified `resolveActiveStagePhase()`, external-lease `evaluateSwarmButton()` lockouts, consistent `queries._read_consistent_ui_bundle()` SSE polling, `"Attention"` filter + `buildSwarmRedoArc` counts, and hardened `_SWARM_VERIFIER_PROTOCOL`.
+
+---
+
+## 6. Deferred Future Advancements
 - **Optional `rika[ui]` Extra / Split UI Wheel:** Separate Starlette/Uvicorn UI dependencies into an optional `rika[ui]` extra (or companion wheel) if UI dependencies ever grow beyond the current thin local server footprint.
 - **Optional BYOK Vendor Python SDK Adapters:** Add optional API-key (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`) adapters behind `BaseAdapter` for headless CI/automation without replacing Rika's core unmodified official CLI subprocess engine (preserving flat-rate subscription compatibility and ToS boundaries).
 - **Long-Term Rust Core Rewrite Evaluation:** Re-evaluate porting the CLI/state/daemon core to Rust only after Track A and Track B UX/orchestration settle (cloud LLM inference dominates 99%+ of runtime today, so Python ergonomics take priority while the protocol evolves).
 
 ---
 
-## 6. Maintenance & Verification Backlog
+## 7. Maintenance & Verification Backlog
 - **Resolved in `475d8c2` (`v0.2.0`):**
   - Reordered `run_bakeoff` to check `phase` before `rooms.status == "ERROR"` and removed duplicate `_validate_agent_name` ([src/rika/bakeoff.py](../src/rika/bakeoff.py)).
   - Materialized a filtered read-only `.rika/` subset (`BRIEF.md`, `DECISIONS.md`, filtered `MANIFEST.md`, redacted `< N` artifacts; excluding Round `>= N`, `state.sqlite*`, `config.toml`, `deltas/`, `archive/`) inside `_IsolatedRetryWorkspace` ([src/rika/orchestrator.py](../src/rika/orchestrator.py)).

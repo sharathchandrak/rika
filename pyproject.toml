@@ -1,6 +1,6 @@
 [project]
 name = "rika"
-version = "0.5.0"
+version = "0.6.0"
 description = "Deterministic multi-agent orchestration room for frontier coding CLIs"
 readme = "README.md"
 license = "MIT"
