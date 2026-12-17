@@ -2061,6 +2061,15 @@ function collectByClass(root, cls) {
   return out;
 }
 
+function collectByTag(root, tag) {
+  const out = [];
+  if (root.tagName === tag.toUpperCase()) out.push(root);
+  for (const ch of root.childNodes || []) {
+    out.push(...collectByTag(ch, tag));
+  }
+  return out;
+}
+
 function findFirstByClass(root, cls) {
   return collectByClass(root, cls)[0] || null;
 }
@@ -2577,6 +2586,15 @@ function collectByClass(root, cls) {
   return out;
 }
 
+function collectByTag(root, tag) {
+  const out = [];
+  if (root.tagName === tag.toUpperCase()) out.push(root);
+  for (const ch of root.childNodes || []) {
+    out.push(...collectByTag(ch, tag));
+  }
+  return out;
+}
+
 function assertFeedback(expectedText, expectedClass) {
   const banner = elements["action-feedback"];
   assert.strictEqual(banner.textContent, expectedText);
@@ -2799,32 +2817,43 @@ def test_wave61_stage_phase_banner_and_motion_css_contracts() -> None:
         "Found display: declaration after .hidden rule in styles.css"
     )
 
+    assert ".mecha-orb-svg" not in css and ".orb-" not in css, (
+        "Legacy .mecha-orb-svg / .orb-* selectors must be pruned from styles.css"
+    )
+    assert 'id="swarm-filter-redo"' in html
+    assert "Attention (0)" in html
+
     for selector in (
         ".stage-phase-banner",
         ".conduit-packet",
-        ".orb-scan-ring",
-        ".orb-churn-arcs",
-        ".orb-critique-reticle",
-        ".orb-loop-radar",
-        ".orb-forge-aura",
-        ".orb-verify-ring",
-        ".orb-fume-1",
-        ".orb-fume-2",
-        ".orb-fume-3",
-        ".orb-smoke-1",
-        ".orb-smoke-2",
-        ".orb-smoke-3",
-        ".orb-spark",
+        ".chibi-bot-svg",
+        ".chibi-role-council",
+        ".chibi-role-orchestrator",
+        ".chibi-role-worker",
+        ".chibi-role-verifier",
+        ".chibi-fault-visor",
+        ".chibi-think-ring",
+        ".chibi-verify-ring",
+        ".chibi-fume-1",
+        ".chibi-fume-2",
+        ".chibi-fume-3",
+        ".chibi-smoke-1",
+        ".chibi-smoke-2",
+        ".chibi-smoke-3",
+        ".chibi-spark",
+        '[data-bot-active="true"]',
+        '[data-bot-state="fault"]',
+        ".card-fault-active",
     ):
         assert selector in leading_css, f"Missing {selector} before .hidden in styles.css"
 
     for cls, expected_delay in (
-        (".orb-fume-1", "0s"),
-        (".orb-fume-2", "0.9s"),
-        (".orb-fume-3", "1.8s"),
-        (".orb-smoke-1", "0s"),
-        (".orb-smoke-2", "1.0s"),
-        (".orb-smoke-3", "2.0s"),
+        (".chibi-fume-1", "0s"),
+        (".chibi-fume-2", "0.9s"),
+        (".chibi-fume-3", "1.8s"),
+        (".chibi-smoke-1", "0s"),
+        (".chibi-smoke-2", "1.0s"),
+        (".chibi-smoke-3", "2.0s"),
     ):
         pattern = re.escape(cls) + r"\s*\{[^}]*--rika-delay\s*:\s*" + re.escape(expected_delay) + r"\s*;"
         assert re.search(pattern, leading_css), (
@@ -2889,12 +2918,13 @@ def test_wave61_stage_phase_banner_and_motion_css_contracts() -> None:
             f"Animation faster than 2 Hz ({duration_sec}s < 0.5s): {anim_match.group(0)}"
         )
 
-    # Child churn paths must NOT declare opacity: 0.
+    # Smoke and sparks must be strictly gated on .card-fault-active inside animations,
+    # and never unconditionally visible on .chibi-smoke / .chibi-spark.
     for rule_match in re.finditer(r"([^{}]+)\{([^}]*)\}", leading_css):
         selectors, decls = rule_match.group(1), rule_match.group(2)
-        if ".orb-churn-cyan" in selectors or ".orb-churn-violet" in selectors:
-            assert not re.search(r"\bopacity\s*:\s*0(?:\.0+)?\b", decls), (
-                f"Forbidden opacity: 0 on churn child selector {selectors.strip()}"
+        if selectors.strip() in (".chibi-smoke", ".chibi-spark", ".chibi-layer-fault"):
+            assert re.search(r"\bopacity\s*:\s*0(?:\.0+)?\b", decls), (
+                f"Expected opacity: 0 base rule on {selectors.strip()}"
             )
 
 
@@ -3102,6 +3132,15 @@ function collectByClass(root, cls) {
   return out;
 }
 
+function collectByTag(root, tag) {
+  const out = [];
+  if (root.tagName === tag.toUpperCase()) out.push(root);
+  for (const ch of root.childNodes || []) {
+    out.push(...collectByTag(ch, tag));
+  }
+  return out;
+}
+
 function findFirstByClass(root, cls) {
   return collectByClass(root, cls)[0] || null;
 }
@@ -3148,37 +3187,42 @@ function assertPhaseClassesAndBanner(phase) {
   const stageCards = collectByClass(elements["cyber-dojo-stage"], "cyber-card");
   assert.strictEqual(stageCards.length, 2);
   for (const card of stageCards) {
-    const svg = findFirstByClass(card, "mecha-orb-svg");
-    assert.ok(svg, "Missing .mecha-orb-svg");
-    assert.strictEqual(svg.getAttribute("viewBox"), "0 0 120 120");
-    const outerRing = findFirstByClass(svg, "orb-outer-ring");
-    assert.ok(outerRing);
-    assert.strictEqual(outerRing.getAttribute("cy"), "64");
-    assert.strictEqual(outerRing.getAttribute("r"), "42");
+    assert.strictEqual(card.getAttribute("data-bot-role"), "council");
+    assert.strictEqual(card.getAttribute("data-bot-state"), "idle");
+    assert.strictEqual(card.getAttribute("data-bot-active"), "false");
+    assert.ok(["agy", "codex"].includes(card.getAttribute("data-adapter")));
 
-    const churnGroup = findFirstByClass(svg, "orb-churn-arcs");
-    assert.ok(churnGroup && churnGroup.classList.contains("rika-anim"));
-    assert.ok(findFirstByClass(churnGroup, "orb-churn-cyan"), "Missing .orb-churn-cyan child");
-    assert.ok(findFirstByClass(churnGroup, "orb-churn-violet"), "Missing .orb-churn-violet child");
+    const svg = findFirstByClass(card, "chibi-bot-svg");
+    assert.ok(svg, "Missing .chibi-bot-svg");
+    assert.strictEqual(svg.getAttribute("viewBox"), "0 0 180 140");
+    assert.strictEqual(collectByTag(svg, "defs").length, 0, "Chibi SVG must have 0 <defs> tags");
+    assert.strictEqual(svg.getAttribute("data-bot-role"), "council");
 
     for (const animCls of [
-      "orb-scan-ring",
-      "orb-churn-arcs",
-      "orb-critique-reticle",
-      "orb-loop-radar",
-      "orb-forge-aura",
-      "orb-verify-ring",
-      "orb-fume-1",
-      "orb-fume-2",
-      "orb-fume-3",
-      "orb-smoke-1",
-      "orb-smoke-2",
-      "orb-smoke-3",
-      "orb-spark",
+      "chibi-body-group",
+      "chibi-core",
+      "chibi-think-ring",
+      "chibi-verify-ring",
+      "chibi-fume-1",
+      "chibi-fume-2",
+      "chibi-fume-3",
+      "chibi-smoke-1",
+      "chibi-smoke-2",
+      "chibi-smoke-3",
+      "chibi-spark",
     ]) {
       const node = findFirstByClass(svg, animCls);
       assert.ok(node, "Missing SVG node ." + animCls);
       assert.strictEqual(node.classList.contains("rika-anim"), true, "." + animCls + " must carry rika-anim");
+    }
+    for (const roleCls of [
+      "chibi-role-council",
+      "chibi-role-orchestrator",
+      "chibi-role-worker",
+      "chibi-role-verifier",
+      "chibi-fault-visor",
+    ]) {
+      assert.ok(findFirstByClass(svg, roleCls), "Missing SVG role/state layer ." + roleCls);
     }
   }
 
@@ -3236,6 +3280,8 @@ function assertPhaseClassesAndBanner(phase) {
   assert.strictEqual(agyCard.classList.contains("state-coding"), true);
   assert.strictEqual(agyCard.classList.contains("card-active"), true);
   assert.strictEqual(agyCard.classList.contains("card-fault-active"), false);
+  assert.strictEqual(agyCard.getAttribute("data-bot-state"), "coding");
+  assert.strictEqual(agyCard.getAttribute("data-bot-active"), "true");
 
   // Settled done in BAKEOFF -> state-done, NOT card-active, NOT card-fault-active
   const settledDone = JSON.parse(JSON.stringify(runningBakeoff));
@@ -3247,6 +3293,8 @@ function assertPhaseClassesAndBanner(phase) {
   assert.strictEqual(agyCard.classList.contains("state-done"), true);
   assert.strictEqual(agyCard.classList.contains("card-active"), false);
   assert.strictEqual(agyCard.classList.contains("card-fault-active"), false);
+  assert.strictEqual(agyCard.getAttribute("data-bot-state"), "done");
+  assert.strictEqual(agyCard.getAttribute("data-bot-active"), "false");
 
   // Retrying -> state-retrying, card-active, card-fault-active
   latestEventSource.emit("snapshot", { data: JSON.stringify(runningBakeoff) });
@@ -3265,6 +3313,8 @@ function assertPhaseClassesAndBanner(phase) {
   assert.strictEqual(agyCard.classList.contains("state-retrying"), true);
   assert.strictEqual(agyCard.classList.contains("card-active"), true);
   assert.strictEqual(agyCard.classList.contains("card-fault-active"), true);
+  assert.strictEqual(agyCard.getAttribute("data-bot-state"), "fault");
+  assert.strictEqual(agyCard.getAttribute("data-bot-active"), "true");
 
   // Active error while room.status === "RUNNING" -> state-error, card-fault-active, NOT card-active
   const activeError = JSON.parse(JSON.stringify(currentState));
@@ -3278,6 +3328,8 @@ function assertPhaseClassesAndBanner(phase) {
   assert.strictEqual(agyCard.classList.contains("state-error"), true);
   assert.strictEqual(agyCard.classList.contains("card-fault-active"), true);
   assert.strictEqual(agyCard.classList.contains("card-active"), false);
+  assert.strictEqual(agyCard.getAttribute("data-bot-state"), "fault");
+  assert.strictEqual(agyCard.getAttribute("data-bot-active"), "false");
 
   // Settled error (is_running: false, room.status === "IDLE") -> state-error, NOT card-fault-active, NOT card-active
   const settledError = JSON.parse(JSON.stringify(activeError));
@@ -3287,6 +3339,8 @@ function assertPhaseClassesAndBanner(phase) {
   assert.strictEqual(agyCard.classList.contains("state-error"), true);
   assert.strictEqual(agyCard.classList.contains("card-fault-active"), false);
   assert.strictEqual(agyCard.classList.contains("card-active"), false);
+  assert.strictEqual(agyCard.getAttribute("data-bot-state"), "fault");
+  assert.strictEqual(agyCard.getAttribute("data-bot-active"), "false");
 
   // Cooldown -> state-cooldown, card-fault-active, NOT card-active
   const cooldownSnap = JSON.parse(JSON.stringify(currentState));
@@ -3299,6 +3353,8 @@ function assertPhaseClassesAndBanner(phase) {
   assert.strictEqual(agyCard.classList.contains("state-cooldown"), true);
   assert.strictEqual(agyCard.classList.contains("card-fault-active"), true);
   assert.strictEqual(agyCard.classList.contains("card-active"), false);
+  assert.strictEqual(agyCard.getAttribute("data-bot-state"), "fault");
+  assert.strictEqual(agyCard.getAttribute("data-bot-active"), "false");
 
   console.log("PASS");
 })().catch((err) => {
@@ -3615,6 +3671,7 @@ let currentSwarmState = {
 };
 
 const fetchCalls = [];
+let return409ForCancel = false;
 const fetch = (url, opts = {}) => {
   const method = (opts && opts.method) || "GET";
   const body = opts && opts.body ? JSON.parse(opts.body) : null;
@@ -3670,6 +3727,13 @@ const fetch = (url, opts = {}) => {
     });
   }
   if (url === "/api/swarm/cancel") {
+    if (return409ForCancel) {
+      return Promise.resolve({
+        ok: false,
+        status: 409,
+        json: async () => ({ error: "Swarm run already finished" }),
+      });
+    }
     return Promise.resolve({
       ok: true,
       status: 200,
@@ -3755,6 +3819,15 @@ function collectByClass(root, cls) {
   if (root.classList && root.classList.contains(cls)) out.push(root);
   for (const ch of root.childNodes || []) {
     out.push(...collectByClass(ch, cls));
+  }
+  return out;
+}
+
+function collectByTag(root, tag) {
+  const out = [];
+  if (root.tagName === tag.toUpperCase()) out.push(root);
+  for (const ch of root.childNodes || []) {
+    out.push(...collectByTag(ch, tag));
   }
   return out;
 }
@@ -3935,7 +4008,8 @@ function assertCleanFeedback(expectedSubstring, expectedClass) {
   elements["stage-mode-toggle-btn"].dispatchEvent("click");
   assert.strictEqual(elements["swarm-cockpit"].classList.contains("hidden"), false);
 
-  // 4) Active room lease disables button[data-action] while keeping button[data-swarm-action] enabled!
+  // 4) Active room lease: live swarm keeps pause/pause-now/cancel/inject enabled,
+  //    while external lease (run.status !== "RUNNING" && !== "PAUSING") locks mutating controls (diff stays enabled!).
   const leasedState = JSON.parse(JSON.stringify(currentState));
   leasedState.lease_active = true;
   latestEventSource.emit("snapshot", { data: JSON.stringify(leasedState) });
@@ -3945,8 +4019,43 @@ function assertCleanFeedback(expectedSubstring, expectedClass) {
     assert.strictEqual(actionButtons[a].title, "Domain lease active");
   }
   for (const btnId of ["swarm-pause-btn", "swarm-pause-now-btn", "swarm-cancel-btn", "swarm-inject-open-btn"]) {
-    assert.strictEqual(elements[btnId].disabled, false, btnId + " must NOT lock on active lease");
+    assert.strictEqual(elements[btnId].disabled, false, btnId + " must NOT lock during live RUNNING swarm");
   }
+
+  const externalLeaseSwarm = JSON.parse(JSON.stringify(currentSwarmState));
+  externalLeaseSwarm.run.status = "PAUSED";
+  latestEventSource.emit("swarm", { data: JSON.stringify(externalLeaseSwarm) });
+  for (const btnId of [
+    "swarm-start-btn",
+    "swarm-config-btn",
+    "swarm-pause-btn",
+    "swarm-pause-now-btn",
+    "swarm-resume-btn",
+    "swarm-cancel-btn",
+    "swarm-inject-open-btn",
+    "swarm-promote-btn",
+    "swarm-clean-btn",
+  ]) {
+    assert.strictEqual(elements[btnId].disabled, true, btnId + " must lock under external lease");
+  }
+  const extT4Btns = collectByTag(
+    elements["swarm-tasks-list"].children.find((r) => r.dataset.taskId === "4"),
+    "button"
+  );
+  assert.strictEqual(extT4Btns.find((b) => b.dataset.swarmAction === "diff").disabled, false, "diff must stay enabled under external lease");
+
+  // ERROR room.status locks swarm-start-btn when not leased
+  const errSnap = JSON.parse(JSON.stringify(currentState));
+  errSnap.room.status = "ERROR";
+  const idleSwarmForErr = JSON.parse(JSON.stringify(currentSwarmState));
+  idleSwarmForErr.run.status = "COMPLETED";
+  latestEventSource.emit("swarm", { data: JSON.stringify(idleSwarmForErr) });
+  latestEventSource.emit("snapshot", { data: JSON.stringify(errSnap) });
+  assert.strictEqual(elements["swarm-start-btn"].disabled, true, "swarm-start-btn must lock when room.status === ERROR");
+
+  // Restore runningSwarm + leasedState for task row action checks
+  latestEventSource.emit("swarm", { data: JSON.stringify(currentSwarmState) });
+  latestEventSource.emit("snapshot", { data: JSON.stringify(leasedState) });
 
   const taskRows = elements["swarm-tasks-list"].children;
   assert.strictEqual(taskRows.length, 4);
@@ -4247,6 +4356,110 @@ function assertCleanFeedback(expectedSubstring, expectedClass) {
   assert.strictEqual(emptyOrchChildren[0].disabled, true);
   assert.strictEqual(elements["swarm-orchestrator-select"].value, "");
   assert.strictEqual(elements["swarm-verifier-select"].value, "");
+
+  // 10) Wave 8 Chibi SVGs, .swarm-node-verifier host+ticker+badges, and in-place _topoRefs identity
+  currentSwarmState.run.status = "RUNNING";
+  latestEventSource.emit("snapshot", { data: JSON.stringify(currentState) });
+  latestEventSource.emit("swarm", { data: JSON.stringify(currentSwarmState) });
+  const allSvgs = collectByTag(elements["cyber-dojo-stage"], "svg").concat(
+    collectByTag(elements["swarm-topology"], "svg")
+  );
+  let chibiSvgCount = 0;
+  for (const svgEl of allSvgs) {
+    if (svgEl.classList && svgEl.classList.contains("chibi-bot-svg")) {
+      chibiSvgCount += 1;
+      assert.strictEqual(svgEl.getAttribute("viewBox"), "0 0 180 140");
+      assert.strictEqual(collectByTag(svgEl, "defs").length, 0);
+    }
+  }
+  assert.strictEqual(chibiSvgCount >= 5, true, "Expected Chibi SVGs across council + orch + worker + verifier");
+
+  const verNode = collectByClass(elements["swarm-topology"], "swarm-node-verifier")[0];
+  assert.ok(verNode && collectByClass(verNode, "chibi-bot-svg").length === 1);
+  assert.ok(collectByClass(verNode, "swarm-activity-ticker").length === 1);
+  assert.strictEqual(verNode.getAttribute("data-bot-role"), "verifier");
+
+  const initialWorkerSvg = collectByClass(elements["swarm-topology"], "swarm-worker-card").map(
+    (c) => collectByClass(c, "chibi-bot-svg")[0]
+  )[0];
+  currentSwarmState.tasks[0].status = "VERIFYING";
+  currentSwarmState.tasks[0].verifier_agent = "claude";
+  currentSwarmState.run.cycle_count += 1;
+  latestEventSource.emit("swarm", { data: JSON.stringify(currentSwarmState) });
+  const afterWorkerCard = collectByClass(elements["swarm-topology"], "swarm-worker-card")[0];
+  const afterWorkerSvg = collectByClass(afterWorkerCard, "chibi-bot-svg")[0];
+  assert.strictEqual(afterWorkerSvg, initialWorkerSvg, "SVG DOM must reconcile in place");
+  assert.strictEqual(afterWorkerCard.getAttribute("data-bot-role"), "verifier");
+  assert.strictEqual(afterWorkerCard.getAttribute("data-bot-state"), "verifying");
+  assert.ok(verNode.textContent.includes("claude"), "Verifier precedence chain must reflect primaryTask.verifier_agent");
+  assert.strictEqual(verNode.getAttribute("data-bot-state"), "verifying");
+
+  // Verifier live telemetry precedence & ownership checks
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "claude",
+      role: "verifier",
+      task_id: 1,
+      kind: "status",
+      text: "Running peer check",
+      timestamp: "2026-12-16T00:01:00Z",
+      activity: "retrying",
+      detail: "Retrying verifier turn",
+      replay: false,
+    }),
+  });
+  assert.strictEqual(verNode.getAttribute("data-bot-state"), "fault");
+  assert.ok(verNode.textContent.includes("Retrying verifier turn"));
+
+  // Mismatched agent on task 1 verifier is rejected unconditionally
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "codex",
+      role: "verifier",
+      task_id: 1,
+      kind: "status",
+      text: "Wrong agent",
+      timestamp: "2026-12-16T00:01:01Z",
+      activity: "validating",
+      detail: "Should be ignored",
+      replay: false,
+    }),
+  });
+  assert.ok(!verNode.textContent.includes("Should be ignored"));
+
+  // 11) Wave 8 delta stream coalescing, 512-char wrap, clear-stream reset
+  const feedEl = elements["sse-stream-feed"];
+  const beforeLen = feedEl.children.length;
+  latestEventSource.emit("stream", { data: JSON.stringify({ agent_name: "agy", kind: "stdout", text: "hel", delta: true, timestamp: "12:00:00Z", replay: false }) });
+  latestEventSource.emit("stream", { data: JSON.stringify({ agent_name: "agy", kind: "stdout", text: "lo\\n", delta: true, timestamp: "12:00:01Z", replay: false }) });
+  assert.strictEqual(feedEl.children.length, beforeLen + 1);
+  assert.ok(feedEl.children[feedEl.children.length - 1].textContent.includes("hello"));
+  latestEventSource.emit("stream", { data: JSON.stringify({ agent_name: "agy", kind: "stdout", text: "x".repeat(600), delta: true, timestamp: "12:00:02Z", replay: false }) });
+  assert.strictEqual(feedEl.children.length >= beforeLen + 3, true);
+  elements["clear-stream-btn"].dispatchEvent("click");
+  assert.strictEqual(feedEl.children.length, 0);
+  latestEventSource.emit("stream", { data: JSON.stringify({ agent_name: "agy", kind: "stdout", text: "fresh", delta: true, timestamp: "12:00:03Z", replay: false }) });
+  assert.strictEqual(feedEl.children.length, 1);
+
+  // 12) Wave 8 resolveActiveStagePhase, "Attention" label & arc, and 409 dual-refresh
+  const runningCritSnap = JSON.parse(JSON.stringify(currentState));
+  runningCritSnap.room.phase = "COUNCIL";
+  runningCritSnap.rounds.push({ round_no: 2, mode: "CRITIQUE", status: "RUNNING" });
+  latestEventSource.emit("swarm", { data: JSON.stringify({ run: null, tasks: currentSwarmState.tasks, controls: currentSwarmState.controls, attempts: currentSwarmState.attempts, board_md: currentSwarmState.board_md }) });
+  latestEventSource.emit("snapshot", { data: JSON.stringify(runningCritSnap) });
+  assert.ok(elements["stage-phase-banner"].textContent.includes("CRITIQUE"));
+  assert.ok(elements["swarm-filter-redo"].textContent.startsWith("Attention"));
+  latestEventSource.emit("swarm", { data: JSON.stringify(currentSwarmState) });
+  const redoLbl = collectByClass(elements["swarm-topology"], "swarm-redo-label")[0];
+  assert.ok(redoLbl.textContent.includes("RE-DO / ATTENTION") && redoLbl.textContent.includes("stalled:"));
+
+  fetchCalls.length = 0;
+  return409ForCancel = true;
+  elements["swarm-cancel-btn"].dispatchEvent("click");
+  await new Promise((r) => setTimeout(r, 15));
+  return409ForCancel = false;
+  assert.ok(fetchCalls.some((c) => c.url === "/api/state" && c.method === "GET"), "409 must trigger fetchState()");
+  assert.ok(fetchCalls.some((c) => c.url === "/api/swarm" && c.method === "GET"), "409 must trigger fetchSwarmState()");
 
   console.log("PASS");
 })().catch((err) => {
