@@ -424,3 +424,23 @@ def test_init_blackboard_containment_preflight_and_gitignore_symlink(tmp_path: P
     (rika_dir / "state.sqlite-wal").unlink()
 
 
+def test_streaming_secret_redactor_boundaries_and_unclosed_pem() -> None:
+    from rika.blackboard import StreamingSecretRedactor
+
+    r = StreamingSecretRedactor()
+    assert r.feed("token=sk-") == ""
+    out2 = r.feed("1234567890abcdef\nOPENAI_KEY=\"supersecretvalue\n")
+    assert "sk-1234567890abcdef" not in out2
+    assert "OPENAI_KEY=[REDACTED]" in out2
+    assert "supersecretvalue" not in out2
+
+    big = r.feed(("x" * 65_540) + "-----BEGIN RSA PRIV")
+    assert "... [truncated]" in big or len(big) > 0
+    rest = r.feed("ATE KEY-----\nSECRET_KEY_BODY_MATERIAL\n")
+    assert "SECRET_KEY_BODY_MATERIAL" not in rest
+    flushed = r.flush()
+    assert "SECRET_KEY_BODY_MATERIAL" not in flushed
+    assert "PRIVATE KEY" not in flushed
+
+
+

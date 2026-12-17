@@ -36,10 +36,15 @@ _ENV_SECRET_RE = re.compile(
     r"(?m)^([ \t]*(?:export[ \t]+)?[A-Z0-9_]*_(?:KEY|TOKEN|SECRET|PASSWORD)[ \t]*=[ \t]*)"
     r"(?!\[REDACTED\])(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s#\r\n]+)"
 )
+_UNCLOSED_ENV_QUOTE_RE = re.compile(
+    r"(?m)^([ \t]*(?:export[ \t]+)?[A-Z0-9_]*_(?:KEY|TOKEN|SECRET|PASSWORD)[ \t]*=[ \t]*)"
+    r"(?!(?:[\"'])?\[REDACTED\])(?:\"[^\"\r\n]*|'[^'\r\n]*)(?=\r?$)"
+)
 _TOKEN_PREFIX_RE = re.compile(
     r"(?<![A-Za-z0-9_])(?:sk-[A-Za-z0-9_-]{4,}|gh[pousr]_[A-Za-z0-9_]{4,}"
     r"|github_pat_[A-Za-z0-9_]{4,}|AKIA[0-9A-Z]{8,})(?![A-Za-z0-9_])"
 )
+_PEM_OPENER_TAIL_RE = re.compile(r"[A-Z0-9 ]*-{0,4}")
 
 
 def _redact_pem_private_keys(text: str) -> str:
@@ -69,6 +74,148 @@ def redact_secrets(text: str) -> str:
     redacted = _ENV_SECRET_RE.sub(r"\1[REDACTED]", redacted)
     redacted = _TOKEN_PREFIX_RE.sub("[REDACTED]", redacted)
     return redacted
+
+
+def _redact_non_pem_segment(text: str) -> str:
+    """Mask unclosed-quote `.env` assignments before applying `redact_secrets`."""
+    if not text:
+        return text
+    masked = _UNCLOSED_ENV_QUOTE_RE.sub(r"\1[REDACTED]", text)
+    return redact_secrets(masked)
+
+
+def _find_split_pem_opener_index(buf: str, tail_keep: int) -> int | None:
+    """Return index of a split `-----BEGIN ...` opener prefix within the trailing `tail_keep` chars."""
+    n = len(buf)
+    start = max(0, n - tail_keep)
+    tail = buf[start:]
+    dash5 = tail.rfind("-----")
+    if dash5 != -1:
+        cand = tail[dash5:]
+        if (len(cand) <= 11 and "-----BEGIN ".startswith(cand)) or (
+            len(cand) > 11
+            and cand.startswith("-----BEGIN ")
+            and _PEM_OPENER_TAIL_RE.fullmatch(cand[11:]) is not None
+        ):
+            return start + dash5
+    trailing_dashes = len(tail) - len(tail.rstrip("-"))
+    if 1 <= trailing_dashes <= 4:
+        return n - trailing_dashes
+    return None
+
+
+class StreamingSecretRedactor:
+    """Line-buffered streaming secret and PEM private-key redactor."""
+
+    _MAX_LINE_BUF = 65_536
+    _PEM_TAIL_KEEP = 80
+
+    def __init__(self) -> None:
+        self._buf: str = ""
+        self._in_pem: bool = False
+        self._discard_until_newline: bool = False
+
+    @staticmethod
+    def _redact_non_pem_segment(text: str) -> str:
+        return _redact_non_pem_segment(text)
+
+    def _process_pem_segments(self, text: str) -> tuple[str, str]:
+        """Apply PEM BEGIN..END transitions, returning `(emitted, unconsumed_tail)`."""
+        out: list[str] = []
+        pos = 0
+        n = len(text)
+        while pos < n:
+            if self._in_pem:
+                end = _PEM_PRIVATE_KEY_END_RE.search(text, pos)
+                if end is None:
+                    return "".join(out), text[pos:]
+                self._in_pem = False
+                pos = end.end()
+                continue
+
+            begin = _PEM_PRIVATE_KEY_BEGIN_RE.search(text, pos)
+            if begin is None:
+                return "".join(out), text[pos:]
+
+            out.append(_redact_non_pem_segment(text[pos : begin.start()]))
+            out.append("[REDACTED]")
+            self._in_pem = True
+            pos = begin.end()
+        return "".join(out), ""
+
+    def feed(self, chunk: str) -> str:
+        """Feed a delta chunk and return redacted complete lines (or bounded overflow)."""
+        if not chunk:
+            return ""
+        out: list[str] = []
+        if self._discard_until_newline:
+            nl = chunk.find("\n")
+            if nl == -1:
+                return ""
+            self._discard_until_newline = False
+            out.append("\n")
+            chunk = chunk[nl + 1 :]
+            if not chunk:
+                return "".join(out)
+
+        self._buf += chunk
+        while True:
+            nl = self._buf.find("\n")
+            if nl != -1:
+                line = self._buf[: nl + 1]
+                self._buf = self._buf[nl + 1 :]
+                emitted, tail = self._process_pem_segments(line)
+                out.append(emitted)
+                if tail and not self._in_pem:
+                    out.append(_redact_non_pem_segment(tail))
+                continue
+
+            if len(self._buf) < self._MAX_LINE_BUF:
+                break
+
+            emitted, tail = self._process_pem_segments(self._buf)
+            out.append(emitted)
+            if self._in_pem:
+                self._buf = tail[-self._PEM_TAIL_KEEP :] if tail else ""
+                break
+            if len(tail) < self._MAX_LINE_BUF:
+                self._buf = tail
+                break
+
+            split_idx = _find_split_pem_opener_index(tail, self._PEM_TAIL_KEEP)
+            if split_idx is not None:
+                out.append(_redact_non_pem_segment(tail[:split_idx]))
+                self._buf = tail[split_idx:]
+                break
+
+            out.append(_redact_non_pem_segment(tail) + " ... [truncated]")
+            self._buf = ""
+            self._discard_until_newline = True
+            break
+
+        return "".join(out)
+
+    def flush(self) -> str:
+        """Flush buffered text cleanly at non-delta boundaries or EOF."""
+        if self._discard_until_newline:
+            self._buf = ""
+            self._in_pem = False
+            self._discard_until_newline = False
+            return "\n"
+
+        buf = self._buf
+        self._buf = ""
+        if not buf:
+            self._in_pem = False
+            return ""
+
+        emitted, tail = self._process_pem_segments(buf)
+        in_pem_after = self._in_pem
+        self._in_pem = False
+        self._discard_until_newline = False
+        if tail and not in_pem_after:
+            return emitted + _redact_non_pem_segment(tail)
+        return emitted
 
 
 def compute_repo_hash(repo_root: Path) -> str:

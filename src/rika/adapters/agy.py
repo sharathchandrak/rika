@@ -137,7 +137,7 @@ class _AgyTurnParser:
         self.reported_model: str | None = None
         self._saw_structured_event: bool = False
 
-    def on_stdout_events(
+    def on_stdout_stream_events(
         self,
         line: str,
         *,
@@ -149,6 +149,7 @@ class _AgyTurnParser:
             ActivityState | None,
             str | None,
             str | None,
+            bool,
         ]
     ]:
         stripped = line.strip()
@@ -157,10 +158,10 @@ class _AgyTurnParser:
         try:
             obj = json.loads(stripped)
         except json.JSONDecodeError:
-            return [("stdout", line, None, None, None)]
+            return [("stdout", line, None, None, None, False)]
 
         if not isinstance(obj, dict):
-            return [("stdout", line, None, None, None)]
+            return [("stdout", line, None, None, None, False)]
 
         self._saw_structured_event = True
 
@@ -181,6 +182,7 @@ class _AgyTurnParser:
                     "thinking",
                     "Session initialized",
                     "init",
+                    False,
                 )
             ]
 
@@ -194,7 +196,7 @@ class _AgyTurnParser:
                     resp_act: ActivityState = (
                         "coding" if mode == "WORKTREE_WRITE" else "thinking"
                     )
-                    return [("stdout", delta, resp_act, "Drafting output", None)]
+                    return [("stdout", delta, resp_act, "Drafting output", None, True)]
 
                 state = str(su.get("state") or "")
                 if step_type == "tool" or "tool" in step_type.lower():
@@ -228,16 +230,22 @@ class _AgyTurnParser:
                         if tool_name
                         else f"{step_type} {state}".strip()
                     )
-                    return [("tool", text, tool_act, tool_detail, sub_act)]
+                    return [("tool", text, tool_act, tool_detail, sub_act, False)]
 
                 step_text = f"{step_type} {state}".strip()
+                if step_type == "user_input":
+                    step_detail = "Processing prompt"
+                elif step_type == "thought":
+                    step_detail = "Reasoning..."
+                else:
+                    step_detail = step_text
                 step_act: ActivityState = (
                     "coding"
                     if step_type == "agent_response" and mode == "WORKTREE_WRITE"
                     else "thinking"
                 )
-                return [("status", step_text, step_act, step_text, None)]
-            return [("status", stripped, None, None, None)]
+                return [("status", step_text, step_act, step_detail, None, False)]
+            return [("status", stripped, None, None, None, False)]
 
         if ev == "result":
             res = obj.get("result")
@@ -267,6 +275,8 @@ class _AgyTurnParser:
                 res_act: ActivityState = "done" if is_ok else "error"
                 if is_print_timeout:
                     res_detail = self.result_error or "agy print_timeout exceeded"
+                elif is_ok:
+                    res_detail = "Turn completed"
                 else:
                     res_detail = self.result_error or f"result status={status or 'UNKNOWN'}"
                 return [
@@ -276,11 +286,33 @@ class _AgyTurnParser:
                         res_act,
                         res_detail,
                         None,
+                        False,
                     )
                 ]
-            return [("status", stripped, None, None, None)]
+            return [("status", stripped, None, None, None, False)]
 
-        return [("status", stripped, None, None, None)]
+        return [("status", stripped, None, None, None, False)]
+
+    def on_stdout_events(
+        self,
+        line: str,
+        *,
+        mode: Literal["READ_ONLY", "WORKTREE_WRITE"],
+    ) -> list[
+        tuple[
+            Literal["stdout", "stderr", "status", "tool"],
+            str,
+            ActivityState | None,
+            str | None,
+            str | None,
+        ]
+    ]:
+        return [
+            (kind, text, activity, detail, sub_activity)
+            for kind, text, activity, detail, sub_activity, _ in self.on_stdout_stream_events(
+                line, mode=mode
+            )
+        ]
 
     def on_stdout_line(
         self, line: str

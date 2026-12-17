@@ -1945,5 +1945,37 @@ print(json.dumps({"type": "turn.completed"}), flush=True)
     assert all(ev.task_id == 4 and ev.role == "worker" for ev in emitted)
 
 
+def test_agy_6tuple_deltas_normalized_captions_and_preserved_result_text() -> None:
+    from rika.adapters.agy import _AgyTurnParser
+
+    p = _AgyTurnParser()
+    ev_in = p.on_stdout_stream_events(
+        '{"event":"step_update","step_update":{"step_type":"user_input","state":"DONE"}}',
+        mode="READ_ONLY",
+    )
+    assert ev_in[0][3] == "Processing prompt" and ev_in[0][5] is False
+    ev_th = p.on_stdout_stream_events(
+        '{"event":"step_update","step_update":{"step_type":"thought","state":"DONE"}}',
+        mode="READ_ONLY",
+    )
+    assert ev_th[0][3] == "Reasoning..." and ev_th[0][5] is False
+    ev_td = p.on_stdout_stream_events(
+        '{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"hello"}}',
+        mode="READ_ONLY",
+    )
+    assert ev_td[0][0] == "stdout" and ev_td[0][3] == "Drafting output" and ev_td[0][5] is True
+    ev_ok = p.on_stdout_stream_events(
+        '{"event":"result","result":{"status":"SUCCESS"}}',
+        mode="READ_ONLY",
+    )
+    assert ev_ok[0][1] == "result status=SUCCESS" and ev_ok[0][3] == "Turn completed" and ev_ok[0][5] is False
+    ev_err = p.on_stdout_stream_events(
+        '{"event":"result","result":{"status":"ERROR","error":"Quota hit"}}',
+        mode="READ_ONLY",
+    )
+    assert ev_err[0][2] == "error" and "Quota hit" in (ev_err[0][3] or "")
+
+
+
 
 

@@ -14,7 +14,7 @@ from typing import Any, Literal, Protocol, TextIO, runtime_checkable
 from pydantic import BaseModel, Field, ValidationInfo, field_validator
 
 import rika.config as _rika_config
-from rika.blackboard import atomic_write_text, redact_secrets
+from rika.blackboard import StreamingSecretRedactor, atomic_write_text, redact_secrets
 from rika.config import MODEL_ID_RE, AgentProfileConfig
 from rika.config import resolve_binary as _orig_resolve_binary
 from rika.proc import RunOutput, run_subprocess
@@ -117,6 +117,7 @@ class StreamEvent(BaseModel):
     sub_activity: str | None = None
     task_id: int | None = None
     role: Literal["orchestrator", "worker", "verifier"] | None = None
+    delta: bool = False
 
     @field_validator("task_id", mode="before")
     @classmethod
@@ -538,6 +539,44 @@ class CliAdapterBase:
         parser = self.new_turn_parser(staging_path)
 
         with log_path.open("a", encoding="utf-8", newline="\n") as log_file:
+            delta_redactor = StreamingSecretRedactor()
+
+            def _write_event(
+                kind: Literal["stdout", "stderr", "status", "tool"],
+                text: str,
+                activity: ActivityState | None = None,
+                detail: str | None = None,
+                sub_activity: str | None = None,
+                *,
+                delta: bool = False,
+                already_redacted: bool = False,
+            ) -> None:
+                event = StreamEvent(
+                    agent_name=self.agent_name,
+                    kind=kind,
+                    text=text if already_redacted else redact_secrets(text),
+                    timestamp=utc_now_iso(),
+                    activity=activity,
+                    detail=detail,
+                    sub_activity=sub_activity,
+                    task_id=task_id,
+                    role=role,
+                    delta=delta,
+                )
+                _write_stream_event(log_file, event, on_event=on_event)
+
+            def _flush_delta_redactor() -> None:
+                flushed = delta_redactor.flush()
+                if flushed:
+                    _write_event(
+                        "stdout",
+                        flushed,
+                        activity=None,
+                        detail=None,
+                        sub_activity=None,
+                        delta=True,
+                        already_redacted=True,
+                    )
 
             def _emit(
                 kind: Literal["stdout", "stderr", "status", "tool"],
@@ -545,34 +584,64 @@ class CliAdapterBase:
                 activity: ActivityState | None = None,
                 detail: str | None = None,
                 sub_activity: str | None = None,
+                delta: bool = False,
             ) -> None:
+                is_delta = bool(delta) and kind == "stdout"
+                if is_delta:
+                    if not text and activity is None:
+                        return
+                    redacted_delta = delta_redactor.feed(text) if text else ""
+                    if not redacted_delta and activity is None:
+                        return
+                    _write_event(
+                        kind,
+                        redacted_delta,
+                        activity=activity,
+                        detail=detail,
+                        sub_activity=sub_activity,
+                        delta=True,
+                        already_redacted=True,
+                    )
+                    return
+
+                if kind == "stdout" or activity in ("done", "error"):
+                    _flush_delta_redactor()
+
                 if not text.strip() and activity is None:
                     return
-                event = StreamEvent(
-                    agent_name=self.agent_name,
-                    kind=kind,
-                    text=redact_secrets(text),
-                    timestamp=utc_now_iso(),
+                _write_event(
+                    kind,
+                    text,
                     activity=activity,
                     detail=detail,
                     sub_activity=sub_activity,
-                    task_id=task_id,
-                    role=role,
+                    delta=False,
+                    already_redacted=False,
                 )
-                _write_stream_event(log_file, event, on_event=on_event)
 
+            stdout_stream_events_fn = getattr(parser, "on_stdout_stream_events", None)
             stdout_events_fn = getattr(parser, "on_stdout_events", None)
 
             def _handle_stdout(line: str) -> None:
-                if callable(stdout_events_fn):
-                    events = stdout_events_fn(line, mode=mode)
+                if callable(stdout_stream_events_fn):
+                    raw_events = stdout_stream_events_fn(line, mode=mode)
+                    events = [
+                        (kind, text, activity, detail, sub_activity, bool(delta))
+                        for kind, text, activity, detail, sub_activity, delta in raw_events
+                    ]
+                elif callable(stdout_events_fn):
+                    raw_events = stdout_events_fn(line, mode=mode)
+                    events = [
+                        (kind, text, activity, detail, sub_activity, False)
+                        for kind, text, activity, detail, sub_activity in raw_events
+                    ]
                 else:
                     events = [
-                        (kind, text, None, None, None)
+                        (kind, text, None, None, None, False)
                         for kind, text in parser.on_stdout_line(line)
                     ]
-                for kind, text, activity, detail, sub_activity in events:
-                    _emit(kind, text, activity, detail, sub_activity)
+                for kind, text, activity, detail, sub_activity, delta in events:
+                    _emit(kind, text, activity, detail, sub_activity, delta=delta)
 
             def _handle_stderr(line: str) -> None:
                 _emit("stderr", line)
@@ -588,6 +657,7 @@ class CliAdapterBase:
                 on_stderr_line=_handle_stderr,
                 on_spawn=on_spawn,
             )
+            _flush_delta_redactor()
 
         parsed = parser.finalize(run_out)
         reported_model = (

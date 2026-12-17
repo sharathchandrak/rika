@@ -4354,6 +4354,190 @@ def test_ui_server_swarm_bg_crash_recovery_and_pausing_to_paused_resume_race(
     anyio.run(_test_resume_race)
 
 
+def test_sse_consistent_bundle_causality_order_and_delta_coercion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rika import ui_server
+    from rika.ui_server import _redact_stream_line, create_ui_app
+
+    # 1) _redact_stream_line coerces truthy/falsy/absent delta strictly to bool
+    payload_true = json.loads(
+        _redact_stream_line(
+            json.dumps({"agent_name": "agy", "kind": "stdout", "text": "hi", "delta": True}),
+            replay=False,
+        )
+    )
+    payload_truthy = json.loads(
+        _redact_stream_line(
+            json.dumps({"agent_name": "agy", "kind": "stdout", "text": "hi", "delta": "yes"}),
+            replay=False,
+        )
+    )
+    payload_false = json.loads(
+        _redact_stream_line(
+            json.dumps({"agent_name": "agy", "kind": "stdout", "text": "hi", "delta": False}),
+            replay=False,
+        )
+    )
+    payload_absent = json.loads(
+        _redact_stream_line(
+            json.dumps({"agent_name": "agy", "kind": "stdout", "text": "hi"}),
+            replay=False,
+        )
+    )
+    assert payload_true["delta"] is True and payload_truthy["delta"] is True
+    assert payload_false["delta"] is False and payload_absent["delta"] is False
+
+    # 2) stream_endpoint once=1 emits snapshot -> swarm (when run present) -> stream (replay=True)
+    _setup_cache_env(tmp_path, monkeypatch)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    db, _, _ = _init_council_room(repo)
+    lease = db.acquire_lease("test", os.getpid(), get_process_create_time(os.getpid()))
+    try:
+        db.create_swarm_run(
+            run_id="run-1",
+            goal_md="Test consistent SSE",
+            base_branch="main",
+            base_commit="deadbeef",
+            integration_branch="rika/swarm/run-1/integration",
+            integration_worktree=str(tmp_path / "int_wt"),
+            orchestrator_agent="agy",
+            verifier_agent="codex",
+            max_total_workers=2,
+            review_plan=False,
+            lease_token=lease,
+        )
+    finally:
+        db.release_lease(lease)
+
+    staging = get_staging_root(repo) / "streams"
+    staging.mkdir(parents=True, exist_ok=True)
+    stream_file = staging / "council_r1_a1_agy.ndjson"
+    stream_file.write_text(
+        '{"agent_name":"agy","kind":"stdout","text":"chunk","delta":true}\n',
+        encoding="utf-8",
+    )
+    app, _, bearer_token = create_ui_app(repo, bound_port=43215)
+    stop_event = app.state.stop_event
+
+    def _parse_sse_events(lines: list[str]) -> list[tuple[str, dict[str, Any]]]:
+        parsed: list[tuple[str, dict[str, Any]]] = []
+        current_evt: str | None = None
+        for line in lines:
+            if line.startswith("event: "):
+                current_evt = line.split(": ", 1)[1]
+            elif line.startswith("data: ") and current_evt is not None:
+                parsed.append((current_evt, json.loads(line.split(": ", 1)[1])))
+                current_evt = None
+        return parsed
+
+    async def _run() -> None:
+        try:
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app),
+                base_url="http://127.0.0.1:43215",
+                trust_env=False,
+            ) as client:
+                resp = await client.get(
+                    "/api/stream?once=1",
+                    headers={"Authorization": f"Bearer {bearer_token}"},
+                )
+                assert resp.status_code == 200
+                once_events = _parse_sse_events(resp.text.splitlines())
+                assert [evt for evt, _ in once_events] == ["snapshot", "swarm", "stream"]
+                assert once_events[1][1]["run"]["id"] == "run-1"
+                assert once_events[2][1]["replay"] is True
+                assert once_events[2][1]["delta"] is True
+
+                # 3) Persistent SSE polling invokes _read_consistent_ui_bundle even when
+                # new_lines is empty, enforces live swarm -> snapshot -> stream ordering,
+                # and emits a one-shot event: swarm (run: null) on run -> None transition.
+                poll_calls = 0
+                from rika.queries import _read_consistent_ui_bundle as _orig_bundle
+
+                def _spy_bundle(root: Path) -> tuple[dict[str, Any], dict[str, Any]]:
+                    nonlocal poll_calls
+                    poll_calls += 1
+                    room, sw = _orig_bundle(root)
+                    if poll_calls == 2:
+                        sw = {**sw, "run": {**sw["run"], "status": "PAUSED"}}
+                        room = {**room, "room": {**room["room"], "current_round": 2}}
+                        with stream_file.open("a", encoding="utf-8") as fh:
+                            fh.write(
+                                '{"agent_name":"agy","kind":"stdout","text":"live-1","delta":true}\n'
+                            )
+                    elif poll_calls == 3:
+                        sw = {**sw, "run": None}
+                        room = {**room, "room": {**room["room"], "current_round": 3}}
+                        with stream_file.open("a", encoding="utf-8") as fh:
+                            fh.write(
+                                '{"agent_name":"agy","kind":"stdout","text":"live-2","delta":false}\n'
+                            )
+                    elif poll_calls >= 4:
+                        sw = {**sw, "run": None}
+                        room = {**room, "room": {**room["room"], "current_round": 4}}
+                        stop_event.set()
+                    return room, sw
+
+                monkeypatch.setattr(
+                    ui_server.queries, "_read_consistent_ui_bundle", _spy_bundle
+                )
+                monkeypatch.setattr(ui_server, "_STREAM_POLL_STEPS", 1)
+                monkeypatch.setattr(ui_server, "_STREAM_POLL_STEP_SEC", 0.005)
+                monkeypatch.setattr(ui_server, "_STATE_POLL_INTERVAL_SEC", 0.0)
+                collected_lines: list[str] = []
+                async with client.stream(
+                    "GET",
+                    "/api/stream",
+                    headers={"Authorization": f"Bearer {bearer_token}"},
+                ) as sresp:
+                    assert sresp.status_code == 200
+                    async for line in sresp.aiter_lines():
+                        collected_lines.append(line)
+
+                assert poll_calls >= 4
+                parsed = _parse_sse_events(collected_lines)
+                assert [evt for evt, _ in parsed] == [
+                    # Initial bundle: snapshot -> swarm -> stream (replay=True)
+                    "snapshot",
+                    "swarm",
+                    "stream",
+                    # Poll 1 (empty new_lines): swarm -> snapshot
+                    "swarm",
+                    "snapshot",
+                    # Poll 2 (non-empty new_lines + run->None): swarm -> snapshot -> stream
+                    "swarm",
+                    "snapshot",
+                    "stream",
+                    # Poll 3 (non-empty new_lines, run stays None): snapshot -> stream (no extra swarm)
+                    "snapshot",
+                    "stream",
+                ]
+                assert parsed[2][1]["replay"] is True
+                assert parsed[2][1]["text"] == "chunk"
+                assert parsed[3][1]["run"]["status"] == "PAUSED"
+                assert parsed[4][1]["room"]["current_round"] == 2
+                assert parsed[5][1]["run"] is None
+                assert parsed[6][1]["room"]["current_round"] == 3
+                assert parsed[7][1]["replay"] is False
+                assert parsed[7][1]["text"] == "live-1"
+                assert parsed[7][1]["delta"] is True
+                assert parsed[8][1]["room"]["current_round"] == 4
+                assert parsed[9][1]["replay"] is False
+                assert parsed[9][1]["text"] == "live-2"
+                assert parsed[9][1]["delta"] is False
+                null_swarm_events = [
+                    data for evt, data in parsed if evt == "swarm" and data.get("run") is None
+                ]
+                assert len(null_swarm_events) == 1
+        finally:
+            stop_event.set()
+
+    anyio.run(_run)
+
+
+
 
 
 

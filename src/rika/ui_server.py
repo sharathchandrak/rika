@@ -562,6 +562,7 @@ def _redact_stream_line(
         elif not isinstance(raw_role, str) or raw_role not in _VALID_STREAM_ROLES:
             out.pop("role", None)
 
+        out["delta"] = bool(out.get("delta", False))
         out["replay"] = is_replay
         return json.dumps(out)
     return _build_fallback_stream_payload(
@@ -1035,11 +1036,8 @@ def create_ui_app(
 
         async def event_generator():
             try:
-                state = await anyio.to_thread.run_sync(
-                    queries.collect_room_state, resolved_repo
-                )
-                swarm_state = await anyio.to_thread.run_sync(
-                    queries.read_swarm_state, resolved_repo
+                state, swarm_state = await anyio.to_thread.run_sync(
+                    queries._read_consistent_ui_bundle, resolved_repo
                 )
                 last_snapshot_json = json.dumps(state)
                 yield f"event: snapshot\ndata: {last_snapshot_json}\n\n"
@@ -1095,6 +1093,7 @@ def create_ui_app(
                         return
 
                 emitted = False
+                new_lines: list[str] = []
                 try:
                     new_lines = await anyio.to_thread.run_sync(
                         functools.partial(
@@ -1109,31 +1108,17 @@ def create_ui_app(
                     )
                 except _SSE_POLL_ERRORS:
                     pass
-                else:
-                    for payload_json in new_lines:
-                        yield f"event: stream\ndata: {payload_json}\n\n"
-                        emitted = True
-                        last_emit = time.monotonic()
 
                 now = time.monotonic()
-                if now - last_state_check >= _STATE_POLL_INTERVAL_SEC:
+                if new_lines or (now - last_state_check >= _STATE_POLL_INTERVAL_SEC):
                     last_state_check = now
                     try:
-                        state = await anyio.to_thread.run_sync(
-                            queries.collect_room_state, resolved_repo
+                        state, swarm_state = await anyio.to_thread.run_sync(
+                            queries._read_consistent_ui_bundle, resolved_repo
                         )
-                        snapshot_json = json.dumps(state)
-                        if snapshot_json != last_snapshot_json:
-                            last_snapshot_json = snapshot_json
-                            yield f"event: snapshot\ndata: {snapshot_json}\n\n"
-                            emitted = True
-                            last_emit = time.monotonic()
                     except _SSE_POLL_ERRORS:
                         pass
-                    try:
-                        swarm_state = await anyio.to_thread.run_sync(
-                            queries.read_swarm_state, resolved_repo
-                        )
+                    else:
                         if swarm_state.get("run") is not None:
                             swarm_json = json.dumps(swarm_state)
                             if swarm_json != last_swarm_json:
@@ -1141,8 +1126,24 @@ def create_ui_app(
                                 yield f"event: swarm\ndata: {swarm_json}\n\n"
                                 emitted = True
                                 last_emit = time.monotonic()
-                    except _SSE_POLL_ERRORS:
-                        pass
+                        elif last_swarm_json is not None:
+                            swarm_json = json.dumps(swarm_state)
+                            last_swarm_json = None
+                            yield f"event: swarm\ndata: {swarm_json}\n\n"
+                            emitted = True
+                            last_emit = time.monotonic()
+
+                        snapshot_json = json.dumps(state)
+                        if snapshot_json != last_snapshot_json:
+                            last_snapshot_json = snapshot_json
+                            yield f"event: snapshot\ndata: {snapshot_json}\n\n"
+                            emitted = True
+                            last_emit = time.monotonic()
+
+                for payload_json in new_lines:
+                    yield f"event: stream\ndata: {payload_json}\n\n"
+                    emitted = True
+                    last_emit = time.monotonic()
 
                 if not emitted and (now - last_emit) >= _HEARTBEAT_INTERVAL_SEC:
                     yield "event: heartbeat\ndata: {}\n\n"
