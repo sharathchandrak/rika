@@ -7123,7 +7123,7 @@ function collectByTag(root, tag) {
       integration_branch: "rika/swarm/sw-tie-ver/integration",
     },
     tasks: [
-      { id: 80, task_key: "t80", status: "VERIFYING", assigned_agent: "agy", verifier_agent: "codex", allowed_paths: ["x.py"] },
+      { id: 80, task_key: "t80", status: "VERIFYING", assigned_agent: "agy", verifier_agent: "claude", allowed_paths: ["x.py"] },
     ],
     controls: [],
     attempts: [
@@ -7145,6 +7145,17 @@ function collectByTag(root, tag) {
       replay: true,
     }),
   });
+  const tieVerNode = findFirstByClass(elements["swarm-topology"], "swarm-node-verifier");
+  assert.strictEqual(findFirstByClass(tieVerNode, "badge").textContent, "claude");
+  assert.strictEqual(findFirstByClass(tieVerNode, "swarm-activity-ticker").textContent, "Old peer claude fault");
+
+  // Reassign verifier_agent to codex: claude's fault stays stored as fallbackFault until codex emits its own event
+  tieVerSwarm.tasks[0].verifier_agent = "codex";
+  latestEventSource.emit("swarm", { data: JSON.stringify(tieVerSwarm) });
+  assert.strictEqual(findFirstByClass(tieVerNode, "badge").textContent, "claude");
+  assert.strictEqual(findFirstByClass(tieVerNode, "swarm-activity-ticker").textContent, "Old peer claude fault");
+
+  // Emit codex's fault so both claude (inserted first) and codex coexist; primary verifier codex must win tie-break
   latestEventSource.emit("stream", {
     data: JSON.stringify({
       agent_name: "codex",
@@ -7158,7 +7169,6 @@ function collectByTag(root, tag) {
       replay: true,
     }),
   });
-  const tieVerNode = findFirstByClass(elements["swarm-topology"], "swarm-node-verifier");
   assert.strictEqual(findFirstByClass(tieVerNode, "badge").textContent, "codex");
   assert.strictEqual(findFirstByClass(tieVerNode, "swarm-activity-ticker").textContent, "Primary verifier codex fault");
 
