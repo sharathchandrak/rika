@@ -100,6 +100,19 @@ class _CodexTurnParser:
                             "exec",
                         )
                     ]
+                if itype == "file_change":
+                    file_act: ActivityState = (
+                        "coding" if mode == "WORKTREE_WRITE" else "reading"
+                    )
+                    return [
+                        (
+                            "tool",
+                            f"{ev_type} {itype}",
+                            file_act,
+                            "file_change",
+                            "edit" if mode == "WORKTREE_WRITE" else "read",
+                        )
+                    ]
                 kind: Literal["tool", "status"] = (
                     "tool"
                     if any(tok in itype for tok in ("command", "tool", "file", "mcp"))

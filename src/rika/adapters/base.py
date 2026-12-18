@@ -540,6 +540,7 @@ class CliAdapterBase:
 
         with log_path.open("a", encoding="utf-8", newline="\n") as log_file:
             delta_redactor = StreamingSecretRedactor()
+            last_delta_sig: tuple[ActivityState | None, str | None, str | None] | None = None
 
             def _write_event(
                 kind: Literal["stdout", "stderr", "status", "tool"],
@@ -566,6 +567,8 @@ class CliAdapterBase:
                 _write_stream_event(log_file, event, on_event=on_event)
 
             def _flush_delta_redactor() -> None:
+                nonlocal last_delta_sig
+                last_delta_sig = None
                 flushed = delta_redactor.flush()
                 if flushed:
                     _write_event(
@@ -586,13 +589,18 @@ class CliAdapterBase:
                 sub_activity: str | None = None,
                 delta: bool = False,
             ) -> None:
+                nonlocal last_delta_sig
                 is_delta = bool(delta) and kind == "stdout"
                 if is_delta:
                     if not text and activity is None:
                         return
                     redacted_delta = delta_redactor.feed(text) if text else ""
-                    if not redacted_delta and activity is None:
+                    sig = (activity, detail, sub_activity)
+                    if redacted_delta == "" and (
+                        activity is None or sig == last_delta_sig
+                    ):
                         return
+                    last_delta_sig = sig
                     _write_event(
                         kind,
                         redacted_delta,
@@ -609,6 +617,7 @@ class CliAdapterBase:
 
                 if not text.strip() and activity is None:
                     return
+                last_delta_sig = None
                 _write_event(
                     kind,
                     text,

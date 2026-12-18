@@ -2075,9 +2075,7 @@ def test_run_turn_delta_redactor_flush_boundaries_and_tuple_dispatch(
         ("status", "thinking", "thinking", "Reasoning...", None, False),
         ("tool", "read_file", "reading", "read_file", "read_file", False),
         ("stdout", "", "thinking", "Drafting output", None, True),
-        ("stdout", "", "thinking", "Drafting output", None, True),
         ("stdout", "Authorization: Bearer [REDACTED] \n", "thinking", "Drafting output", None, True),
-        ("stdout", "", "thinking", "Drafting output", None, True),
         ("stdout", "pre_plain=[REDACTED]", None, None, None, True),
         ("stdout", "PLAIN_STDOUT", None, None, None, False),
         ("stdout", "", "thinking", "Drafting output", None, True),
@@ -2196,6 +2194,100 @@ def test_run_turn_delta_redactor_flush_boundaries_and_tuple_dispatch(
     assert [(ev.kind, ev.text, ev.activity, ev.detail, ev.sub_activity, ev.delta) for ev in events_2t] == [
         ("stdout", "ONE", None, None, None, False)
     ]
+
+
+def test_codex_file_change_emits_coding_in_worktree_write_and_reading_in_read_only(
+    tmp_path: Path,
+) -> None:
+    parser = _CodexTurnParser(tmp_path / "codex_raw.md")
+    started = json.dumps({"type": "item.started", "item": {"id": "fc1", "type": "file_change"}})
+    completed = json.dumps({"type": "item.completed", "item": {"id": "fc1", "type": "file_change"}})
+
+    assert parser.on_stdout_events(started, mode="WORKTREE_WRITE") == [
+        ("tool", "item.started file_change", "coding", "file_change", "edit")
+    ]
+    assert parser.on_stdout_events(completed, mode="WORKTREE_WRITE") == [
+        ("tool", "item.completed file_change", "coding", "file_change", "edit")
+    ]
+    assert parser.on_stdout_events(started, mode="READ_ONLY") == [
+        ("tool", "item.started file_change", "reading", "file_change", "read")
+    ]
+    assert parser.on_stdout_events(completed, mode="READ_ONLY") == [
+        ("tool", "item.completed file_change", "reading", "file_change", "read")
+    ]
+
+
+def test_base_adapter_suppresses_repeated_empty_delta_events_while_preserving_transitions(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from rika.adapters.base import ParsedTurnOutcome
+
+    fake_cli = _write_fake_cli(
+        tmp_path,
+        "agy_empty_delta_dedup",
+        "print('CHUNK:Hello ', flush=True)\n"
+        "print('CHUNK:token ', flush=True)\n"
+        "print('CHUNK:sk-secret123456', flush=True)\n"
+        "print('CHUNK_NL', flush=True)\n"
+        "print('STATUS_RESET', flush=True)\n"
+        "print('PHASE1:part1', flush=True)\n"
+        "print('PHASE1:part2', flush=True)\n"
+        "print('PHASE2:part3', flush=True)\n"
+        "print('DONE_NOTE', flush=True)\n",
+    )
+    _patch_fake_binary(monkeypatch, {"agy": fake_cli})
+
+    class _EmptyDeltaDedupParser:
+        def on_stdout_stream_events(self, line: str, *, mode: str):
+            del mode
+            if line.startswith("CHUNK:"):
+                return [("stdout", line[len("CHUNK:") :], "coding", "Drafting output", None, True)]
+            if line == "CHUNK_NL":
+                return [("stdout", "\n", "coding", "Drafting output", None, True)]
+            if line == "STATUS_RESET":
+                return [("status", "step complete", "reading", "Inspecting", None, False)]
+            if line.startswith("PHASE1:"):
+                return [("stdout", line[len("PHASE1:") :], "coding", "Drafting output", None, True)]
+            if line.startswith("PHASE2:"):
+                return [("stdout", line[len("PHASE2:") :], "thinking", "Reviewing", None, True)]
+            if line == "DONE_NOTE":
+                return [("status", "result status=SUCCESS", "done", "Turn completed", None, False)]
+            return []
+
+        def finalize(self, output: RunOutput) -> ParsedTurnOutcome:
+            del output
+            return ParsedTurnOutcome(cli_session_id="s-dedup", is_error=False, response_text="ok")
+
+    adapter = AgyAdapter("agy", AgentProfileConfig(adapter="agy"))
+    monkeypatch.setattr(adapter, "new_turn_parser", lambda _st: _EmptyDeltaDedupParser())
+    events: list[StreamEvent] = []
+    res = asyncio.run(
+        adapter.run_turn(
+            "hi",
+            cwd=tmp_path,
+            staging_dir=tmp_path / "st_dedup",
+            stream_log_path=tmp_path / "streams" / "empty_delta_dedup.ndjson",
+            mode="READ_ONLY",
+            on_event=events.append,
+        )
+    )
+    assert res.status == "OK"
+    tuples = [
+        (ev.kind, ev.text, ev.activity, ev.detail, ev.sub_activity, ev.delta)
+        for ev in events
+    ]
+    assert tuples == [
+        ("stdout", "", "coding", "Drafting output", None, True),
+        ("stdout", "Hello token [REDACTED]\n", "coding", "Drafting output", None, True),
+        ("status", "step complete", "reading", "Inspecting", None, False),
+        ("stdout", "", "coding", "Drafting output", None, True),
+        ("stdout", "", "thinking", "Reviewing", None, True),
+        ("stdout", "part1part2part3", None, None, None, True),
+        ("status", "result status=SUCCESS", "done", "Turn completed", None, False),
+    ]
+    assert sum(1 for ev in events if ev.delta and ev.text == "" and ev.activity == "coding") == 2
+
 
 
 
