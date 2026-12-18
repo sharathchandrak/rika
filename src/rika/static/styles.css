@@ -962,7 +962,9 @@ body {
 }
 
 .chibi-done-visor,
-.chibi-fault-visor {
+.chibi-fault-visor,
+.chibi-monitor-visor,
+.chibi-handoff-visor {
   opacity: 0;
 }
 
@@ -978,6 +980,18 @@ body {
   stroke: var(--err);
   stroke-width: 2.4;
   stroke-linecap: round;
+}
+
+.chibi-monitor-bar {
+  fill: var(--cyan);
+}
+
+.chibi-handoff-bar {
+  fill: none;
+  stroke: var(--warn);
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  opacity: 0.78;
 }
 
 [data-bot-state="fault"] .chibi-eyes {
@@ -1043,6 +1057,41 @@ body {
   fill: var(--ok);
 }
 
+[data-bot-state="monitoring"] .chibi-eyes {
+  opacity: 0;
+}
+
+[data-bot-state="monitoring"] .chibi-monitor-visor {
+  opacity: 1;
+}
+
+[data-bot-state="monitoring"] .chibi-visor-frame,
+[data-bot-state="monitoring"] .chibi-core {
+  stroke: var(--cyan);
+}
+
+[data-bot-state="monitoring"] .chibi-core-dot {
+  fill: var(--cyan);
+}
+
+[data-bot-state="handoff"] .chibi-eyes {
+  opacity: 0;
+}
+
+[data-bot-state="handoff"] .chibi-handoff-visor {
+  opacity: 1;
+}
+
+[data-bot-state="handoff"] .chibi-visor-frame {
+  stroke: var(--warn);
+  opacity: 0.75;
+}
+
+[data-bot-state="handoff"] .chibi-bot-svg,
+.chibi-bot-svg[data-bot-state="handoff"] {
+  opacity: 0.78;
+}
+
 .chibi-role-council,
 .chibi-role-orchestrator,
 .chibi-role-worker,
@@ -1075,7 +1124,22 @@ body {
 
 .chibi-council-quill {
   fill: var(--cyan);
-  opacity: 0.85;
+  opacity: 0.9;
+}
+
+.chibi-orch-wing {
+  fill: var(--surface-elev);
+  stroke: var(--bot-accent);
+  stroke-width: 1.8;
+  stroke-linejoin: round;
+}
+
+.chibi-orch-holo {
+  fill: none;
+  stroke: var(--cyan);
+  stroke-width: 1.5;
+  stroke-dasharray: 12 6;
+  opacity: 0.65;
 }
 
 .chibi-orch-crest {
@@ -1088,6 +1152,33 @@ body {
   fill: var(--cyan);
 }
 
+.chibi-orch-baton {
+  opacity: 0.95;
+}
+
+.chibi-orch-baton-shaft {
+  stroke: var(--cyan);
+  stroke-width: 3.2;
+  stroke-linecap: round;
+}
+
+.chibi-orch-baton-tip {
+  fill: var(--cyan);
+}
+
+.chibi-worker-brow {
+  fill: var(--surface-alt);
+  stroke: var(--violet);
+  stroke-width: 1.8;
+  stroke-linejoin: round;
+}
+
+.chibi-worker-pauldron {
+  fill: var(--surface-alt);
+  stroke: var(--border-bright);
+  stroke-width: 1.8;
+}
+
 .chibi-worker-pack {
   fill: var(--surface-alt);
   stroke: var(--violet);
@@ -1097,8 +1188,14 @@ body {
 .chibi-worker-wrench {
   fill: none;
   stroke: var(--violet);
-  stroke-width: 2.5;
+  stroke-width: 3.4;
   stroke-linecap: round;
+}
+
+.chibi-worker-wrench-tip {
+  fill: var(--cyan);
+  stroke: var(--violet);
+  stroke-width: 1.2;
 }
 
 .chibi-verifier-reticle {
@@ -1108,10 +1205,31 @@ body {
   stroke-dasharray: 10 6;
 }
 
+.chibi-verifier-hood {
+  fill: var(--surface-alt);
+  stroke: var(--ok);
+  stroke-width: 1.8;
+  stroke-linejoin: round;
+}
+
+.chibi-verifier-tablet {
+  fill: var(--bg);
+  stroke: var(--cyan);
+  stroke-width: 1.8;
+}
+
 .chibi-verifier-shield {
   fill: var(--ok-bg);
   stroke: var(--ok);
   stroke-width: 1.8;
+}
+
+.chibi-verifier-chevron {
+  fill: none;
+  stroke: var(--ok);
+  stroke-width: 2.6;
+  stroke-linecap: round;
+  stroke-linejoin: round;
 }
 
 .chibi-layer-thinking,
@@ -1142,7 +1260,7 @@ body {
 .chibi-fume {
   fill: none;
   stroke: var(--violet);
-  stroke-width: 1.8;
+  stroke-width: 2.4;
   stroke-linecap: round;
   opacity: 0;
 }
@@ -1235,7 +1353,8 @@ body {
 .state-coding,
 .state-testing,
 .state-validating,
-.state-retrying {
+.state-retrying,
+.state-monitoring {
   border-color: var(--cyan);
   box-shadow: 0 0 18px var(--cyan-glow);
 }
@@ -1245,7 +1364,8 @@ body {
 .state-coding .cyber-card-state-pill,
 .state-testing .cyber-card-state-pill,
 .state-validating .cyber-card-state-pill,
-.state-retrying .cyber-card-state-pill {
+.state-retrying .cyber-card-state-pill,
+.state-monitoring .cyber-card-state-pill {
   border-color: var(--cyan);
   color: var(--text);
 }
@@ -1596,12 +1716,72 @@ body {
 @keyframes rika-scan-beam {
   0%,
   100% {
-    transform: translateY(-5px);
+    transform: translateY(-14px);
     opacity: 0.45;
   }
   50% {
-    transform: translateY(5px);
+    transform: translateY(14px);
     opacity: 0.95;
+  }
+}
+
+@keyframes rika-orch-hover {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-5px);
+  }
+}
+
+@keyframes rika-baton-wave {
+  0%,
+  100% {
+    transform: rotate(-18deg);
+  }
+  50% {
+    transform: rotate(18deg);
+  }
+}
+
+@keyframes rika-forge-bob {
+  0%,
+  100% {
+    transform: translateY(0px);
+  }
+  50% {
+    transform: translateY(-6px);
+  }
+}
+
+@keyframes rika-forge-swing {
+  0%,
+  100% {
+    transform: rotate(-22deg);
+  }
+  50% {
+    transform: rotate(22deg);
+  }
+}
+
+@keyframes rika-verify-sway {
+  0%,
+  100% {
+    transform: rotate(-6deg);
+  }
+  50% {
+    transform: rotate(6deg);
+  }
+}
+
+@keyframes rika-quill-sway {
+  0%,
+  100% {
+    transform: rotate(-14deg);
+  }
+  50% {
+    transform: rotate(14deg);
   }
 }
 
@@ -1722,12 +1902,35 @@ body {
   min-width: 0;
 }
 
+.swarm-worker-card.is-handoff {
+  border-color: var(--warn);
+  opacity: 0.86;
+}
+
+.swarm-worker-card.is-empty-slot {
+  border-style: dashed;
+  border-color: var(--border);
+  opacity: 0.85;
+}
+
+.swarm-worker-card.is-empty-slot.state-done {
+  border-color: var(--ok);
+}
+
+.swarm-worker-card.is-empty-slot.state-error {
+  border-color: var(--err);
+}
+
 .swarm-node-badges {
   width: 100%;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
   gap: 6px;
+}
+
+.swarm-queue-badge {
+  margin-left: auto;
 }
 
 .swarm-redo-arc-row {
@@ -1934,16 +2137,68 @@ dialog::backdrop {
     animation: rika-ring-spin 4.2s linear infinite;
   }
 
+  [data-bot-active="true"][data-bot-role="council"] .chibi-council-quill {
+    animation: rika-quill-sway 1.8s ease-in-out infinite;
+  }
+
   [data-bot-active="true"][data-bot-role="orchestrator"] .chibi-orch-orb {
     animation: rika-core-pulse 2.4s ease-in-out infinite;
+  }
+
+  [data-bot-active="true"][data-bot-role="orchestrator"][data-bot-state="monitoring"] .chibi-body-group {
+    animation: rika-orch-hover 2.6s ease-in-out infinite;
+  }
+
+  [data-bot-active="true"][data-bot-role="orchestrator"][data-bot-state="monitoring"] .chibi-orch-holo {
+    animation: rika-ring-spin 5.5s linear infinite;
+  }
+
+  [data-bot-active="true"][data-bot-role="orchestrator"][data-bot-state="thinking"] .chibi-orch-baton {
+    animation: rika-baton-wave 1.1s ease-in-out infinite;
+  }
+
+  [data-bot-active="true"][data-bot-role="orchestrator"][data-bot-state="thinking"] .chibi-orch-holo {
+    animation: rika-core-pulse 1.8s ease-in-out infinite;
   }
 
   [data-bot-active="true"][data-bot-role="worker"] .chibi-worker-wrench {
     animation: rika-arm-swing 1.5s ease-in-out infinite;
   }
 
+  [data-bot-active="true"][data-bot-role="worker"][data-bot-state="coding"] .chibi-body-group {
+    animation: rika-forge-bob 1.3s ease-in-out infinite;
+  }
+
+  [data-bot-active="true"][data-bot-role="worker"][data-bot-state="coding"] .chibi-arm-left {
+    animation: rika-forge-swing 0.9s ease-in-out infinite;
+  }
+
+  [data-bot-active="true"][data-bot-role="worker"][data-bot-state="coding"] .chibi-arm-right {
+    animation: rika-forge-swing 0.9s ease-in-out 0.5s infinite;
+  }
+
+  [data-bot-active="true"][data-bot-role="worker"][data-bot-state="coding"] .chibi-worker-wrench {
+    animation: rika-forge-swing 0.9s ease-in-out 0.5s infinite;
+  }
+
+  [data-bot-active="true"][data-bot-role="worker"][data-bot-state="coding"] .chibi-worker-wrench-tip {
+    animation: rika-core-pulse 0.9s ease-in-out infinite;
+  }
+
   [data-bot-active="true"][data-bot-role="verifier"] .chibi-verifier-reticle {
     animation: rika-ring-spin 3.4s linear infinite reverse;
+  }
+
+  [data-bot-active="true"][data-bot-role="verifier"][data-bot-state="verifying"] .chibi-body-group {
+    animation: rika-verify-sway 2.0s ease-in-out infinite;
+  }
+
+  [data-bot-active="true"][data-bot-role="verifier"][data-bot-state="verifying"] .chibi-verify-ring {
+    animation: rika-radar-ripple 2.0s ease-out infinite;
+  }
+
+  [data-bot-active="true"][data-bot-role="verifier"][data-bot-state="verifying"] .chibi-scan-beam {
+    animation: rika-scan-beam 1.3s ease-in-out infinite;
   }
 
   [data-bot-active="true"][data-bot-state="thinking"] .chibi-think-ring {

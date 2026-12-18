@@ -39,18 +39,111 @@
     validating: true,
     retrying: true,
   };
-  const CHIBI_STATE_MAP = {
+  const CHIBI_DIRECT_STATE_MAP = {
     idle: "idle",
     waiting: "idle",
-    thinking: "thinking",
-    reading: "thinking",
-    coding: "coding",
-    testing: "verifying",
-    validating: "verifying",
+    handoff: "handoff",
+    monitoring: "monitoring",
     retrying: "fault",
     cooldown: "fault",
     error: "fault",
     done: "done",
+  };
+  const CHIBI_ACTIVE_STATE_BY_ROLE = {
+    worker: {
+      thinking: "coding",
+      reading: "coding",
+      coding: "coding",
+      testing: "verifying",
+      validating: "verifying",
+    },
+    verifier: {
+      thinking: "verifying",
+      reading: "verifying",
+      coding: "verifying",
+      testing: "verifying",
+      validating: "verifying",
+    },
+    orchestrator: {
+      thinking: "thinking",
+      reading: "thinking",
+      coding: "thinking",
+      testing: "thinking",
+      validating: "thinking",
+    },
+    council: {
+      thinking: "thinking",
+      reading: "thinking",
+      coding: "coding",
+      testing: "verifying",
+      validating: "verifying",
+    },
+  };
+  const CAPTION_READ_TOOLS = {
+    read_file: true,
+    view_file: true,
+    view_file_outline: true,
+    view_code_item: true,
+    list_dir: true,
+    find_by_name: true,
+    grep_search: true,
+    ripgrep: true,
+  };
+  const CAPTION_EDIT_TOOLS = {
+    write_to_file: true,
+    write_file: true,
+    edit_file: true,
+    replace_file_content: true,
+    multi_replace_file_content: true,
+    apply_patch: true,
+    file_change: true,
+  };
+  const CAPTION_EXEC_TOOLS = {
+    run_command: true,
+    command_execution: true,
+    bash: true,
+    terminal: true,
+  };
+  const CAPTION_REASONING_KEYS = {
+    reasoning: true,
+    "reasoning...": true,
+  };
+  const CAPTION_LIFECYCLE_START_KEYS = {
+    "processing prompt": true,
+    "turn started": true,
+    "session initialized": true,
+  };
+  const CAPTION_ROLE_MAPS = {
+    verifier: {
+      read: "Inspecting diff",
+      mcp: "Inspecting diff",
+      exec: "Checking diff",
+      reasoning: "Reviewing diff",
+      drafting: "Writing verdict",
+      start: "Starting verification",
+    },
+    worker: {
+      read: "Reading files",
+      edit: "Editing code",
+      exec: "Running checks",
+      mcp: "Using tool",
+      reasoning: "Analyzing task",
+      drafting: "Writing changes",
+      start: "Starting task",
+    },
+    orchestrator: {
+      read: "Inspecting repo",
+      mcp: "Inspecting repo",
+      reasoning: "Planning cycle",
+      drafting: "Drafting task DAG",
+      start: "Starting planner",
+    },
+    council: {
+      read: "Reading repo",
+      mcp: "Inspecting context",
+      exec: "Checking repo",
+      reasoning: "Reasoning...",
+    },
   };
   const PHASE_BANNER_COPY = {
     INIT: "INIT: Domain ready \u2014 enter a task brief to launch Council",
@@ -101,6 +194,8 @@
   let swarmRoleSelectSig = null;
   let swarmInjectPreferredSig = null;
   let lastSwarmRunId = null;
+  let swarmSlotMap = Object.create(null);
+  let swarmSlotRunId = null;
   let lastStreamLineEl = null;
   let lastStreamKey = null;
   let lastStreamBodyLen = 0;
@@ -2161,10 +2256,59 @@
     };
   }
 
-  function resolveChibiBotState(activity) {
+  function formatActivityCaption(rawDetail, activity, role) {
+    const trimmed =
+      typeof rawDetail === "string"
+        ? rawDetail.trim()
+        : rawDetail !== null && rawDetail !== undefined
+          ? String(rawDetail).trim()
+          : "";
+    if (!trimmed) {
+      return String(activity || "").trim() || "idle";
+    }
+    const norm = trimmed.toLowerCase();
+    const roleKey = String(role || "council").trim().toLowerCase();
+    const map = Object.prototype.hasOwnProperty.call(CAPTION_ROLE_MAPS, roleKey)
+      ? CAPTION_ROLE_MAPS[roleKey]
+      : CAPTION_ROLE_MAPS.council;
+
+    let category = "";
+    if (Object.prototype.hasOwnProperty.call(CAPTION_READ_TOOLS, norm)) {
+      category = "read";
+    } else if (Object.prototype.hasOwnProperty.call(CAPTION_EDIT_TOOLS, norm)) {
+      category = "edit";
+    } else if (Object.prototype.hasOwnProperty.call(CAPTION_EXEC_TOOLS, norm)) {
+      category = "exec";
+    } else if (norm === "mcp_tool_call") {
+      category = "mcp";
+    } else if (Object.prototype.hasOwnProperty.call(CAPTION_REASONING_KEYS, norm)) {
+      category = "reasoning";
+    } else if (norm === "drafting output") {
+      category = "drafting";
+    } else if (Object.prototype.hasOwnProperty.call(CAPTION_LIFECYCLE_START_KEYS, norm)) {
+      category = "start";
+    }
+
+    if (category && Object.prototype.hasOwnProperty.call(map, category)) {
+      return map[category];
+    }
+    return trimmed;
+  }
+
+  function resolveChibiBotState(activity, role) {
     const key = String(activity || "idle").trim().toLowerCase();
-    return Object.prototype.hasOwnProperty.call(CHIBI_STATE_MAP, key)
-      ? CHIBI_STATE_MAP[key]
+    if (Object.prototype.hasOwnProperty.call(CHIBI_DIRECT_STATE_MAP, key)) {
+      return CHIBI_DIRECT_STATE_MAP[key];
+    }
+    const roleKey = String(role || "council").trim().toLowerCase();
+    const roleMap = Object.prototype.hasOwnProperty.call(
+      CHIBI_ACTIVE_STATE_BY_ROLE,
+      roleKey
+    )
+      ? CHIBI_ACTIVE_STATE_BY_ROLE[roleKey]
+      : CHIBI_ACTIVE_STATE_BY_ROLE.council;
+    return Object.prototype.hasOwnProperty.call(roleMap, key)
+      ? roleMap[key]
       : "idle";
   }
 
@@ -2325,13 +2469,28 @@
     );
     councilRole.appendChild(
       makeSvgNode("path", {
-        class: "chibi-council-quill",
-        d: "M 134 94 L 152 72 L 146 67 L 128 89 Z",
+        class: "rika-anim chibi-council-quill",
+        d: "M 128 96 L 156 62 L 148 56 L 122 88 Z",
       })
     );
     svg.appendChild(councilRole);
 
     const orchRole = makeSvgNode("g", { class: "chibi-role-orchestrator" });
+    orchRole.appendChild(
+      makeSvgNode("path", {
+        class: "chibi-orch-wing",
+        d: "M 40 84 L 58 72 L 58 92 Z M 140 84 L 122 72 L 122 92 Z",
+      })
+    );
+    orchRole.appendChild(
+      makeSvgNode("ellipse", {
+        class: "rika-anim chibi-orch-holo",
+        cx: "90",
+        cy: "76",
+        rx: "58",
+        ry: "18",
+      })
+    );
     orchRole.appendChild(
       makeSvgNode("path", {
         class: "chibi-orch-crest",
@@ -2346,9 +2505,54 @@
         r: "4",
       })
     );
+    const orchBaton = makeSvgNode("g", { class: "rika-anim chibi-orch-baton" });
+    orchBaton.appendChild(
+      makeSvgNode("line", {
+        class: "chibi-orch-baton-shaft",
+        x1: "132",
+        y1: "102",
+        x2: "156",
+        y2: "60",
+      })
+    );
+    orchBaton.appendChild(
+      makeSvgNode("circle", {
+        class: "chibi-orch-baton-tip",
+        cx: "156",
+        cy: "60",
+        r: "3.5",
+      })
+    );
+    orchRole.appendChild(orchBaton);
     svg.appendChild(orchRole);
 
     const workerRole = makeSvgNode("g", { class: "chibi-role-worker" });
+    workerRole.appendChild(
+      makeSvgNode("path", {
+        class: "chibi-worker-brow",
+        d: "M 51 41 L 62 21 L 118 21 L 129 41 L 120 35 L 60 35 Z",
+      })
+    );
+    workerRole.appendChild(
+      makeSvgNode("rect", {
+        class: "chibi-worker-pauldron",
+        x: "38",
+        y: "72",
+        width: "20",
+        height: "14",
+        rx: "4",
+      })
+    );
+    workerRole.appendChild(
+      makeSvgNode("rect", {
+        class: "chibi-worker-pauldron",
+        x: "122",
+        y: "72",
+        width: "20",
+        height: "14",
+        rx: "4",
+      })
+    );
     workerRole.appendChild(
       makeSvgNode("rect", {
         class: "chibi-worker-pack",
@@ -2365,6 +2569,14 @@
         d: "M 136 74 L 152 58 M 148 54 L 156 62",
       })
     );
+    workerRole.appendChild(
+      makeSvgNode("circle", {
+        class: "rika-anim chibi-worker-wrench-tip",
+        cx: "154",
+        cy: "56",
+        r: "3",
+      })
+    );
     svg.appendChild(workerRole);
 
     const verifierRole = makeSvgNode("g", { class: "chibi-role-verifier" });
@@ -2378,8 +2590,30 @@
     );
     verifierRole.appendChild(
       makeSvgNode("path", {
+        class: "chibi-verifier-hood",
+        d: "M 50 44 L 60 22 L 120 22 L 130 44 L 120 38 L 60 38 Z",
+      })
+    );
+    verifierRole.appendChild(
+      makeSvgNode("rect", {
+        class: "chibi-verifier-tablet",
+        x: "24",
+        y: "64",
+        width: "20",
+        height: "26",
+        rx: "3",
+      })
+    );
+    verifierRole.appendChild(
+      makeSvgNode("path", {
         class: "chibi-verifier-shield",
         d: "M 138 66 L 154 66 L 154 80 Q 146 90 138 80 Z",
+      })
+    );
+    verifierRole.appendChild(
+      makeSvgNode("path", {
+        class: "chibi-verifier-chevron",
+        d: "M 142 74 L 146 79 L 151 71",
       })
     );
     svg.appendChild(verifierRole);
@@ -2459,6 +2693,21 @@
     faultVisor.appendChild(makeSvgNode("path", { class: "chibi-fault-x", d: "M 74 50 L 82 58 M 82 50 L 74 58" }));
     faultVisor.appendChild(makeSvgNode("path", { class: "chibi-fault-x", d: "M 98 50 L 106 58 M 106 50 L 98 58" }));
     bodyG.appendChild(faultVisor);
+
+    const monitorVisor = makeSvgNode("g", { class: "chibi-monitor-visor" });
+    monitorVisor.appendChild(
+      makeSvgNode("rect", { class: "chibi-monitor-bar", x: "72", y: "51", width: "36", height: "6", rx: "3" })
+    );
+    bodyG.appendChild(monitorVisor);
+
+    const handoffVisor = makeSvgNode("g", { class: "chibi-handoff-visor" });
+    handoffVisor.appendChild(
+      makeSvgNode("line", { class: "chibi-handoff-bar", x1: "72", y1: "54", x2: "84", y2: "54" })
+    );
+    handoffVisor.appendChild(
+      makeSvgNode("line", { class: "chibi-handoff-bar", x1: "96", y1: "54", x2: "108", y2: "54" })
+    );
+    bodyG.appendChild(handoffVisor);
 
     svg.appendChild(bodyG);
 
@@ -2576,7 +2825,7 @@
     const botSvg = buildChibiBotSvg();
     article.appendChild(botSvg);
     applyChibiBotAttributes(article, botSvg, {
-      state: resolveChibiBotState(card.activity),
+      state: resolveChibiBotState(card.activity, "council"),
       active: Boolean(card.workActive),
       role: "council",
       adapter: card.adapter,
@@ -2584,7 +2833,7 @@
 
     const tickerEl = document.createElement("div");
     tickerEl.className = "stage-activity-ticker";
-    tickerEl.textContent = card.detail || card.activity;
+    tickerEl.textContent = formatActivityCaption(card.detail, card.activity, "council");
     article.appendChild(tickerEl);
 
     const footer = document.createElement("div");
@@ -2623,13 +2872,13 @@
       (card.faultActive ? " card-fault-active" : "");
     const refs = article._stageRefs;
     applyChibiBotAttributes(article, refs.botSvg, {
-      state: resolveChibiBotState(card.activity),
+      state: resolveChibiBotState(card.activity, "council"),
       active: Boolean(card.workActive),
       role: "council",
       adapter: card.adapter,
     });
     refs.statePill.textContent = card.activity.toUpperCase();
-    refs.tickerEl.textContent = card.detail || card.activity;
+    refs.tickerEl.textContent = formatActivityCaption(card.detail, card.activity, "council");
     refs.modelMeta.textContent = card.model + " | t:" + String(card.turns);
     if (card.subActivity) {
       refs.subBadge.textContent = card.subActivity;
@@ -3584,6 +3833,12 @@
               : runStatus === "FAILED" || runStatus === "INTERRUPTED"
                 ? "error"
                 : "idle";
+          rec.settledReason =
+            rec.activity === "error"
+              ? "fault"
+              : rec.activity === "done"
+                ? "done"
+                : null;
         } else {
           const t = taskById[String(rec.taskId)];
           const tst = t ? String(t.status || "").toUpperCase() : "";
@@ -3593,7 +3848,16 @@
               : tst === "REDO" || tst === "INVALID" || tst === "UNFINISHED" || tst === "INTERRUPTED"
                 ? "error"
                 : "idle";
+          rec.settledReason =
+            rec.activity === "error"
+              ? "fault"
+              : rec.activity === "done"
+                ? "done"
+                : null;
         }
+        continue;
+      }
+      if (rec.role === "orchestrator" && rec.taskId === 0) {
         continue;
       }
       if (rec.taskId > 0) {
@@ -3610,18 +3874,18 @@
                 : ""
               : "";
         const expectedStatus = rec.role === "verifier" ? "VERIFYING" : "RUNNING";
-        if (tst !== expectedStatus || !expectedAgent || expectedAgent !== rec.agentName) {
-          rec.settled = true;
-          rec.activity =
-            tst === "FINISHED"
-              ? "done"
-              : tst === "REDO" || tst === "INVALID" || tst === "UNFINISHED" || tst === "INTERRUPTED"
-                ? "error"
-                : "idle";
+        if (
+          rec.role === "verifier" &&
+          tst === "VERIFYING" &&
+          rec.settledReason === "fault"
+        ) {
+          continue;
         }
-      } else if (rec.taskId !== 0 || rec.role !== "orchestrator") {
-        rec.settled = true;
-        rec.activity = "idle";
+        if (tst !== expectedStatus || !expectedAgent || expectedAgent !== rec.agentName) {
+          delete swarmActivity[k];
+        }
+      } else {
+        delete swarmActivity[k];
       }
     }
   }
@@ -3965,21 +4229,246 @@
     };
   }
 
-  function findActiveOrchestratorTelemetryAgent() {
-    const keys = Object.keys(swarmActivity);
-    for (let i = 0; i < keys.length; i += 1) {
-      const rec = swarmActivity[keys[i]];
-      if (
-        rec &&
-        !rec.settled &&
-        rec.role === "orchestrator" &&
-        rec.taskId === 0 &&
-        rec.agentName
-      ) {
-        return String(rec.agentName);
+  function clampInt(val, min, max, fallback) {
+    const num = Number(val);
+    if (!Number.isFinite(num)) {
+      return fallback;
+    }
+    const intVal = Math.trunc(num);
+    if (intVal < min) {
+      return min;
+    }
+    if (intVal > max) {
+      return max;
+    }
+    return intVal;
+  }
+
+  function getEarliestOpenAttemptInfo(taskId, attempts) {
+    if (!Array.isArray(attempts)) {
+      return null;
+    }
+    const targetId = Number(taskId);
+    let bestStarted = null;
+    let bestAttId = Infinity;
+    let found = false;
+    for (let i = 0; i < attempts.length; i += 1) {
+      const att = attempts[i];
+      if (!att || Number(att.task_id) !== targetId) {
+        continue;
+      }
+      if (att.finished_at) {
+        continue;
+      }
+      if (String(att.outcome || "").toUpperCase() !== "RUNNING") {
+        continue;
+      }
+      const attIdNum = Number(att.id);
+      const safeAttId = Number.isFinite(attIdNum) ? attIdNum : i;
+      const started =
+        typeof att.started_at === "string" && att.started_at.trim()
+          ? att.started_at.trim()
+          : null;
+      if (!found) {
+        found = true;
+        bestStarted = started;
+        bestAttId = safeAttId;
+      } else if (started !== null && bestStarted !== null && started !== bestStarted) {
+        if (started < bestStarted) {
+          bestStarted = started;
+          bestAttId = safeAttId;
+        }
+      } else if (safeAttId < bestAttId) {
+        bestStarted = started;
+        bestAttId = safeAttId;
       }
     }
-    return "";
+    return found ? { startedAt: bestStarted, attemptId: bestAttId } : null;
+  }
+
+  function compareTasksByOpenAttempt(a, b, attempts) {
+    const aInfo = getEarliestOpenAttemptInfo(a.id, attempts);
+    const bInfo = getEarliestOpenAttemptInfo(b.id, attempts);
+    if (aInfo && !bInfo) {
+      return -1;
+    }
+    if (!aInfo && bInfo) {
+      return 1;
+    }
+    if (aInfo && bInfo) {
+      if (
+        aInfo.startedAt !== null &&
+        bInfo.startedAt !== null &&
+        aInfo.startedAt !== bInfo.startedAt
+      ) {
+        return aInfo.startedAt < bInfo.startedAt ? -1 : 1;
+      }
+      if (aInfo.attemptId !== bInfo.attemptId) {
+        return aInfo.attemptId - bInfo.attemptId;
+      }
+    }
+    return Number(a.id) - Number(b.id);
+  }
+
+  function readSanitizedSwarmSlots(storageKey, slotCount) {
+    const out = Object.create(null);
+    if (!storageKey || typeof sessionStorage === "undefined" || !sessionStorage) {
+      return out;
+    }
+    let raw = null;
+    try {
+      raw = sessionStorage.getItem(storageKey);
+    } catch (err) {
+      return out;
+    }
+    if (!raw || typeof raw !== "string") {
+      return out;
+    }
+    let parsed = null;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      return out;
+    }
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return out;
+    }
+    const keys = Object.keys(parsed);
+    for (let i = 0; i < keys.length; i += 1) {
+      const k = keys[i];
+      if (!/^\d+$/.test(k)) {
+        continue;
+      }
+      const val = parsed[k];
+      if (
+        typeof val === "number" &&
+        Number.isInteger(val) &&
+        val >= 0 &&
+        val < slotCount
+      ) {
+        out[k] = val;
+      }
+    }
+    return out;
+  }
+
+  function writeSwarmSlotsToStorage(storageKey, mapObj) {
+    if (!storageKey || typeof sessionStorage === "undefined" || !sessionStorage) {
+      return;
+    }
+    try {
+      sessionStorage.setItem(storageKey, JSON.stringify(mapObj));
+    } catch (err) {
+      // Ignore storage availability errors.
+    }
+  }
+
+  function clearSwarmSlotStorage(runId) {
+    if (!runId || typeof sessionStorage === "undefined" || !sessionStorage) {
+      return;
+    }
+    try {
+      sessionStorage.removeItem("rika.swarmSlots." + String(runId));
+    } catch (err) {
+      // Ignore storage errors.
+    }
+  }
+
+  function assignSwarmSlots(runId, activeTasks, attempts, slotCount) {
+    const safeRunId = runId ? String(runId) : "";
+    const storageKey = safeRunId ? "rika.swarmSlots." + safeRunId : "";
+    if (!safeRunId || (swarmSlotRunId !== null && swarmSlotRunId !== safeRunId)) {
+      if (swarmSlotRunId !== null && swarmSlotRunId !== safeRunId) {
+        clearSwarmSlotStorage(swarmSlotRunId);
+      }
+      swarmSlotMap = Object.create(null);
+      swarmSlotRunId = null;
+    }
+
+    let candidateMap = swarmSlotMap;
+    if (safeRunId && swarmSlotRunId !== safeRunId) {
+      swarmSlotRunId = safeRunId;
+      candidateMap = readSanitizedSwarmSlots(storageKey, slotCount);
+    } else if (safeRunId && Object.keys(swarmSlotMap).length === 0) {
+      const restored = readSanitizedSwarmSlots(storageKey, slotCount);
+      if (Object.keys(restored).length > 0) {
+        candidateMap = restored;
+      }
+    }
+
+    const sortedById = activeTasks.slice().sort(function (a, b) {
+      return Number(a.id) - Number(b.id);
+    });
+    const nextMap = Object.create(null);
+    const usedSlots = Object.create(null);
+    const slots = [];
+    for (let i = 0; i < slotCount; i += 1) {
+      slots.push(null);
+    }
+
+    const unassigned = [];
+    for (let i = 0; i < sortedById.length; i += 1) {
+      const t = sortedById[i];
+      const tidStr = String(t.id);
+      const claimed = Object.prototype.hasOwnProperty.call(candidateMap, tidStr)
+        ? candidateMap[tidStr]
+        : -1;
+      if (
+        typeof claimed === "number" &&
+        Number.isInteger(claimed) &&
+        claimed >= 0 &&
+        claimed < slotCount &&
+        !usedSlots[claimed]
+      ) {
+        nextMap[tidStr] = claimed;
+        usedSlots[claimed] = true;
+        slots[claimed] = t;
+      } else {
+        unassigned.push(t);
+      }
+    }
+
+    unassigned.sort(function (a, b) {
+      return compareTasksByOpenAttempt(a, b, attempts);
+    });
+
+    let scanIdx = 0;
+    for (let i = 0; i < unassigned.length; i += 1) {
+      while (scanIdx < slotCount && usedSlots[scanIdx]) {
+        scanIdx += 1;
+      }
+      if (scanIdx >= slotCount) {
+        break;
+      }
+      const t = unassigned[i];
+      nextMap[String(t.id)] = scanIdx;
+      usedSlots[scanIdx] = true;
+      slots[scanIdx] = t;
+    }
+
+    swarmSlotMap = nextMap;
+    if (storageKey) {
+      writeSwarmSlotsToStorage(storageKey, nextMap);
+    }
+    return slots;
+  }
+
+  function findActiveOrchestratorTelemetryAgent() {
+    const keys = Object.keys(swarmActivity);
+    let faultAgent = "";
+    for (let i = 0; i < keys.length; i += 1) {
+      const rec = swarmActivity[keys[i]];
+      if (!rec || rec.role !== "orchestrator" || rec.taskId !== 0 || !rec.agentName) {
+        continue;
+      }
+      if (!rec.settled) {
+        return String(rec.agentName);
+      }
+      if (rec.settledReason === "fault" && !faultAgent) {
+        faultAgent = String(rec.agentName);
+      }
+    }
+    return faultAgent;
   }
 
   function findLiveVerifierEntry(verifyingTasks) {
@@ -4004,26 +4493,116 @@
         }
       }
     }
+    for (let i = 0; i < verifyingTasks.length; i += 1) {
+      const vt = verifyingTasks[i];
+      const vtId = Number(vt.id);
+      for (let j = 0; j < keys.length; j += 1) {
+        const rec = swarmActivity[keys[j]];
+        if (
+          rec &&
+          rec.role === "verifier" &&
+          rec.taskId === vtId &&
+          rec.agentName &&
+          rec.settledReason === "fault"
+        ) {
+          return rec;
+        }
+      }
+    }
     return null;
   }
 
-  function updateSwarmWorkerCard(card, task, verAgent, isLiveRun) {
+  function updateSwarmWorkerCard(card, slotIndex, task, verAgent, isLiveRun, emptyCtx) {
+    const refs = card._workerRefs;
+    const slotLabel = "Slot " + String(slotIndex + 1);
+    if (!task) {
+      if (card.dataset) {
+        delete card.dataset.taskId;
+      }
+      if (typeof card.removeAttribute === "function") {
+        card.removeAttribute("data-task-id");
+      }
+      const ctx = emptyCtx || {};
+      const run = ctx.run || null;
+      const runStatus = ctx.runStatus || "IDLE";
+      const tasksLen = Number(ctx.tasksLen || 0);
+      const finishedCount = Number(ctx.finishedCount || 0);
+      const queuedCount = Number(ctx.queuedCount || 0);
+      const stalledCount = Number(ctx.stalledCount || 0);
+      const stalledOrFailed =
+        runStatus === "FAILED" ||
+        runStatus === "INTERRUPTED" ||
+        (!isLiveRun && stalledCount > 0);
+      const emptyState = stalledOrFailed
+        ? "fault"
+        : runStatus === "COMPLETED" || (tasksLen > 0 && finishedCount === tasksLen)
+          ? "done"
+          : "idle";
+
+      card.className =
+        "swarm-worker-card is-empty-slot state-" +
+        (emptyState === "fault" ? "error" : emptyState);
+      refs.cardTitle.textContent = slotLabel;
+      if (emptyState === "done") {
+        refs.statusBadge.className = "badge badge-ok";
+        refs.statusBadge.textContent = "DONE";
+        refs.ticker.textContent = "All tasks verified";
+      } else if (emptyState === "fault") {
+        refs.statusBadge.className = "badge badge-err";
+        refs.statusBadge.textContent = "FAULT";
+        refs.ticker.textContent = "Run halted";
+      } else {
+        refs.statusBadge.className = "badge badge-neutral";
+        refs.statusBadge.textContent = "IDLE";
+        refs.ticker.textContent =
+          isLiveRun && queuedCount > 0 ? "Waiting for queued task" : "Idle slot";
+      }
+      refs.meta.textContent = run
+        ? String(queuedCount) + " queued | " + String(tasksLen) + " total"
+        : "Ready for parallel dispatch";
+      applyChibiBotAttributes(card, refs.botSvg, {
+        state: emptyState,
+        active: false,
+        role: "worker",
+        adapter: "neutral",
+      });
+      return;
+    }
+
+    const tidStr = String(task.id);
+    card.dataset.taskId = tidStr;
+    card.setAttribute("data-task-id", tidStr);
     const tst = String(task.status || "").toUpperCase();
-    const isVerifying = tst === "VERIFYING";
-    const roleName = isVerifying ? "verifier" : "worker";
-    const agentName = isVerifying
-      ? String(task.verifier_agent || verAgent)
-      : String(task.assigned_agent || task.preferred_agent || "worker");
-    const actDefault = isVerifying ? "validating" : "coding";
-    const detailDefault = isVerifying
-      ? "Verifying #" + String(task.id)
-      : "Working on #" + String(task.id);
+    const taskKeyText = task.task_key ? " " + String(task.task_key) : "";
+    refs.cardTitle.textContent = slotLabel + " | #" + tidStr + taskKeyText;
+    refs.statusBadge.className = "badge " + statusBadgeVariant(tst);
+    refs.statusBadge.textContent = tst;
+
+    if (tst === "VERIFYING") {
+      const verAgentName = String(task.verifier_agent || verAgent || "codex");
+      const handoffWorkerAgent = String(
+        task.assigned_agent || task.preferred_agent || "worker"
+      );
+      card.className = "swarm-worker-card state-handoff is-handoff";
+      refs.ticker.textContent = "Handed off \u2192 " + verAgentName;
+      refs.meta.textContent =
+        "worker: " + handoffWorkerAgent + " \u2192 verifier: " + verAgentName;
+      applyChibiBotAttributes(card, refs.botSvg, {
+        state: "handoff",
+        active: false,
+        role: "worker",
+        adapter: resolveAgentAdapter(handoffWorkerAgent),
+      });
+      return;
+    }
+
+    const workerAgent = String(task.assigned_agent || task.preferred_agent || "worker");
     const live = resolveSwarmRoleActivity(
-      roleName,
+      "worker",
       task.id,
-      agentName,
-      actDefault,
-      detailDefault
+      workerAgent,
+      "coding",
+      "Working on #" + tidStr
     );
     const faultActive =
       live.activity === "retrying" ||
@@ -4035,30 +4614,26 @@
       live.activity +
       (live.active ? " card-active" : "") +
       (faultActive ? " card-fault-active" : "");
-
-    const refs = card._workerRefs;
-    refs.cardTitle.textContent =
-      "#" + String(task.id) + " " + String(task.task_key || "");
-    refs.statusBadge.className = "badge " + statusBadgeVariant(tst);
-    refs.statusBadge.textContent = tst;
-    refs.ticker.textContent = live.detail;
+    refs.ticker.textContent = formatActivityCaption(
+      live.detail,
+      live.activity,
+      "worker"
+    );
     const pathsText = Array.isArray(task.allowed_paths)
       ? task.allowed_paths.join(", ")
       : "*";
-    refs.meta.textContent = roleName + ": " + agentName + " | paths: " + pathsText;
+    refs.meta.textContent = "worker: " + workerAgent + " | paths: " + pathsText;
 
     applyChibiBotAttributes(card, refs.botSvg, {
-      state: resolveChibiBotState(live.activity),
+      state: resolveChibiBotState(live.activity, "worker"),
       active: Boolean(live.active),
-      role: roleName,
-      adapter: resolveAgentAdapter(agentName),
+      role: "worker",
+      adapter: resolveAgentAdapter(workerAgent),
     });
   }
 
-  function buildSwarmWorkerCard(task, verAgent, isLiveRun) {
+  function buildSwarmWorkerCard(slotIndex, task, verAgent, isLiveRun, emptyCtx) {
     const card = document.createElement("article");
-    card.dataset.taskId = String(task.id);
-    card.setAttribute("data-task-id", String(task.id));
 
     const hdr = document.createElement("div");
     hdr.className = "swarm-node-header";
@@ -4087,7 +4662,7 @@
       ticker: ticker,
       meta: meta,
     };
-    updateSwarmWorkerCard(card, task, verAgent, isLiveRun);
+    updateSwarmWorkerCard(card, slotIndex, task, verAgent, isLiveRun, emptyCtx);
     return card;
   }
 
@@ -4101,6 +4676,8 @@
     const tasks = swarmState && Array.isArray(swarmState.tasks) ? swarmState.tasks : [];
     const controls =
       swarmState && Array.isArray(swarmState.controls) ? swarmState.controls : [];
+    const attempts =
+      swarmState && Array.isArray(swarmState.attempts) ? swarmState.attempts : [];
 
     const runStatus = run && run.status ? String(run.status).toUpperCase() : "IDLE";
     const isLiveRun = runStatus === "RUNNING" || runStatus === "PAUSING";
@@ -4115,7 +4692,9 @@
 
     const activeTasks = [];
     const verifyingTasks = [];
+    let runningCount = 0;
     let finishedCount = 0;
+    let queuedCount = 0;
     let redoCount = 0;
     let stalledCount = 0;
     let verifyingCount = 0;
@@ -4128,9 +4707,13 @@
       if (st === "RUNNING" || st === "VERIFYING") {
         activeTasks.push(t);
       }
-      if (st === "VERIFYING") {
+      if (st === "RUNNING") {
+        runningCount += 1;
+      } else if (st === "VERIFYING") {
         verifyingCount += 1;
         verifyingTasks.push(t);
+      } else if (st === "QUEUED") {
+        queuedCount += 1;
       } else if (st === "REDO") {
         redoCount += 1;
       } else if (st === "UNFINISHED" || st === "INTERRUPTED") {
@@ -4140,7 +4723,7 @@
       }
     }
     verifyingTasks.sort(function (a, b) {
-      return Number(a.id) - Number(b.id);
+      return compareTasksByOpenAttempt(a, b, attempts);
     });
 
     let pendingControls = 0;
@@ -4150,54 +4733,131 @@
       }
     }
 
-    const activeTaskSig =
-      activeTasks.length > 0
-        ? activeTasks
-            .map(function (t) {
-              return String(t.id);
-            })
-            .join(",")
-        : "standby";
-    const topoKey = [
-      run ? String(run.id || "") : "",
-      baseOrchAgent,
-      baseVerAgent,
-      activeTaskSig,
-    ].join("|");
+    const configuredSlots = clampInt(
+      (run && run.max_total_workers) ||
+        (lastSwarmConfig && lastSwarmConfig.max_total_workers) ||
+        3,
+      1,
+      6,
+      3
+    );
+    const slotCount = Math.max(configuredSlots, activeTasks.length);
+    const slots = assignSwarmSlots(
+      run ? run.id : null,
+      activeTasks,
+      attempts,
+      slotCount
+    );
+    const topoKey = [run ? String(run.id || "") : "", String(slotCount)].join("|");
 
     // Orchestrator derived state
     const orchTelemetryAgent = isLiveRun ? findActiveOrchestratorTelemetryAgent() : "";
     const orchAgent = orchTelemetryAgent || baseOrchAgent;
-    const orchDefaultAct =
-      runStatus === "RUNNING" && activeTasks.length === 0
-        ? "thinking"
-        : runStatus === "COMPLETED"
+    const orchRec =
+      swarmActivity[makeSwarmActivityKey("orchestrator", 0, orchAgent)] || null;
+    const cycleCount =
+      run && run.cycle_count !== undefined && run.cycle_count !== null
+        ? Number(run.cycle_count)
+        : 0;
+    let orchActivity = "idle";
+    let orchBotState = "idle";
+    let orchActive = false;
+    let orchFaultActive = false;
+    let orchDetail = "Ready to plan swarm";
+    if (isLiveRun) {
+      if (orchRec && orchRec.settledReason === "fault") {
+        orchActivity = orchRec.activity || "error";
+        orchBotState = "fault";
+        orchActive = !orchRec.settled && Boolean(ANIMATED_WORK_STATES[orchActivity]);
+        orchFaultActive = true;
+        const fallbackFault =
+          orchActivity === "retrying"
+            ? "Retrying orchestrator turn"
+            : "Orchestrator error";
+        orchDetail = formatActivityCaption(
+          orchRec.detail || fallbackFault,
+          orchActivity,
+          "orchestrator"
+        );
+      } else if (orchRec && !orchRec.settled) {
+        orchActivity = orchRec.activity || "thinking";
+        orchBotState = resolveChibiBotState(orchActivity, "orchestrator");
+        orchActive = Boolean(ANIMATED_WORK_STATES[orchActivity]);
+        orchFaultActive = false;
+        orchDetail = formatActivityCaption(
+          orchRec.detail,
+          orchActivity,
+          "orchestrator"
+        );
+      } else if (runningCount > 0 || verifyingCount > 0 || runStatus === "PAUSING") {
+        orchActivity = "monitoring";
+        orchBotState = "monitoring";
+        orchActive = true;
+        orchFaultActive = false;
+        orchDetail =
+          runStatus === "PAUSING"
+            ? "Pausing after active batch..."
+            : "Monitoring cycle " +
+              String(cycleCount) +
+              " (" +
+              String(runningCount) +
+              " coding, " +
+              String(verifyingCount) +
+              " verifying)";
+      } else {
+        orchActivity = "thinking";
+        orchBotState = "thinking";
+        orchActive = true;
+        orchFaultActive = false;
+        orchDetail = "Planning cycle " + String(cycleCount);
+      }
+    } else {
+      orchActivity =
+        runStatus === "COMPLETED"
           ? "done"
           : runStatus === "FAILED" || runStatus === "INTERRUPTED"
             ? "error"
             : "idle";
-    const orchDefaultDetail = run
-      ? runStatus === "RUNNING"
-        ? "Orchestrating cycle " + String(run.cycle_count || 0)
-        : "Status: " + runStatus
-      : "Ready to plan swarm";
-    const orchLive = resolveSwarmRoleActivity(
-      "orchestrator",
-      0,
-      orchAgent,
-      orchDefaultAct,
-      orchDefaultDetail
-    );
-    const orchFaultActive =
-      orchLive.activity === "retrying" ||
-      orchLive.activity === "cooldown" ||
-      (orchLive.activity === "error" && isLiveRun);
+      orchBotState = resolveChibiBotState(orchActivity, "orchestrator");
+      orchActive = false;
+      orchFaultActive = false;
+      if (run) {
+        if (
+          (runStatus === "FAILED" || runStatus === "INTERRUPTED") &&
+          orchRec &&
+          orchRec.settledReason === "fault" &&
+          orchRec.detail
+        ) {
+          orchDetail = formatActivityCaption(
+            orchRec.detail,
+            orchActivity,
+            "orchestrator"
+          );
+        } else {
+          orchDetail = "Status: " + runStatus;
+        }
+      }
+    }
 
     // Verifier Precedence Chain
-    const primaryTask = verifyingTasks.length > 0 ? verifyingTasks[0] : null;
     const liveVerEntry = findLiveVerifierEntry(verifyingTasks);
+    let primaryTask = verifyingTasks.length > 0 ? verifyingTasks[0] : null;
+    if (liveVerEntry && verifyingTasks.length > 0) {
+      for (let i = 0; i < verifyingTasks.length; i += 1) {
+        if (Number(verifyingTasks[i].id) === Number(liveVerEntry.taskId)) {
+          primaryTask = verifyingTasks[i];
+          break;
+        }
+      }
+    }
+    const primaryLiveVer =
+      liveVerEntry &&
+      primaryTask &&
+      Number(liveVerEntry.taskId) === Number(primaryTask.id)
+        ? liveVerEntry
+        : null;
     const verDisplayAgent = String(
-      (liveVerEntry && liveVerEntry.agentName) ||
+      (primaryLiveVer && primaryLiveVer.agentName) ||
         (primaryTask && primaryTask.verifier_agent) ||
         (run && run.verifier_agent) ||
         standbyVerAgent ||
@@ -4208,26 +4868,38 @@
     let verFaultActive = false;
     let verStateClass = "idle";
     let verTickerText = "Standby";
-    if (verifyingCount > 0) {
-      verBotState =
-        liveVerEntry && liveVerEntry.activity === "retrying" ? "fault" : "verifying";
-      verBotActive = liveVerEntry
-        ? !liveVerEntry.settled && Boolean(ANIMATED_WORK_STATES[liveVerEntry.activity])
-        : true;
-      verFaultActive = Boolean(
-        liveVerEntry &&
-          (liveVerEntry.activity === "retrying" ||
-            liveVerEntry.activity === "cooldown" ||
-            (liveVerEntry.activity === "error" && isLiveRun))
+    if (verifyingCount > 0 && primaryTask) {
+      const rawVerAct =
+        primaryLiveVer && primaryLiveVer.activity
+          ? String(primaryLiveVer.activity)
+          : "validating";
+      const verIsFault = Boolean(
+        primaryLiveVer &&
+          (primaryLiveVer.settledReason === "fault" ||
+            rawVerAct === "retrying" ||
+            rawVerAct === "cooldown" ||
+            rawVerAct === "error")
       );
-      verStateClass =
-        liveVerEntry && liveVerEntry.activity ? liveVerEntry.activity : "validating";
-      verTickerText =
-        liveVerEntry && liveVerEntry.detail
-          ? liveVerEntry.detail
+      verBotState = verIsFault ? "fault" : "verifying";
+      verBotActive = verBotState === "verifying";
+      verFaultActive = Boolean(
+        primaryLiveVer &&
+          (rawVerAct === "retrying" ||
+            rawVerAct === "cooldown" ||
+            (rawVerAct === "error" && isLiveRun))
+      );
+      verStateClass = rawVerAct;
+      const rawVerDetail =
+        primaryLiveVer && primaryLiveVer.detail
+          ? primaryLiveVer.detail
           : "Verifying #" +
             String(primaryTask.id) +
             (primaryTask.task_key ? " " + String(primaryTask.task_key) : "");
+      verTickerText = formatActivityCaption(
+        rawVerDetail,
+        verStateClass,
+        "verifier"
+      );
     } else if (
       runStatus === "FAILED" ||
       runStatus === "INTERRUPTED" ||
@@ -4251,21 +4923,24 @@
 
     const tier1 = deriveTier1StatusBadge(swarmState);
     const crossCli = deriveCrossCliSummary(swarmState);
-    const standbyBotState =
-      runStatus === "FAILED" || runStatus === "INTERRUPTED" || stalledCount > 0
-        ? "fault"
-        : runStatus === "COMPLETED" || (tasks.length > 0 && finishedCount === tasks.length)
-          ? "done"
-          : "idle";
+    const emptyCtx = {
+      run: run,
+      runStatus: runStatus,
+      isLiveRun: isLiveRun,
+      tasksLen: tasks.length,
+      queuedCount: queuedCount,
+      finishedCount: finishedCount,
+      stalledCount: stalledCount,
+    };
 
     function patchTopologyInPlace(refs) {
       refs.orchNode.className =
         "swarm-node swarm-node-orchestrator state-" +
-        orchLive.activity +
-        (orchLive.active ? " card-active" : "") +
+        orchActivity +
+        (orchActive ? " card-active" : "") +
         (orchFaultActive ? " card-fault-active" : "");
       refs.orchBadge.textContent = orchAgent;
-      refs.orchTicker.textContent = orchLive.detail;
+      refs.orchTicker.textContent = orchDetail;
       refs.orchMeta.textContent = run
         ? "Cycle " +
           String(run.cycle_count || 0) +
@@ -4273,8 +4948,8 @@
           String(run.total_llm_turns || 0)
         : "Select roles and click Run Swarm";
       applyChibiBotAttributes(refs.orchNode, refs.orchSvg, {
-        state: resolveChibiBotState(orchLive.activity),
-        active: Boolean(orchLive.active),
+        state: orchBotState,
+        active: Boolean(orchActive),
         role: "orchestrator",
         adapter: resolveAgentAdapter(orchAgent),
       });
@@ -4285,28 +4960,15 @@
         verifyingCount > 0 || (isLiveRun && finishedCount > 0)
       );
 
-      if (activeTasks.length === 0 && refs.standbyCard) {
-        refs.standbyCard.className =
-          "swarm-worker-card state-" +
-          (standbyBotState === "fault" ? "error" : standbyBotState);
-        refs.standbyNote.textContent = run
-          ? "No active worker turns (" + String(tasks.length) + " tasks)"
-          : "No swarm tasks queued yet";
-        applyChibiBotAttributes(refs.standbyCard, refs.standbySvg, {
-          state: standbyBotState,
-          active: false,
-          role: "worker",
-          adapter: "neutral",
-        });
-      } else {
-        for (let i = 0; i < activeTasks.length; i += 1) {
-          updateSwarmWorkerCard(
-            refs.workerCards[i],
-            activeTasks[i],
-            baseVerAgent,
-            isLiveRun
-          );
-        }
+      for (let i = 0; i < slotCount; i += 1) {
+        updateSwarmWorkerCard(
+          refs.workerCards[i],
+          i,
+          slots[i],
+          baseVerAgent,
+          isLiveRun,
+          emptyCtx
+        );
       }
 
       refs.verNode.className =
@@ -4324,6 +4986,18 @@
       } else {
         refs.verCrossCliBadge.className = "badge badge-neutral hidden";
         refs.verCrossCliBadge.textContent = "";
+      }
+      if (verifyingTasks.length > 1 && primaryTask) {
+        refs.verQueueBadge.className = "badge badge-warn swarm-queue-badge";
+        refs.verQueueBadge.textContent =
+          "#" +
+          String(primaryTask.id) +
+          " active (+" +
+          String(verifyingTasks.length - 1) +
+          " queued)";
+      } else {
+        refs.verQueueBadge.className = "badge badge-neutral swarm-queue-badge hidden";
+        refs.verQueueBadge.textContent = "";
       }
       refs.verMeta.textContent =
         "Finished: " + String(finishedCount) + " / " + String(tasks.length);
@@ -4383,31 +5057,20 @@
 
     const conduit1 = buildConduitNode();
 
-    // Center: Multi-CLI Worker Pool
+    // Center: Fixed Slot Bay Worker Pool
     const pool = document.createElement("div");
     pool.className = "swarm-worker-pool";
-    let standbyCard = null;
-    let standbySvg = null;
-    let standbyNote = null;
     const workerCards = [];
-    if (activeTasks.length === 0) {
-      standbyCard = document.createElement("article");
-      const standbyTitle = document.createElement("div");
-      standbyTitle.className = "cyber-card-name";
-      standbyTitle.textContent = "Multi-CLI Worker Pool";
-      standbyCard.appendChild(standbyTitle);
-      standbySvg = buildChibiBotSvg();
-      standbyCard.appendChild(standbySvg);
-      standbyNote = document.createElement("div");
-      standbyNote.className = "stage-activity-ticker";
-      standbyCard.appendChild(standbyNote);
-      pool.appendChild(standbyCard);
-    } else {
-      for (let i = 0; i < activeTasks.length; i += 1) {
-        const wCard = buildSwarmWorkerCard(activeTasks[i], baseVerAgent, isLiveRun);
-        workerCards.push(wCard);
-        pool.appendChild(wCard);
-      }
+    for (let i = 0; i < slotCount; i += 1) {
+      const wCard = buildSwarmWorkerCard(
+        i,
+        slots[i],
+        baseVerAgent,
+        isLiveRun,
+        emptyCtx
+      );
+      workerCards.push(wCard);
+      pool.appendChild(wCard);
     }
 
     const conduit2 = buildConduitNode();
@@ -4435,8 +5098,10 @@
     verBadges.className = "swarm-node-badges";
     const verTier1Badge = makeBadge("Tier 1: " + tier1.text, tier1.variant);
     const verCrossCliBadge = makeBadge("", "badge-neutral hidden");
+    const verQueueBadge = makeBadge("", "badge-neutral swarm-queue-badge hidden");
     verBadges.appendChild(verTier1Badge);
     verBadges.appendChild(verCrossCliBadge);
+    verBadges.appendChild(verQueueBadge);
     verNode.appendChild(verBadges);
 
     const verMeta = document.createElement("div");
@@ -4465,9 +5130,6 @@
       orchMeta: orchMeta,
       conduit1: conduit1,
       conduit2: conduit2,
-      standbyCard: standbyCard,
-      standbySvg: standbySvg,
-      standbyNote: standbyNote,
       workerCards: workerCards,
       verNode: verNode,
       verBadge: verBadge,
@@ -4475,6 +5137,7 @@
       verTicker: verTicker,
       verTier1Badge: verTier1Badge,
       verCrossCliBadge: verCrossCliBadge,
+      verQueueBadge: verQueueBadge,
       verMeta: verMeta,
       verSub: verSub,
       redoArcRow: redoArcRow,
@@ -4985,6 +5648,11 @@
       swarmState.run && swarmState.run.id ? String(swarmState.run.id) : null;
     if (!nextRunId || (lastSwarmRunId !== null && nextRunId !== lastSwarmRunId)) {
       swarmActivity = Object.create(null);
+      if (lastSwarmRunId !== null && lastSwarmRunId !== nextRunId) {
+        clearSwarmSlotStorage(lastSwarmRunId);
+      }
+      swarmSlotMap = Object.create(null);
+      swarmSlotRunId = null;
     }
     lastSwarmRunId = nextRunId;
     lastSwarmState = swarmState;
@@ -5052,9 +5720,48 @@
       const act = typeof entry.activity === "string" ? entry.activity.trim() : "";
       const isReplay = entry.replay === true;
       const isTerminal = act === "done" || act === "error";
+      const swarmKey = makeSwarmActivityKey(roleKey, taskIdNum, name);
+
       if (isReplay && isTerminal) {
+        const allowed =
+          (lastSwarmState &&
+            isSwarmEntryAllowed(roleKey, taskIdNum, name, lastSwarmState)) ||
+          Boolean(swarmActivity[swarmKey]);
+        if (!allowed) {
+          return;
+        }
+        if (act === "done") {
+          const existingKeys = Object.keys(swarmActivity);
+          for (let i = 0; i < existingKeys.length; i += 1) {
+            const k = existingKeys[i];
+            const prev = swarmActivity[k];
+            if (
+              prev &&
+              prev.role === roleKey &&
+              prev.taskId === taskIdNum &&
+              prev.agentName !== name
+            ) {
+              delete swarmActivity[k];
+            }
+          }
+        }
+        swarmActivity[swarmKey] = {
+          role: roleKey,
+          taskId: taskIdNum,
+          agentName: name,
+          activity: act,
+          detail: typeof entry.detail === "string" ? entry.detail : "",
+          subActivity:
+            typeof entry.sub_activity === "string" ? entry.sub_activity : "",
+          settled: true,
+          settledReason: act === "error" ? "fault" : "done",
+        };
+        if (lastSwarmState) {
+          renderSwarmTopology(lastSwarmState);
+        }
         return;
       }
+
       if (!lastSwarmState) {
         if (isReplay || isTerminal) {
           return;
@@ -5062,21 +5769,36 @@
       } else if (!isSwarmEntryAllowed(roleKey, taskIdNum, name, lastSwarmState)) {
         return;
       }
+
       if (act) {
+        const isFaultAct =
+          act === "error" || act === "retrying" || act === "cooldown";
+        const isNonFaultActive =
+          Boolean(ANIMATED_WORK_STATES[act]) && !isFaultAct;
+        const settledReason = isFaultAct
+          ? "fault"
+          : act === "done"
+            ? "done"
+            : null;
+
         const existingKeys = Object.keys(swarmActivity);
         for (let i = 0; i < existingKeys.length; i += 1) {
-          const prev = swarmActivity[existingKeys[i]];
+          const k = existingKeys[i];
+          const prev = swarmActivity[k];
           if (
             prev &&
-            !prev.settled &&
             prev.role === roleKey &&
             prev.taskId === taskIdNum &&
             prev.agentName !== name
           ) {
-            prev.settled = true;
+            if (isNonFaultActive || act === "done") {
+              delete swarmActivity[k];
+            } else if (!prev.settled) {
+              prev.settled = true;
+            }
           }
         }
-        const swarmKey = makeSwarmActivityKey(roleKey, taskIdNum, name);
+
         swarmActivity[swarmKey] = {
           role: roleKey,
           taskId: taskIdNum,
@@ -5086,6 +5808,7 @@
           subActivity:
             typeof entry.sub_activity === "string" ? entry.sub_activity : "",
           settled: isTerminal,
+          settledReason: settledReason,
         };
         if (lastSwarmState) {
           renderSwarmTopology(lastSwarmState);

@@ -564,6 +564,27 @@ function makeStudioTabsAndPanels(elements) {
   }
   return tabElements;
 }
+
+function makeSessionStorageStub() {
+  const store = Object.create(null);
+  return {
+    getItem(k) {
+      const key = String(k);
+      return Object.prototype.hasOwnProperty.call(store, key) ? store[key] : null;
+    },
+    setItem(k, v) {
+      store[String(k)] = String(v);
+    },
+    removeItem(k) {
+      delete store[String(k)];
+    },
+    clear() {
+      for (const k of Object.keys(store)) {
+        delete store[k];
+      }
+    },
+  };
+}
 """
 
 
@@ -2622,9 +2643,12 @@ const fetch = (url) => {
   return Promise.reject(new Error("Unexpected fetch: " + url));
 };
 
+const sessionStorage = makeSessionStorageStub();
+
 const context = {
   document,
   window: { matchMedia: () => ({ matches: false, addEventListener() {} }), innerWidth: 1280 },
+  sessionStorage,
   EventSource: FakeEventSource,
   fetch,
   Date,
@@ -3172,9 +3196,12 @@ const fetch = (url) => {
   return Promise.reject(new Error("Unexpected fetch: " + url));
 };
 
+const sessionStorage = makeSessionStorageStub();
+
 const context = {
   document,
   window: { matchMedia: () => ({ matches: false, addEventListener() {} }), innerWidth: 1280 },
+  sessionStorage,
   EventSource: FakeEventSource,
   fetch,
   Date,
@@ -3921,9 +3948,12 @@ const fetch = (url, opts = {}) => {
   return Promise.reject(new Error("Unexpected fetch: " + method + " " + url));
 };
 
+const sessionStorage = makeSessionStorageStub();
+
 const context = {
   document,
   window: { matchMedia: () => ({ matches: false, addEventListener() {} }), innerWidth: 1280 },
+  sessionStorage,
   EventSource: FakeEventSource,
   fetch,
   Date,
@@ -4509,9 +4539,17 @@ function assertCleanFeedback(expectedSubstring, expectedClass) {
   const afterWorkerCard = collectByClass(elements["swarm-topology"], "swarm-worker-card")[0];
   const afterWorkerSvg = collectByClass(afterWorkerCard, "chibi-bot-svg")[0];
   assert.strictEqual(afterWorkerSvg, initialWorkerSvg, "SVG DOM must reconcile in place");
-  assert.strictEqual(afterWorkerCard.getAttribute("data-bot-role"), "verifier");
-  assert.strictEqual(afterWorkerCard.getAttribute("data-bot-state"), "verifying");
+  assert.strictEqual(afterWorkerCard.getAttribute("data-bot-role"), "worker");
+  assert.strictEqual(afterWorkerCard.getAttribute("data-bot-state"), "handoff");
+  assert.strictEqual(afterWorkerCard.getAttribute("data-bot-active"), "false");
+  assert.ok(afterWorkerCard.textContent.includes("Handed off"), "VERIFYING worker slot must show Handed off caption");
+  assert.strictEqual(
+    collectMatchingFromTrees('[data-bot-role="verifier"]').filter((n) => n.tagName !== "SVG").length,
+    1,
+    ".swarm-node-verifier must be the sole host with data-bot-role=verifier"
+  );
   assert.ok(verNode.textContent.includes("claude"), "Verifier precedence chain must reflect primaryTask.verifier_agent");
+  assert.strictEqual(verNode.getAttribute("data-bot-role"), "verifier");
   assert.strictEqual(verNode.getAttribute("data-bot-state"), "verifying");
 
   // Verifier live telemetry precedence & ownership checks
@@ -5025,9 +5063,12 @@ const fetch = (url, opts = {}) => {
   return Promise.reject(new Error("Unexpected fetch: " + method + " " + url));
 };
 
+const sessionStorage = makeSessionStorageStub();
+
 const context = {
   document,
   window: { matchMedia: () => ({ matches: false, addEventListener() {} }), innerWidth: 1280 },
+  sessionStorage,
   EventSource: FakeEventSource,
   fetch,
   Date,
@@ -5291,6 +5332,816 @@ function collectByClass(root, cls) {
   leasedSnap.lease_active = true;
   latestEventSource.emit("snapshot", { data: JSON.stringify(leasedSnap) });
   assert.strictEqual(elements["check-health-btn"].disabled, true);
+
+  console.log("PASS");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    _run_app_js_in_node(node_script)
+
+
+def test_wave9_task5_role_chassis_and_css_contracts() -> None:
+    css = (STATIC_DIR / "styles.css").read_text(encoding="utf-8")
+    hidden_match = re.search(r"\.hidden\s*\{\s*display\s*:\s*none\s*;\s*\}", css)
+    assert hidden_match is not None, "Missing .hidden { display: none; } rule"
+    trailing_css = css[hidden_match.end() :]
+    assert not re.search(r"\bdisplay\s*:", trailing_css), (
+        "Found display: declaration after .hidden rule in styles.css"
+    )
+    leading_css = css[: hidden_match.start()]
+
+    for selector in (
+        ".chibi-orch-wing",
+        ".chibi-orch-holo",
+        ".chibi-orch-baton",
+        ".chibi-monitor-visor",
+        ".chibi-worker-brow",
+        ".chibi-worker-pauldron",
+        ".chibi-handoff-visor",
+        ".chibi-verifier-hood",
+        ".chibi-verifier-chevron",
+        ".chibi-verifier-tablet",
+        ".swarm-worker-card.is-handoff",
+        ".swarm-worker-card.is-empty-slot",
+        ".swarm-queue-badge",
+        '[data-bot-state="monitoring"]',
+        '[data-bot-state="handoff"]',
+    ):
+        assert selector in leading_css, f"Missing {selector} before .hidden in styles.css"
+
+    for kf_name in (
+        "rika-orch-hover",
+        "rika-baton-wave",
+        "rika-forge-bob",
+        "rika-forge-swing",
+        "rika-verify-sway",
+        "rika-quill-sway",
+    ):
+        assert re.search(rf"@keyframes\s+{re.escape(kf_name)}\b", leading_css), (
+            f"Missing @keyframes {kf_name} before .hidden in styles.css"
+        )
+
+
+def test_app_js_task5_fixed_slot_bay_monitoring_replay_and_choreography() -> None:
+    node_script = """
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const elements = {};
+for (const id of [
+  "action-feedback",
+  "sse-badge",
+  "room-name-badge",
+  "room-phase",
+  "room-status",
+  "room-round",
+  "room-decisions-rev",
+  "room-quorum",
+  "agent-list",
+  "decisions-list",
+  "decisions-md-view",
+  "rounds-list",
+  "brief-content",
+  "artifacts-list",
+  "worktrees-list",
+  "events-list",
+  "sse-stream-feed",
+  "heartbeat-meta",
+  "motion-toggle-btn",
+  "model-cache-badge",
+  "stage-phase-banner",
+  "stage-mode-toggle-btn",
+  "cyber-dojo-stage",
+  "sse-console-details",
+  "inspector-title",
+  "inspector-output",
+  "detect-models-btn",
+  "check-health-btn",
+  "refresh-state-btn",
+  "toggle-decisions-view-btn",
+  "clear-stream-btn",
+  "inspector-clear-btn",
+  "council-form",
+  "council-task",
+  "council-allow-partial",
+  "critique-form",
+  "critique-fresh",
+  "critique-allow-partial",
+  "retry-form",
+  "retry-force",
+  "bakeoff-form",
+  "bakeoff-spec",
+  "bakeoff-allow-dirty",
+  "clean-form",
+  "clean-all",
+  "lock-form",
+  "lock-title",
+  "lock-body",
+  "lock-supersedes",
+  "swarm-form",
+  "swarm-goal",
+  "swarm-review-plan",
+  "swarm-orchestrator-select",
+  "swarm-verifier-select",
+  "swarm-max-workers",
+  "swarm-per-cli-cap",
+  "swarm-test-parallel",
+  "swarm-concurrency-hint",
+  "swarm-controls-bar",
+  "swarm-run-meta",
+  "swarm-cockpit",
+  "swarm-topology",
+  "swarm-queue-rail",
+  "swarm-tasks-list",
+  "swarm-promote-merge",
+  "swarm-promote-partial",
+  "swarm-attempts-list",
+  "swarm-board-pre",
+  "swarm-tier1-badge",
+  "swarm-inject-form",
+  "swarm-inject-title",
+  "swarm-inject-desc",
+  "swarm-inject-paths",
+  "swarm-inject-deps",
+  "swarm-inject-preferred",
+  "swarm-edit-form",
+  "swarm-edit-task-id",
+  "swarm-edit-title",
+  "swarm-edit-desc",
+  "swarm-edit-paths",
+  "swarm-edit-priority",
+  "swarm-override-form",
+  "swarm-override-task-id",
+  "swarm-override-status",
+  "swarm-override-reason",
+  "swarm-override-approve",
+]) {
+  const tag = id.endsWith("-select") || id === "swarm-inject-preferred" || id === "swarm-override-status"
+    ? "select"
+    : id === "swarm-max-workers" || id === "swarm-per-cli-cap" || id === "swarm-test-parallel"
+      ? "input"
+      : id === "swarm-concurrency-hint"
+        ? "span"
+        : id.endsWith("-form")
+          ? "form"
+          : id.endsWith("-btn")
+            ? "button"
+            : "div";
+  elements[id] = makeElement(tag);
+  elements[id].id = id;
+}
+
+elements["swarm-max-workers"].type = "number";
+elements["swarm-max-workers"].value = "3";
+elements["swarm-per-cli-cap"].type = "number";
+elements["swarm-per-cli-cap"].value = "1";
+elements["swarm-test-parallel"].type = "checkbox";
+elements["swarm-concurrency-hint"].className = "meta-text swarm-concurrency-hint hidden";
+elements["action-feedback"].className = "feedback-banner hidden";
+elements["stage-phase-banner"].className = "stage-phase-banner phase-init";
+elements["swarm-cockpit"].className = "swarm-cockpit hidden";
+elements["swarm-controls-bar"].className = "swarm-controls-bar hidden";
+
+for (const [btnId, actionName] of [
+  ["swarm-start-btn", "start"],
+  ["swarm-config-btn", "config"],
+  ["swarm-pause-btn", "pause"],
+  ["swarm-pause-now-btn", "pause_immediate"],
+  ["swarm-resume-btn", "resume"],
+  ["swarm-cancel-btn", "cancel"],
+  ["swarm-inject-open-btn", "inject"],
+  ["swarm-promote-btn", "promote"],
+  ["swarm-clean-btn", "clean"],
+]) {
+  const btn = makeElement("button");
+  btn.id = btnId;
+  btn.setAttribute("data-swarm-action", actionName);
+  elements[btnId] = btn;
+}
+
+const tabElements = makeStudioTabsAndPanels(elements);
+
+function collectMatchingFromTrees(selector) {
+  const visited = new Set();
+  const matches = [];
+  function walk(node) {
+    if (!node || visited.has(node)) return;
+    visited.add(node);
+    if (_nodeMatchesSelector(node, selector)) {
+      matches.push(node);
+    }
+    for (const ch of node.childNodes || []) {
+      walk(ch);
+    }
+  }
+  for (const key of Object.keys(elements)) {
+    walk(elements[key]);
+  }
+  return matches;
+}
+
+const bodyEl = makeElement("body");
+const docListeners = {};
+const document = {
+  body: bodyEl,
+  getElementById(id) {
+    if (!elements[id]) elements[id] = makeElement();
+    return elements[id];
+  },
+  createElement(tag) {
+    return makeElement(tag);
+  },
+  createElementNS(ns, tag) {
+    return makeElement(tag);
+  },
+  querySelectorAll(selector) {
+    if (selector === '[role="tab"]') return tabElements;
+    if (selector === "button[data-action]") return [];
+    return collectMatchingFromTrees(selector);
+  },
+  addEventListener(type, fn) {
+    (docListeners[type] ||= []).push(fn);
+  },
+};
+
+let latestEventSource = null;
+function FakeEventSource(url) {
+  this.url = url;
+  this.listeners = {};
+  this.readyState = 1;
+  latestEventSource = this;
+}
+FakeEventSource.CLOSED = 2;
+FakeEventSource.prototype.addEventListener = function (type, fn) {
+  (this.listeners[type] ||= []).push(fn);
+};
+FakeEventSource.prototype.emit = function (type, ev) {
+  for (const fn of this.listeners[type] || []) {
+    fn(ev);
+  }
+};
+FakeEventSource.prototype.close = function () {
+  this.readyState = 2;
+};
+
+let currentState = {
+  room: { name: "dojo", phase: "LOCKED", status: "IDLE", current_round: 2, decisions_rev: 1 },
+  quorum: { min_quorum: 2, effective_quorum: 2 },
+  lease_active: true,
+  brief_md: "# Brief",
+  decisions_md: "",
+  decisions: [],
+  agents: [
+    {
+      name: "agy",
+      adapter: "agy",
+      enabled: true,
+      status: "READY",
+      turns: 1,
+      total_turns: 2,
+      cooldown_until: null,
+      last_error: null,
+      configured_model: "gemini-4-neon",
+      configured_effort: null,
+      reported_model: null,
+      configurable: true,
+      effort_options: [],
+      is_running: true,
+      active_command: null,
+    },
+    {
+      name: "codex",
+      adapter: "codex",
+      enabled: true,
+      status: "READY",
+      turns: 1,
+      total_turns: 1,
+      cooldown_until: null,
+      last_error: null,
+      configured_model: "gpt-5.3-codex",
+      configured_effort: null,
+      reported_model: null,
+      configurable: true,
+      effort_options: [],
+      is_running: false,
+      active_command: null,
+    },
+    {
+      name: "claude",
+      adapter: "claude",
+      enabled: true,
+      status: "READY",
+      turns: 0,
+      total_turns: 0,
+      cooldown_until: null,
+      last_error: null,
+      configured_model: "sonnet",
+      configured_effort: null,
+      reported_model: null,
+      configurable: true,
+      effort_options: [],
+      is_running: false,
+      active_command: null,
+    },
+  ],
+  rounds: [],
+  events: [],
+  artifacts: [],
+  worktrees: [],
+};
+
+let initialSwarmPayload = { run: null, tasks: [], controls: [], attempts: [], board_md: "" };
+
+const fetch = (url) => {
+  if (url === "/api/state") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => JSON.parse(JSON.stringify(currentState)),
+    });
+  }
+  if (url === "/api/swarm") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => JSON.parse(JSON.stringify(initialSwarmPayload)),
+    });
+  }
+  if (url === "/api/models/discover") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ cached: false, discovered_at: null, agents: null }),
+    });
+  }
+  if (url === "/api/swarm/config") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        orchestrator_agent: "agy",
+        verifier_agent: "codex",
+        max_concurrent_per_cli: 1,
+        max_total_workers: 3,
+        test_parallel: false,
+      }),
+    });
+  }
+  return Promise.reject(new Error("Unexpected fetch: " + url));
+};
+
+const sessionStorage = makeSessionStorageStub();
+
+const context = {
+  document,
+  window: { matchMedia: () => ({ matches: false, addEventListener() {} }), innerWidth: 1280 },
+  sessionStorage,
+  EventSource: FakeEventSource,
+  fetch,
+  Date,
+  JSON,
+  String,
+  Number,
+  Boolean,
+  Array,
+  Object,
+  Promise,
+  encodeURIComponent,
+  decodeURIComponent,
+};
+
+vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), context);
+
+function collectByClass(root, cls) {
+  const out = [];
+  if (root.classList && root.classList.contains(cls)) out.push(root);
+  for (const ch of root.childNodes || []) {
+    out.push(...collectByClass(ch, cls));
+  }
+  return out;
+}
+
+function collectByTag(root, tag) {
+  const out = [];
+  if (root.tagName === tag.toUpperCase()) out.push(root);
+  for (const ch of root.childNodes || []) {
+    out.push(...collectByTag(ch, tag));
+  }
+  return out;
+}
+
+function findFirstByClass(root, cls) {
+  return collectByClass(root, cls)[0] || null;
+}
+
+(async () => {
+  for (const fn of docListeners["DOMContentLoaded"] || []) fn();
+  await new Promise((r) => setTimeout(r, 20));
+
+  // 1) Distinct role chassis SVG classes retained alongside all 16 Wave 8 classes
+  const councilSvgs = collectByClass(elements["cyber-dojo-stage"], "chibi-bot-svg");
+  assert.strictEqual(councilSvgs.length, 3);
+  for (const svg of councilSvgs) {
+    assert.strictEqual(svg.getAttribute("viewBox"), "0 0 180 140");
+    assert.strictEqual(collectByTag(svg, "defs").length, 0);
+    for (const cls of [
+      "chibi-body-group",
+      "chibi-core",
+      "chibi-think-ring",
+      "chibi-verify-ring",
+      "chibi-fume-1",
+      "chibi-fume-2",
+      "chibi-fume-3",
+      "chibi-smoke-1",
+      "chibi-smoke-2",
+      "chibi-smoke-3",
+      "chibi-spark",
+      "chibi-role-council",
+      "chibi-role-orchestrator",
+      "chibi-role-worker",
+      "chibi-role-verifier",
+      "chibi-fault-visor",
+      "chibi-orch-wing",
+      "chibi-orch-holo",
+      "chibi-orch-baton",
+      "chibi-monitor-visor",
+      "chibi-worker-brow",
+      "chibi-worker-pauldron",
+      "chibi-handoff-visor",
+      "chibi-verifier-hood",
+      "chibi-verifier-chevron",
+      "chibi-verifier-tablet",
+    ]) {
+      assert.ok(findFirstByClass(svg, cls), "Missing SVG class ." + cls);
+    }
+  }
+
+  // Council role-locked states & captions
+  const agyCouncilCard = collectByClass(elements["cyber-dojo-stage"], "cyber-card").find((c) => c.dataset.agent === "agy");
+  for (const [act, rawDetail, expectedState, expectedCaption] of [
+    ["reading", "read_file", "thinking", "Reading repo"],
+    ["thinking", "mcp_tool_call", "thinking", "Inspecting context"],
+    ["testing", "command_execution", "verifying", "Checking repo"],
+    ["thinking", "reasoning", "thinking", "Reasoning..."],
+    ["validating", "Checks passed (exit 0)", "verifying", "Checks passed (exit 0)"],
+  ]) {
+    latestEventSource.emit("stream", {
+      data: JSON.stringify({
+        agent_name: "agy",
+        kind: "tool",
+        text: rawDetail,
+        timestamp: "2026-12-18T00:00:01Z",
+        activity: act,
+        detail: rawDetail,
+        replay: false,
+      }),
+    });
+    assert.strictEqual(agyCouncilCard.getAttribute("data-bot-state"), expectedState);
+    assert.strictEqual(findFirstByClass(agyCouncilCard, "stage-activity-ticker").textContent, expectedCaption);
+  }
+
+  // 2) Fixed Slot Bay: sanitized sessionStorage restoration, duplicate/bad entry rejection, empty-slot attributes, and SVG identity
+  sessionStorage.setItem(
+    "rika.swarmSlots.sw-bay",
+    JSON.stringify({
+      "1": 1,
+      "2": 1,
+      "99": 0,
+      "bad": 2,
+      "3": -1,
+      "4": 9,
+      "5": 1.5,
+      "6": "0",
+    })
+  );
+
+  const baySwarm = {
+    run: {
+      id: "sw-bay",
+      status: "RUNNING",
+      orchestrator_agent: "agy",
+      verifier_agent: "codex",
+      max_total_workers: 3,
+      cycle_count: 2,
+      total_llm_turns: 4,
+      integration_branch: "rika/swarm/sw-bay/integration",
+    },
+    tasks: [
+      { id: 1, task_key: "t1", status: "RUNNING", assigned_agent: "agy", verifier_agent: null, allowed_paths: ["src/a.py"] },
+      { id: 2, task_key: "t2", status: "RUNNING", assigned_agent: "codex", verifier_agent: null, allowed_paths: ["src/b.py"] },
+      { id: 5, task_key: "t5", status: "QUEUED", assigned_agent: null, verifier_agent: null, allowed_paths: ["src/c.py"] },
+    ],
+    controls: [],
+    attempts: [
+      { id: 12, task_id: 1, outcome: "RUNNING", finished_at: null, started_at: "2026-12-18T00:00:02Z" },
+      { id: 10, task_id: 2, outcome: "RUNNING", finished_at: null, started_at: "2026-12-18T00:00:01Z" },
+    ],
+    board_md: "",
+  };
+  latestEventSource.emit("swarm", { data: JSON.stringify(baySwarm) });
+
+  let slotCards = collectByClass(elements["swarm-topology"], "swarm-worker-card");
+  assert.strictEqual(slotCards.length, 3, "Fixed Slot Bay must render max_total_workers=3 slots");
+  // Task 1 restored to Slot 1 (index 1); duplicate Task 2 reassigned to lowest unoccupied Slot 0; Slot 2 is empty
+  assert.strictEqual(slotCards[1].dataset.taskId, "1");
+  assert.strictEqual(slotCards[1].getAttribute("data-task-id"), "1");
+  assert.strictEqual(slotCards[0].dataset.taskId, "2");
+  assert.strictEqual(slotCards[0].getAttribute("data-task-id"), "2");
+  assert.strictEqual(slotCards[2].dataset.taskId, undefined);
+  assert.strictEqual(slotCards[2].getAttribute("data-task-id"), null);
+  assert.strictEqual(slotCards[2].classList.contains("is-empty-slot"), true);
+  assert.ok(slotCards[2].textContent.includes("Waiting for queued task"));
+  assert.ok(slotCards[2].textContent.includes("1 queued | 3 total"));
+
+  // Worker role-locked states & captions
+  for (const [act, rawDetail, expectedState, expectedCaption] of [
+    ["thinking", "Reasoning...", "coding", "Analyzing task"],
+    ["reading", "read_file", "coding", "Reading files"],
+    ["coding", "edit_file", "coding", "Editing code"],
+    ["coding", "mcp_tool_call", "coding", "Using tool"],
+    ["coding", "Drafting output", "coding", "Writing changes"],
+    ["thinking", "Turn started", "coding", "Starting task"],
+    ["testing", "command_execution", "verifying", "Running checks"],
+    ["coding", "   ", "coding", "coding"],
+    ["retrying", "Retrying worker turn", "fault", "Retrying worker turn"],
+  ]) {
+    latestEventSource.emit("stream", {
+      data: JSON.stringify({
+        agent_name: "agy",
+        role: "worker",
+        task_id: 1,
+        kind: "tool",
+        text: rawDetail,
+        timestamp: "2026-12-18T00:00:10Z",
+        activity: act,
+        detail: rawDetail,
+        replay: false,
+      }),
+    });
+    assert.strictEqual(slotCards[1].getAttribute("data-bot-role"), "worker");
+    assert.strictEqual(slotCards[1].getAttribute("data-bot-state"), expectedState);
+    assert.strictEqual(findFirstByClass(slotCards[1], "stage-activity-ticker").textContent, expectedCaption);
+  }
+
+  // Transition Task 1 RUNNING -> VERIFYING: same slot 1, same SVG node, handoff pose, empty slot stays IDLE despite stalled task while live
+  const slot1SvgBefore = findFirstByClass(slotCards[1], "chibi-bot-svg");
+  baySwarm.tasks[0].status = "VERIFYING";
+  baySwarm.tasks[0].verifier_agent = "claude";
+  baySwarm.tasks.push({ id: 6, task_key: "t6", status: "UNFINISHED", assigned_agent: "claude", verifier_agent: null, allowed_paths: ["src/d.py"] });
+  latestEventSource.emit("swarm", { data: JSON.stringify(baySwarm) });
+
+  slotCards = collectByClass(elements["swarm-topology"], "swarm-worker-card");
+  assert.strictEqual(findFirstByClass(slotCards[1], "chibi-bot-svg"), slot1SvgBefore, "Slot SVG must reconcile in place");
+  assert.strictEqual(slotCards[1].getAttribute("data-bot-role"), "worker");
+  assert.strictEqual(slotCards[1].getAttribute("data-bot-state"), "handoff");
+  assert.strictEqual(slotCards[1].getAttribute("data-bot-active"), "false");
+  assert.strictEqual(slotCards[1].classList.contains("is-handoff"), true);
+  assert.ok(slotCards[1].textContent.includes("Handed off \\u2192 claude"));
+  assert.ok(!slotCards[1].textContent.includes("Turn completed"));
+  assert.strictEqual(slotCards[2].getAttribute("data-bot-state"), "idle", "Empty slot must stay idle while run is live despite stalled task");
+
+  // 3) Live Orchestrator monitoring via replay terminal settling (Cycle 0 thinking -> done)
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "agy",
+      role: "orchestrator",
+      task_id: 0,
+      kind: "status",
+      text: "step",
+      timestamp: "2026-12-18T00:00:01Z",
+      activity: "thinking",
+      detail: "Planning cycle 0",
+      replay: true,
+    }),
+  });
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "agy",
+      role: "orchestrator",
+      task_id: 0,
+      kind: "status",
+      text: "done",
+      timestamp: "2026-12-18T00:00:02Z",
+      activity: "done",
+      detail: "Turn completed",
+      replay: true,
+    }),
+  });
+  const orchNode = findFirstByClass(elements["swarm-topology"], "swarm-node-orchestrator");
+  assert.strictEqual(orchNode.getAttribute("data-bot-role"), "orchestrator");
+  assert.strictEqual(orchNode.getAttribute("data-bot-state"), "monitoring");
+  assert.strictEqual(orchNode.getAttribute("data-bot-active"), "true");
+  assert.ok(orchNode.textContent.includes("Monitoring cycle 2 (1 coding, 1 verifying)"));
+
+  // PAUSING updates monitoring caption
+  baySwarm.run.status = "PAUSING";
+  latestEventSource.emit("swarm", { data: JSON.stringify(baySwarm) });
+  assert.strictEqual(orchNode.getAttribute("data-bot-state"), "monitoring");
+  assert.ok(orchNode.textContent.includes("Pausing after active batch..."));
+
+  // PAUSED with stalledCount > 0 gates empty slot to FAULT
+  baySwarm.run.status = "PAUSED";
+  latestEventSource.emit("swarm", { data: JSON.stringify(baySwarm) });
+  assert.strictEqual(slotCards[2].getAttribute("data-bot-state"), "fault");
+  assert.ok(slotCards[2].textContent.includes("Run halted"));
+
+  // All FINISHED + COMPLETED clears active slots, removes data-task-id, shows DONE
+  for (const t of baySwarm.tasks) {
+    t.status = "FINISHED";
+  }
+  baySwarm.run.status = "COMPLETED";
+  latestEventSource.emit("swarm", { data: JSON.stringify(baySwarm) });
+  for (const sc of collectByClass(elements["swarm-topology"], "swarm-worker-card")) {
+    assert.strictEqual(sc.getAttribute("data-task-id"), null);
+    assert.strictEqual(sc.dataset.taskId, undefined);
+    assert.strictEqual(sc.getAttribute("data-bot-state"), "done");
+    assert.ok(sc.textContent.includes("All tasks verified"));
+  }
+
+  // 4) Unassigned ordering by earliest open attempt + 200-line eviction monitoring + multi-verifying queue badge + failover fault preservation
+  const orderSwarm = {
+    run: {
+      id: "sw-order",
+      status: "RUNNING",
+      orchestrator_agent: "agy",
+      verifier_agent: "codex",
+      max_total_workers: 4,
+      cycle_count: 1,
+      total_llm_turns: 2,
+      integration_branch: "rika/swarm/sw-order/integration",
+    },
+    tasks: [
+      { id: 10, task_key: "t10", status: "RUNNING", assigned_agent: "agy", verifier_agent: null, allowed_paths: ["src/x.py"] },
+      { id: 11, task_key: "t11", status: "RUNNING", assigned_agent: "codex", verifier_agent: null, allowed_paths: ["src/y.py"] },
+      { id: 21, task_key: "t21", status: "VERIFYING", assigned_agent: "agy", verifier_agent: "codex", allowed_paths: ["src/v1.py"] },
+      { id: 22, task_key: "t22", status: "VERIFYING", assigned_agent: "codex", verifier_agent: "claude", allowed_paths: ["src/v2.py"] },
+    ],
+    controls: [],
+    attempts: [
+      { id: 20, task_id: 10, outcome: "OK", finished_at: "2026-12-18T00:00:01Z", started_at: "2026-12-18T00:00:00Z" },
+      { id: 21, task_id: 10, outcome: "REDO", finished_at: null, started_at: "2026-12-18T00:00:00Z" },
+      { id: 30, task_id: 10, outcome: "RUNNING", finished_at: null, started_at: "2026-12-18T00:00:05Z" },
+      { id: 25, task_id: 11, outcome: "RUNNING", finished_at: null, started_at: "2026-12-18T00:00:02Z" },
+      { id: 41, task_id: 21, outcome: "RUNNING", finished_at: null, started_at: "2026-12-18T00:00:04Z" },
+      { id: 40, task_id: 22, outcome: "RUNNING", finished_at: null, started_at: "2026-12-18T00:00:03Z" },
+    ],
+    board_md: "",
+  };
+  latestEventSource.emit("swarm", { data: JSON.stringify(orderSwarm) });
+
+  const orderSlots = collectByClass(elements["swarm-topology"], "swarm-worker-card");
+  assert.strictEqual(orderSlots.length, 4);
+  // Ordered by earliest open attempt (!finished_at && outcome === RUNNING): 11 (02Z), 22 (03Z), 21 (04Z), 10 (05Z)
+  assert.strictEqual(orderSlots[0].dataset.taskId, "11");
+  assert.strictEqual(orderSlots[1].dataset.taskId, "22");
+  assert.strictEqual(orderSlots[2].dataset.taskId, "21");
+  assert.strictEqual(orderSlots[3].dataset.taskId, "10");
+
+  // No orchestrator telemetry emitted (simulates >200-line SSE eviction -> orchRec == null): must show monitoring!
+  const orchOrderNode = findFirstByClass(elements["swarm-topology"], "swarm-node-orchestrator");
+  assert.strictEqual(orchOrderNode.getAttribute("data-bot-state"), "monitoring");
+  assert.ok(orchOrderNode.textContent.includes("Monitoring cycle 1 (2 coding, 2 verifying)"));
+
+  // Orchestrator role-locked pose + captions + fault preservation until non-fault active event
+  for (const [act, rawDetail, expectedCap] of [
+    ["reading", "read_file", "Inspecting repo"],
+    ["validating", "mcp_tool_call", "Inspecting repo"],
+    ["thinking", "Reasoning...", "Planning cycle"],
+    ["coding", "Drafting output", "Drafting task DAG"],
+    ["thinking", "Processing prompt", "Starting planner"],
+  ]) {
+    latestEventSource.emit("stream", {
+      data: JSON.stringify({
+        agent_name: "agy",
+        role: "orchestrator",
+        task_id: 0,
+        kind: "status",
+        text: rawDetail,
+        timestamp: "2026-12-18T00:01:00Z",
+        activity: act,
+        detail: rawDetail,
+        replay: false,
+      }),
+    });
+    assert.strictEqual(orchOrderNode.getAttribute("data-bot-state"), "thinking");
+    assert.strictEqual(findFirstByClass(orchOrderNode, "swarm-activity-ticker").textContent, expectedCap);
+  }
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "agy",
+      role: "orchestrator",
+      task_id: 0,
+      kind: "stderr",
+      text: "Planner crashed",
+      timestamp: "2026-12-18T00:01:01Z",
+      activity: "error",
+      detail: "Planner timed out",
+      replay: false,
+    }),
+  });
+  assert.strictEqual(orchOrderNode.getAttribute("data-bot-state"), "fault");
+  assert.ok(orchOrderNode.textContent.includes("Planner timed out"));
+  latestEventSource.emit("swarm", { data: JSON.stringify(orderSwarm) });
+  assert.strictEqual(orchOrderNode.getAttribute("data-bot-state"), "fault", "Orchestrator fault must persist across snapshots");
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "agy",
+      role: "orchestrator",
+      task_id: 0,
+      kind: "status",
+      text: "Recovered",
+      timestamp: "2026-12-18T00:01:02Z",
+      activity: "thinking",
+      detail: "Planning cycle 2",
+      replay: false,
+    }),
+  });
+  assert.strictEqual(orchOrderNode.getAttribute("data-bot-state"), "thinking");
+
+  // Verifier primary selection by earliest open attempt (#22) + queue badge, then live telemetry preemption (#21), then failover fault preservation
+  const verOrderNode = findFirstByClass(elements["swarm-topology"], "swarm-node-verifier");
+  const verQueueBadge = findFirstByClass(verOrderNode, "swarm-queue-badge");
+  assert.ok(verQueueBadge, "Missing .swarm-queue-badge");
+  assert.strictEqual(verQueueBadge.classList.contains("hidden"), false);
+  assert.strictEqual(verQueueBadge.textContent, "#22 active (+1 queued)");
+  assert.ok(verOrderNode.textContent.includes("claude"));
+
+  // Emit live verifier telemetry for #21 (codex) -> #21 becomes primary, role-locked verifying + human-readable captions
+  for (const [act, rawDetail, expectedCap] of [
+    ["thinking", "Reasoning...", "Reviewing diff"],
+    ["reading", "read_file", "Inspecting diff"],
+    ["coding", "mcp_tool_call", "Inspecting diff"],
+    ["testing", "run_command", "Checking diff"],
+    ["validating", "Drafting output", "Writing verdict"],
+    ["validating", "Session initialized", "Starting verification"],
+  ]) {
+    latestEventSource.emit("stream", {
+      data: JSON.stringify({
+        agent_name: "codex",
+        role: "verifier",
+        task_id: 21,
+        kind: "tool",
+        text: rawDetail,
+        timestamp: "2026-12-18T00:02:00Z",
+        activity: act,
+        detail: rawDetail,
+        replay: false,
+      }),
+    });
+    assert.strictEqual(verOrderNode.getAttribute("data-bot-state"), "verifying");
+    assert.strictEqual(findFirstByClass(verOrderNode, "swarm-activity-ticker").textContent, expectedCap);
+  }
+  assert.strictEqual(verQueueBadge.textContent, "#21 active (+1 queued)");
+
+  // Verifier fault preservation across failover peer reset (codex errors -> verifier_agent resets to null -> claude succeeds and evicts codex fault)
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "codex",
+      role: "verifier",
+      task_id: 21,
+      kind: "stderr",
+      text: "error",
+      timestamp: "2026-12-18T00:02:01Z",
+      activity: "error",
+      detail: "Codex verifier error",
+      replay: false,
+    }),
+  });
+  assert.strictEqual(verOrderNode.getAttribute("data-bot-state"), "fault");
+  assert.ok(verOrderNode.textContent.includes("Codex verifier error"));
+
+  orderSwarm.tasks[2].verifier_agent = null;
+  latestEventSource.emit("swarm", { data: JSON.stringify(orderSwarm) });
+  assert.strictEqual(verOrderNode.getAttribute("data-bot-state"), "fault", "Verifier fault must survive verifier_agent=null gap");
+  assert.ok(verOrderNode.textContent.includes("Codex verifier error"));
+
+  orderSwarm.tasks[2].verifier_agent = "claude";
+  latestEventSource.emit("swarm", { data: JSON.stringify(orderSwarm) });
+  assert.strictEqual(verOrderNode.getAttribute("data-bot-state"), "fault", "Verifier fault must survive peer swap until new peer emits active event");
+
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "claude",
+      role: "verifier",
+      task_id: 21,
+      kind: "tool",
+      text: "mcp_tool_call",
+      timestamp: "2026-12-18T00:02:02Z",
+      activity: "validating",
+      detail: "mcp_tool_call",
+      replay: false,
+    }),
+  });
+  assert.strictEqual(verOrderNode.getAttribute("data-bot-state"), "verifying");
+  assert.strictEqual(findFirstByClass(verOrderNode, "swarm-activity-ticker").textContent, "Inspecting diff");
+
+  // Subsequent snapshot must NOT resurrect evicted codex fault
+  latestEventSource.emit("swarm", { data: JSON.stringify(orderSwarm) });
+  assert.strictEqual(verOrderNode.getAttribute("data-bot-state"), "verifying");
+  assert.ok(!verOrderNode.textContent.includes("Codex verifier error"));
 
   console.log("PASS");
 })().catch((err) => {
