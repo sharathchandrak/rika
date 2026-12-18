@@ -6143,6 +6143,203 @@ function findFirstByClass(root, cls) {
   assert.strictEqual(verOrderNode.getAttribute("data-bot-state"), "verifying");
   assert.ok(!verOrderNode.textContent.includes("Codex verifier error"));
 
+  // 5) Terminal FAILED / INTERRUPTED / PAUSED reconciliation clears non-fault stale details while preserving genuine faults
+  // 5a) Cycle 0 orchestrator settled normally ("Turn completed", settledReason: "done"), then run transitions to FAILED
+  const failStaleSwarm = {
+    run: {
+      id: "sw-fail-stale",
+      status: "RUNNING",
+      orchestrator_agent: "agy",
+      verifier_agent: "codex",
+      max_total_workers: 2,
+      cycle_count: 0,
+      total_llm_turns: 1,
+      integration_branch: "rika/swarm/sw-fail-stale/integration",
+    },
+    tasks: [
+      { id: 30, task_key: "t30", status: "RUNNING", assigned_agent: "agy", verifier_agent: null, allowed_paths: ["src/a.py"] },
+    ],
+    controls: [],
+    attempts: [
+      { id: 50, task_id: 30, outcome: "RUNNING", finished_at: null, started_at: "2026-12-18T00:00:01Z" },
+    ],
+    board_md: "",
+  };
+  latestEventSource.emit("swarm", { data: JSON.stringify(failStaleSwarm) });
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "agy",
+      role: "orchestrator",
+      task_id: 0,
+      kind: "status",
+      text: "step",
+      timestamp: "2026-12-18T00:03:00Z",
+      activity: "thinking",
+      detail: "Planning cycle 0",
+      replay: false,
+    }),
+  });
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "agy",
+      role: "orchestrator",
+      task_id: 0,
+      kind: "status",
+      text: "done",
+      timestamp: "2026-12-18T00:03:01Z",
+      activity: "done",
+      detail: "Turn completed",
+      replay: false,
+    }),
+  });
+  const orchFailStaleNode = findFirstByClass(elements["swarm-topology"], "swarm-node-orchestrator");
+  assert.strictEqual(orchFailStaleNode.getAttribute("data-bot-state"), "monitoring");
+  assert.ok(orchFailStaleNode.textContent.includes("Monitoring cycle 0 (1 coding, 0 verifying)"));
+
+  failStaleSwarm.run.status = "FAILED";
+  failStaleSwarm.tasks[0].status = "UNFINISHED";
+  latestEventSource.emit("swarm", { data: JSON.stringify(failStaleSwarm) });
+  assert.strictEqual(orchFailStaleNode.getAttribute("data-bot-state"), "fault");
+  assert.strictEqual(findFirstByClass(orchFailStaleNode, "swarm-activity-ticker").textContent, "Status: FAILED");
+  assert.ok(!orchFailStaleNode.textContent.includes("Turn completed"), "Must not display stale 'Turn completed' on FAILED run");
+
+  // 5b) Mid-planning orchestrator ("Planning cycle 1", settledReason: null) transitions to INTERRUPTED
+  const failMidSwarm = {
+    run: {
+      id: "sw-fail-mid",
+      status: "RUNNING",
+      orchestrator_agent: "agy",
+      verifier_agent: "codex",
+      max_total_workers: 2,
+      cycle_count: 1,
+      total_llm_turns: 1,
+      integration_branch: "rika/swarm/sw-fail-mid/integration",
+    },
+    tasks: [],
+    controls: [],
+    attempts: [],
+    board_md: "",
+  };
+  latestEventSource.emit("swarm", { data: JSON.stringify(failMidSwarm) });
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "agy",
+      role: "orchestrator",
+      task_id: 0,
+      kind: "status",
+      text: "step",
+      timestamp: "2026-12-18T00:04:00Z",
+      activity: "thinking",
+      detail: "Planning cycle 1",
+      replay: false,
+    }),
+  });
+  failMidSwarm.run.status = "INTERRUPTED";
+  latestEventSource.emit("swarm", { data: JSON.stringify(failMidSwarm) });
+  const orchFailMidNode = findFirstByClass(elements["swarm-topology"], "swarm-node-orchestrator");
+  assert.strictEqual(orchFailMidNode.getAttribute("data-bot-state"), "fault");
+  assert.strictEqual(findFirstByClass(orchFailMidNode, "swarm-activity-ticker").textContent, "Status: INTERRUPTED");
+  assert.ok(!orchFailMidNode.textContent.includes("Planning cycle 1"), "Must not display stale 'Planning cycle 1' on INTERRUPTED run");
+
+  // 5c) Orchestrator that genuinely failed with settledReason: "fault" preserves and displays its error detail
+  const failGenuineSwarm = {
+    run: {
+      id: "sw-fail-genuine",
+      status: "RUNNING",
+      orchestrator_agent: "agy",
+      verifier_agent: "codex",
+      max_total_workers: 2,
+      cycle_count: 1,
+      total_llm_turns: 1,
+      integration_branch: "rika/swarm/sw-fail-genuine/integration",
+    },
+    tasks: [],
+    controls: [],
+    attempts: [],
+    board_md: "",
+  };
+  latestEventSource.emit("swarm", { data: JSON.stringify(failGenuineSwarm) });
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "agy",
+      role: "orchestrator",
+      task_id: 0,
+      kind: "stderr",
+      text: "error",
+      timestamp: "2026-12-18T00:05:00Z",
+      activity: "error",
+      detail: "Planner crashed: API 503",
+      replay: false,
+    }),
+  });
+  failGenuineSwarm.run.status = "FAILED";
+  latestEventSource.emit("swarm", { data: JSON.stringify(failGenuineSwarm) });
+  const orchGenuineNode = findFirstByClass(elements["swarm-topology"], "swarm-node-orchestrator");
+  assert.strictEqual(orchGenuineNode.getAttribute("data-bot-state"), "fault");
+  assert.strictEqual(findFirstByClass(orchGenuineNode, "swarm-activity-ticker").textContent, "Planner crashed: API 503");
+
+  // 5d) Worker and verifier records coerced under !isLiveRun do not retain stale non-fault details
+  const failWorkerVerSwarm = {
+    run: {
+      id: "sw-fail-wv",
+      status: "RUNNING",
+      orchestrator_agent: "agy",
+      verifier_agent: "codex",
+      max_total_workers: 2,
+      cycle_count: 1,
+      total_llm_turns: 2,
+      integration_branch: "rika/swarm/sw-fail-wv/integration",
+    },
+    tasks: [
+      { id: 40, task_key: "t40", status: "RUNNING", assigned_agent: "agy", verifier_agent: null, allowed_paths: ["src/a.py"] },
+      { id: 41, task_key: "t41", status: "VERIFYING", assigned_agent: "codex", verifier_agent: "claude", allowed_paths: ["src/b.py"] },
+    ],
+    controls: [],
+    attempts: [
+      { id: 60, task_id: 40, outcome: "RUNNING", finished_at: null, started_at: "2026-12-18T00:06:00Z" },
+      { id: 61, task_id: 41, outcome: "RUNNING", finished_at: null, started_at: "2026-12-18T00:06:01Z" },
+    ],
+    board_md: "",
+  };
+  latestEventSource.emit("swarm", { data: JSON.stringify(failWorkerVerSwarm) });
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "agy",
+      role: "worker",
+      task_id: 40,
+      kind: "status",
+      text: "done",
+      timestamp: "2026-12-18T00:06:02Z",
+      activity: "done",
+      detail: "Turn completed",
+      replay: false,
+    }),
+  });
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "claude",
+      role: "verifier",
+      task_id: 41,
+      kind: "tool",
+      text: "read_file",
+      timestamp: "2026-12-18T00:06:03Z",
+      activity: "validating",
+      detail: "Inspecting diff",
+      replay: false,
+    }),
+  });
+  failWorkerVerSwarm.run.status = "PAUSED";
+  latestEventSource.emit("swarm", { data: JSON.stringify(failWorkerVerSwarm) });
+  const pausedWorkerCard = collectByClass(elements["swarm-topology"], "swarm-worker-card").find(
+    (el) => el.dataset.taskId === "40"
+  );
+  const pausedVerNode = findFirstByClass(elements["swarm-topology"], "swarm-node-verifier");
+  assert.ok(pausedWorkerCard);
+  assert.strictEqual(pausedWorkerCard.getAttribute("data-bot-state"), "idle");
+  assert.strictEqual(pausedWorkerCard.getAttribute("data-bot-active"), "false");
+  assert.ok(!pausedWorkerCard.textContent.includes("Turn completed"), "Coerced worker slot must not leak stale 'Turn completed'");
+  assert.ok(pausedVerNode && !pausedVerNode.textContent.includes("Inspecting diff"), "Coerced verifier must not leak stale 'Inspecting diff'");
+
   console.log("PASS");
 })().catch((err) => {
   console.error(err);

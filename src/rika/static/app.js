@@ -3826,6 +3826,7 @@
       }
       if (!isLiveRun) {
         rec.settled = true;
+        const wasFault = rec.settledReason === "fault";
         if (rec.role === "orchestrator") {
           rec.activity =
             runStatus === "COMPLETED"
@@ -3833,12 +3834,6 @@
               : runStatus === "FAILED" || runStatus === "INTERRUPTED"
                 ? "error"
                 : "idle";
-          rec.settledReason =
-            rec.activity === "error"
-              ? "fault"
-              : rec.activity === "done"
-                ? "done"
-                : null;
         } else {
           const t = taskById[String(rec.taskId)];
           const tst = t ? String(t.status || "").toUpperCase() : "";
@@ -3848,12 +3843,15 @@
               : tst === "REDO" || tst === "INVALID" || tst === "UNFINISHED" || tst === "INTERRUPTED"
                 ? "error"
                 : "idle";
-          rec.settledReason =
-            rec.activity === "error"
-              ? "fault"
-              : rec.activity === "done"
-                ? "done"
-                : null;
+        }
+        rec.settledReason =
+          rec.activity === "error"
+            ? "fault"
+            : rec.activity === "done"
+              ? "done"
+              : null;
+        if (rec.activity !== "error" || !wasFault) {
+          rec.detail = "";
         }
         continue;
       }
