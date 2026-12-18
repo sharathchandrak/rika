@@ -3765,8 +3765,9 @@ def test_swarm_worktree_lock_serialization_teardown_sla_and_orphan_branch_recove
                 rt.cfg.agents[k].enabled = v
             rt.run_excluded_workers = set()
 
-            # Teardown skip test: trigger abort after worktree add while worktree_lock is held externally,
-            # verifying finally: releases cli_count/slot synchronously and makes zero cleanup git calls.
+            # Teardown skip test: acquire worktree_lock and trigger abort after worktree add,
+            # verifying finally: releases cli_count/slot synchronously without blocking on the
+            # contended lock and makes zero cleanup git calls.
             created = db.upsert_swarm_tasks(
                 rid, [{"task_key": "ts", "title": "Skip cleanup", "allowed_paths": ["src/ts.py"]}], [], lease_token=tok
             )
@@ -3775,6 +3776,7 @@ def test_swarm_worktree_lock_serialization_teardown_sla_and_orphan_branch_recove
             slot = rt.slot_queue.get_nowait()
             rt.active_cli_counts["agy"] = 1
             git_cleanup_calls: list[list[str]] = []
+            abort_ts: list[float] = []
 
             class _AbortAfterStartAdapter:
                 def __init__(self, name: str) -> None:
@@ -3782,7 +3784,9 @@ def test_swarm_worktree_lock_serialization_teardown_sla_and_orphan_branch_recove
 
                 async def run_turn(self, *args: Any, **kwargs: Any) -> TurnResult:
                     del args, kwargs
+                    await rt.worktree_lock.acquire()
                     rt.abort_mode = "PAUSE_IMMEDIATE"
+                    abort_ts.append(time.monotonic())
                     return TurnResult(
                         status="OK", cli_session_id=None, artifact_path=None, exit_code=0,
                         stderr_snippet="", cooldown_sec=None, duration_ms=5,
@@ -3796,12 +3800,88 @@ def test_swarm_worktree_lock_serialization_teardown_sla_and_orphan_branch_recove
                 return await orig_run_git_async(cwd, args, **kwargs)
 
             monkeypatch.setattr(swarm_mod.worktrees, "run_git_async", _spy_cleanup)
-            await asyncio.wait_for(rt._run_task_pipeline(tid, "agy", slot), timeout=5.0)
-            monkeypatch.setattr(swarm_mod.worktrees, "run_git_async", orig_run_git_async)
+            try:
+                await asyncio.wait_for(rt._run_task_pipeline(tid, "agy", slot), timeout=5.0)
+                assert abort_ts and rt.worktree_lock.locked()
+                assert time.monotonic() - abort_ts[0] < 0.25
+            finally:
+                if rt.worktree_lock.locked():
+                    rt.worktree_lock.release()
+                monkeypatch.setattr(swarm_mod.worktrees, "run_git_async", orig_run_git_async)
             assert rt.active_cli_counts["agy"] == 0
             assert not rt.slot_queue.empty()
             # Only the initial worktree add ran; remove/prune/branch -D were skipped!
             assert [c[:2] for c in git_cleanup_calls] == [["worktree", "add"]]
+
+            # Junction cleanup regression test: finally: delegates to worktrees._unlink_symlink_or_junction()
+            # (never calling shutil.rmtree() on a junction), and _unlink_symlink_or_junction() falls back
+            # to rmdir() when Path.unlink() raises PermissionError on a Windows NTFS directory junction.
+            rt.abort_mode = None
+            rt._aborted_cleanup = False
+            junc_dir = tmp_path / "fake_junction"
+            junc_dir.mkdir(parents=True, exist_ok=True)
+            unlinked_paths: list[Path] = []
+            orig_unlink_helper = swarm_mod.worktrees._unlink_symlink_or_junction
+            orig_path_unlink = Path.unlink
+            orig_rmtree = swarm_mod.shutil.rmtree
+            rmtree_calls: list[Any] = []
+
+            def _deny_dir_unlink(self: Path, missing_ok: bool = False) -> None:
+                if self == junc_dir:
+                    raise PermissionError("Windows junction unlink denied")
+                orig_path_unlink(self, missing_ok=missing_ok)
+
+            monkeypatch.setattr(Path, "unlink", _deny_dir_unlink)
+            orig_unlink_helper(junc_dir)
+            monkeypatch.setattr(Path, "unlink", orig_path_unlink)
+            assert not junc_dir.exists()
+
+            created_j = db.upsert_swarm_tasks(
+                rid, [{"task_key": "tj", "title": "Junction cleanup", "allowed_paths": ["src/tj.py"]}], [], lease_token=tok
+            )
+            tid_j = int(created_j[0]["id"])
+            db.update_swarm_task(tid_j, status="RUNNING", assigned_agent="agy", lease_token=tok)
+            slot_j = rt.slot_queue.get_nowait()
+            rt.active_cli_counts["agy"] = 1
+            junc_created_path: list[Path] = []
+
+            async def _plant_junction_and_fail(cwd: Path, args: list[str], **kwargs: Any) -> Any:
+                if len(args) >= 5 and args[:3] == ["worktree", "add", "-b"]:
+                    wt_dest = Path(args[4])
+                    junc_created_path.append(wt_dest)
+                    return subprocess.CompletedProcess(
+                        args=["git", *args], returncode=1, stdout="", stderr="junction test fail"
+                    )
+                return await orig_run_git_async(cwd, args, **kwargs)
+
+            orig_is_link = swarm_mod.is_link_or_junction
+            monkeypatch.setattr(
+                swarm_mod,
+                "is_link_or_junction",
+                lambda p: True if junc_created_path and Path(p) == junc_created_path[0] else orig_is_link(p),
+            )
+            monkeypatch.setattr(
+                swarm_mod.worktrees,
+                "_unlink_symlink_or_junction",
+                lambda p: unlinked_paths.append(Path(p)),
+            )
+            monkeypatch.setattr(
+                swarm_mod.shutil,
+                "rmtree",
+                lambda p, *a, **kw: (rmtree_calls.append(Path(p)), orig_rmtree(p, *a, **kw))[1],
+            )
+            monkeypatch.setattr(swarm_mod.worktrees, "run_git_async", _plant_junction_and_fail)
+            try:
+                await asyncio.wait_for(rt._run_task_pipeline(tid_j, "agy", slot_j), timeout=5.0)
+            finally:
+                monkeypatch.setattr(swarm_mod.worktrees, "run_git_async", orig_run_git_async)
+                monkeypatch.setattr(swarm_mod, "is_link_or_junction", orig_is_link)
+                monkeypatch.setattr(swarm_mod.worktrees, "_unlink_symlink_or_junction", orig_unlink_helper)
+                monkeypatch.setattr(swarm_mod.shutil, "rmtree", orig_rmtree)
+            assert len(junc_created_path) == 1
+            assert unlinked_paths == [junc_created_path[0]]
+            assert rmtree_calls == []
+            assert rt.active_cli_counts["agy"] == 0
 
             # Orphan branch recovery: prune t1_a1 while preserving integration
             orphan_branch = f"rika/swarm/{rid}/t1_a1"

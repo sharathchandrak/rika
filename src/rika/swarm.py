@@ -5592,10 +5592,7 @@ class _SwarmRuntime:
                     if not self._is_teardown_active():
                         try:
                             if is_link_or_junction(worker_wt):
-                                try:
-                                    worker_wt.unlink()
-                                except OSError:
-                                    shutil.rmtree(worker_wt, ignore_errors=True)
+                                worktrees._unlink_symlink_or_junction(worker_wt)
                             else:
                                 await worktrees.run_git_async(
                                     self.repo_root,
@@ -5604,10 +5601,7 @@ class _SwarmRuntime:
                                 )
                                 if worker_wt.exists() or is_link_or_junction(worker_wt):
                                     if is_link_or_junction(worker_wt):
-                                        try:
-                                            worker_wt.unlink()
-                                        except OSError:
-                                            pass
+                                        worktrees._unlink_symlink_or_junction(worker_wt)
                                     else:
                                         shutil.rmtree(worker_wt, ignore_errors=True)
                         except (worktrees.WorktreeOpError, SwarmError, OSError):
