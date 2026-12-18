@@ -6347,3 +6347,937 @@ function findFirstByClass(root, cls) {
 });
 """
     _run_app_js_in_node(node_script)
+
+
+def test_wave10_task5_attempt_trail_css_and_hidden_order() -> None:
+    css = (STATIC_DIR / "styles.css").read_text(encoding="utf-8")
+    hidden_match = re.search(r"\.hidden\s*\{\s*display\s*:\s*none\s*;\s*\}", css)
+    assert hidden_match is not None, "Missing .hidden { display: none; } rule"
+    leading_css = css[: hidden_match.start()]
+    trailing_css = css[hidden_match.end() :].strip()
+    assert trailing_css == "", ".hidden { display: none; } must be the very last rule in styles.css"
+    for cls in (".swarm-attempt-trail", ".swarm-attempt-pills", ".swarm-attempt-error"):
+        assert cls in leading_css, f"Missing {cls} above .hidden in styles.css"
+
+
+def test_app_js_wave10_task5_attempt_trails_xss_and_wave9_polish() -> None:
+    node_script = """
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const elements = {};
+for (const id of [
+  "action-feedback",
+  "sse-badge",
+  "room-name-badge",
+  "room-phase",
+  "room-status",
+  "room-round",
+  "room-decisions-rev",
+  "room-quorum",
+  "agent-list",
+  "decisions-list",
+  "decisions-md-view",
+  "rounds-list",
+  "brief-content",
+  "artifacts-list",
+  "worktrees-list",
+  "events-list",
+  "sse-stream-feed",
+  "heartbeat-meta",
+  "motion-toggle-btn",
+  "model-cache-badge",
+  "stage-phase-banner",
+  "stage-mode-toggle-btn",
+  "cyber-dojo-stage",
+  "sse-console-details",
+  "inspector-title",
+  "inspector-output",
+  "detect-models-btn",
+  "check-health-btn",
+  "refresh-state-btn",
+  "toggle-decisions-view-btn",
+  "clear-stream-btn",
+  "inspector-clear-btn",
+  "council-form",
+  "council-task",
+  "council-allow-partial",
+  "critique-form",
+  "critique-fresh",
+  "critique-allow-partial",
+  "retry-form",
+  "retry-force",
+  "bakeoff-form",
+  "bakeoff-spec",
+  "bakeoff-allow-dirty",
+  "clean-form",
+  "clean-all",
+  "lock-form",
+  "lock-title",
+  "lock-body",
+  "lock-supersedes",
+  "swarm-form",
+  "swarm-goal",
+  "swarm-review-plan",
+  "swarm-orchestrator-select",
+  "swarm-verifier-select",
+  "swarm-max-workers",
+  "swarm-per-cli-cap",
+  "swarm-test-parallel",
+  "swarm-concurrency-hint",
+  "swarm-controls-bar",
+  "swarm-run-meta",
+  "swarm-cockpit",
+  "swarm-topology",
+  "swarm-queue-rail",
+  "swarm-tasks-list",
+  "swarm-promote-merge",
+  "swarm-promote-partial",
+  "swarm-attempts-list",
+  "swarm-board-pre",
+  "swarm-tier1-badge",
+  "swarm-inject-form",
+  "swarm-inject-title",
+  "swarm-inject-desc",
+  "swarm-inject-paths",
+  "swarm-inject-deps",
+  "swarm-inject-preferred",
+  "swarm-edit-form",
+  "swarm-edit-task-id",
+  "swarm-edit-title",
+  "swarm-edit-desc",
+  "swarm-edit-paths",
+  "swarm-edit-priority",
+  "swarm-override-form",
+  "swarm-override-task-id",
+  "swarm-override-status",
+  "swarm-override-reason",
+  "swarm-override-approve",
+]) {
+  const tag = id.endsWith("-select") || id === "swarm-inject-preferred" || id === "swarm-override-status"
+    ? "select"
+    : id === "swarm-max-workers" || id === "swarm-per-cli-cap" || id === "swarm-test-parallel"
+      ? "input"
+      : id === "swarm-concurrency-hint"
+        ? "span"
+        : id.endsWith("-form")
+          ? "form"
+          : id.endsWith("-btn")
+            ? "button"
+            : "div";
+  elements[id] = makeElement(tag);
+  elements[id].id = id;
+}
+
+elements["swarm-max-workers"].type = "number";
+elements["swarm-max-workers"].value = "3";
+elements["swarm-per-cli-cap"].type = "number";
+elements["swarm-per-cli-cap"].value = "1";
+elements["swarm-test-parallel"].type = "checkbox";
+elements["swarm-concurrency-hint"].className = "meta-text swarm-concurrency-hint hidden";
+elements["action-feedback"].className = "feedback-banner hidden";
+elements["stage-phase-banner"].className = "stage-phase-banner phase-init";
+elements["swarm-cockpit"].className = "swarm-cockpit hidden";
+elements["swarm-controls-bar"].className = "swarm-controls-bar hidden";
+
+for (const [btnId, actionName] of [
+  ["swarm-start-btn", "start"],
+  ["swarm-config-btn", "config"],
+  ["swarm-pause-btn", "pause"],
+  ["swarm-pause-now-btn", "pause_immediate"],
+  ["swarm-resume-btn", "resume"],
+  ["swarm-cancel-btn", "cancel"],
+  ["swarm-inject-open-btn", "inject"],
+  ["swarm-promote-btn", "promote"],
+  ["swarm-clean-btn", "clean"],
+]) {
+  const btn = makeElement("button");
+  btn.id = btnId;
+  btn.setAttribute("data-swarm-action", actionName);
+  elements[btnId] = btn;
+}
+
+const tabElements = makeStudioTabsAndPanels(elements);
+
+function collectMatchingFromTrees(selector) {
+  const visited = new Set();
+  const matches = [];
+  function walk(node) {
+    if (!node || visited.has(node)) return;
+    visited.add(node);
+    if (_nodeMatchesSelector(node, selector)) {
+      matches.push(node);
+    }
+    for (const ch of node.childNodes || []) {
+      walk(ch);
+    }
+  }
+  for (const key of Object.keys(elements)) {
+    walk(elements[key]);
+  }
+  return matches;
+}
+
+const bodyEl = makeElement("body");
+const docListeners = {};
+const document = {
+  body: bodyEl,
+  getElementById(id) {
+    if (!elements[id]) elements[id] = makeElement();
+    return elements[id];
+  },
+  createElement(tag) {
+    return makeElement(tag);
+  },
+  createElementNS(ns, tag) {
+    return makeElement(tag);
+  },
+  querySelectorAll(selector) {
+    if (selector === '[role="tab"]') return tabElements;
+    if (selector === "button[data-action]") return [];
+    return collectMatchingFromTrees(selector);
+  },
+  addEventListener(type, fn) {
+    (docListeners[type] ||= []).push(fn);
+  },
+};
+
+let latestEventSource = null;
+function FakeEventSource(url) {
+  this.url = url;
+  this.listeners = {};
+  this.readyState = 1;
+  latestEventSource = this;
+}
+FakeEventSource.CLOSED = 2;
+FakeEventSource.prototype.addEventListener = function (type, fn) {
+  (this.listeners[type] ||= []).push(fn);
+};
+FakeEventSource.prototype.emit = function (type, ev) {
+  for (const fn of this.listeners[type] || []) {
+    fn(ev);
+  }
+};
+FakeEventSource.prototype.close = function () {
+  this.readyState = 2;
+};
+
+let currentState = {
+  room: { name: "dojo", phase: "LOCKED", status: "IDLE", current_round: 2, decisions_rev: 1 },
+  quorum: { min_quorum: 2, effective_quorum: 2 },
+  lease_active: false,
+  brief_md: "# Brief",
+  decisions_md: "",
+  decisions: [],
+  agents: [
+    {
+      name: "agy",
+      adapter: "agy",
+      enabled: true,
+      status: "ERROR",
+      turns: 1,
+      total_turns: 2,
+      cooldown_until: null,
+      last_error: "Previous failure",
+      configured_model: "gemini-4-neon",
+      configured_effort: null,
+      reported_model: null,
+      configurable: true,
+      effort_options: [],
+      is_running: false,
+      active_command: null,
+    },
+    {
+      name: "codex",
+      adapter: "codex",
+      enabled: true,
+      status: "ERROR",
+      turns: 1,
+      total_turns: 1,
+      cooldown_until: null,
+      last_error: "Codex failure",
+      configured_model: "gpt-5.3-codex",
+      configured_effort: null,
+      reported_model: null,
+      configurable: true,
+      effort_options: [],
+      is_running: false,
+      active_command: null,
+    },
+    {
+      name: "claude",
+      adapter: "claude",
+      enabled: true,
+      status: "READY",
+      turns: 0,
+      total_turns: 0,
+      cooldown_until: null,
+      last_error: null,
+      configured_model: "sonnet",
+      configured_effort: null,
+      reported_model: null,
+      configurable: true,
+      effort_options: [],
+      is_running: false,
+      active_command: null,
+    },
+  ],
+  rounds: [],
+  events: [],
+  artifacts: [],
+  worktrees: [],
+};
+
+const fetchCalls = [];
+let swarmConfigOk = false;
+let holdSaveResolve = null;
+let nextBulkHealthResponse = null;
+
+const fetch = (url, opts) => {
+  fetchCalls.push({ url, method: (opts && opts.method) || "GET", body: opts && opts.body });
+  if (url === "/api/state") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => JSON.parse(JSON.stringify(currentState)),
+    });
+  }
+  if (url === "/api/swarm") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ run: null, tasks: [], controls: [], attempts: [], board_md: "" }),
+    });
+  }
+  if (url === "/api/models/discover") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ cached: false, discovered_at: null, agents: null }),
+    });
+  }
+  if (url === "/api/swarm/config" && (!opts || opts.method !== "POST")) {
+    if (!swarmConfigOk) {
+      return Promise.resolve({
+        ok: false,
+        status: 500,
+        json: async () => ({ error: "Config unavailable" }),
+      });
+    }
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        orchestrator_agent: "agy",
+        verifier_agent: "codex",
+        max_concurrent_per_cli: 1,
+        max_total_workers: 3,
+        test_parallel: false,
+      }),
+    });
+  }
+  if (url === "/api/swarm/config" && opts && opts.method === "POST") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true }),
+    });
+  }
+  if (url === "/api/agents/agy" && opts && opts.method === "POST") {
+    return new Promise((resolve) => {
+      holdSaveResolve = resolve;
+    });
+  }
+  if (url === "/api/agents/health-check" && opts && opts.method === "POST") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => nextBulkHealthResponse,
+    });
+  }
+  if (url.endsWith("/health-check") && opts && opts.method === "POST") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ checked_at: "2026-12-18T00:00:00Z", reset_count: 0, agents: {} }),
+    });
+  }
+  return Promise.reject(new Error("Unexpected fetch: " + url));
+};
+
+const sessionStorage = makeSessionStorageStub();
+
+const context = {
+  document,
+  window: { matchMedia: () => ({ matches: false, addEventListener() {} }), innerWidth: 1280 },
+  navigator: {},
+  location: { origin: "http://127.0.0.1:8765", pathname: "/" },
+  sessionStorage,
+  EventSource: FakeEventSource,
+  fetch,
+  URLSearchParams,
+  console,
+  setTimeout,
+  clearTimeout,
+};
+vm.createContext(context);
+const appJsCode = fs.readFileSync(process.argv[1], "utf8");
+vm.runInContext(appJsCode, context, { filename: "app.js" });
+
+function findFirstByClass(root, cls) {
+  let found = null;
+  function walk(node) {
+    if (!node || found) return;
+    if (node.classList && node.classList.contains(cls)) {
+      found = node;
+      return;
+    }
+    for (const ch of node.childNodes || []) walk(ch);
+  }
+  walk(root);
+  return found;
+}
+
+function collectByClass(root, cls) {
+  const out = [];
+  function walk(node) {
+    if (!node) return;
+    if (node.classList && node.classList.contains(cls)) out.push(node);
+    for (const ch of node.childNodes || []) walk(ch);
+  }
+  walk(root);
+  return out;
+}
+
+function collectByTag(root, tag) {
+  const out = [];
+  const want = String(tag).toUpperCase();
+  function walk(node) {
+    if (!node) return;
+    if (String(node.tagName || "").toUpperCase() === want) out.push(node);
+    for (const ch of node.childNodes || []) walk(ch);
+  }
+  walk(root);
+  return out;
+}
+
+(async () => {
+  for (const fn of docListeners["DOMContentLoaded"] || []) fn();
+  await new Promise((r) => setTimeout(r, 20));
+
+  // 1) Startup call ordering: fetchState before fetchSwarmConfig
+  const stateIdx = fetchCalls.findIndex((c) => c.url === "/api/state");
+  const cfgIdx = fetchCalls.findIndex((c) => c.url === "/api/swarm/config");
+  assert.ok(stateIdx >= 0 && cfgIdx >= 0, "Expected both /api/state and /api/swarm/config startup fetches");
+  assert.ok(stateIdx < cfgIdx, "fetchState must run before fetchSwarmConfig on startup");
+
+  // 2) #swarm-config-btn empty validation fires when swarmConfigDirty=true even if lastSwarmConfig === null
+  elements["swarm-max-workers"].value = "";
+  elements["swarm-max-workers"].dispatchEvent("input");
+  const postsBeforeCfg = fetchCalls.filter((c) => c.method === "POST").length;
+  elements["swarm-config-btn"].dispatchEvent("click");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.strictEqual(
+    fetchCalls.filter((c) => c.method === "POST").length,
+    postsBeforeCfg,
+    "Empty Max Workers must block POST even when lastSwarmConfig === null"
+  );
+  assert.strictEqual(elements["action-feedback"].textContent, "Max Workers must be an integer between 1 and 6.");
+
+  elements["swarm-max-workers"].value = "3";
+  elements["swarm-per-cli-cap"].value = "";
+  elements["swarm-per-cli-cap"].dispatchEvent("input");
+  elements["swarm-config-btn"].dispatchEvent("click");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.strictEqual(
+    fetchCalls.filter((c) => c.method === "POST").length,
+    postsBeforeCfg,
+    "Empty Per-CLI Cap must block POST even when lastSwarmConfig === null"
+  );
+  assert.strictEqual(elements["action-feedback"].textContent, "Per-CLI Cap must be an integer between 1 and 4.");
+
+  // Restore valid values
+  elements["swarm-per-cli-cap"].value = "1";
+
+  // 3) Bulk partial-failure and all-failure health toast formatting
+  nextBulkHealthResponse = {
+    checked_at: "2026-12-18T00:00:00Z",
+    reset_count: 0,
+    agents: {
+      agy: { agent_name: "agy", enabled: true, ok: true, reset: false, detail: "" },
+      claude: { agent_name: "claude", enabled: true, ok: true, reset: false, detail: "" },
+      codex: { agent_name: "codex", enabled: true, ok: false, reset: false, detail: "Timeout" },
+    },
+  };
+  elements["check-health-btn"].dispatchEvent("click");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(
+    elements["action-feedback"].textContent,
+    "Health check complete: 2 healthy, 1 failed (codex)."
+  );
+  assert.strictEqual(elements["action-feedback"].classList.contains("feedback-info"), true);
+
+  nextBulkHealthResponse = {
+    checked_at: "2026-12-18T00:00:00Z",
+    reset_count: 0,
+    agents: {
+      agy: { agent_name: "agy", enabled: true, ok: false, reset: false, detail: "Fail 1" },
+      codex: { agent_name: "codex", enabled: true, ok: false, reset: false, detail: "Fail 2" },
+    },
+  };
+  elements["check-health-btn"].dispatchEvent("click");
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(
+    elements["action-feedback"].textContent,
+    "Health check complete: 0 healthy, 2 failed (agy, codex)."
+  );
+  assert.strictEqual(elements["action-feedback"].classList.contains("feedback-err"), true);
+
+  // 4) Task card attempt trail, XSS safety, pre-truncation dedup, error cap (latest 3), and #swarm-attempts-list error_detail
+  const longPrefix = "E".repeat(218);
+  const fullSameError = longPrefix + "   TAIL_ALPHA\\n  END";
+  const fullSameFeedback = longPrefix + " TAIL_ALPHA END";
+  const fullDiffError = longPrefix + "   TAIL_BRAVO_DIFFERENT";
+  const fullDiffFeedback = longPrefix + "   TAIL_CHARLIE_OTHER";
+  const xss1 = "Worker failed <script>alert(1)</script>";
+  const xss2 = "Boom <img src=x onerror=alert(2)>   " + "X".repeat(230);
+  const xssSkipped = "Tier1 skipped <img src=x onerror=alert(3)> " + "S".repeat(220);
+
+  const trailSwarm = {
+    run: {
+      id: "sw-trails",
+      status: "COMPLETED",
+      orchestrator_agent: "agy",
+      verifier_agent: "codex",
+      max_total_workers: 3,
+      cycle_count: 2,
+      total_llm_turns: 4,
+      integration_branch: "rika/swarm/sw-trails/integration",
+    },
+    tasks: [
+      { id: 1, task_key: "t-ok", title: "Single OK", status: "FINISHED", allowed_paths: ["a.py"], last_feedback: "" },
+      { id: 2, task_key: "t-run", title: "Single RUNNING", status: "RUNNING", allowed_paths: ["b.py"], last_feedback: "" },
+      { id: 3, task_key: "t-retry", title: "Retried XSS", status: "FINISHED", allowed_paths: ["c.py"], last_feedback: "" },
+      { id: 4, task_key: "t-cap", title: "Capped 4 Errors", status: "REDO", allowed_paths: ["d.py"], last_feedback: "" },
+      { id: 5, task_key: "t-dedup-skip", title: "Dedup Same >220", status: "REDO", allowed_paths: ["e.py"], last_feedback: fullSameFeedback },
+      { id: 6, task_key: "t-dedup-keep", title: "Dedup Diff >220", status: "REDO", allowed_paths: ["f.py"], last_feedback: fullDiffFeedback },
+    ],
+    controls: [],
+    attempts: [
+      { id: 10, task_id: 1, attempt_no: 1, worker_agent: "agy", verifier_agent: "codex", outcome: "OK", error_detail: null },
+      { id: 11, task_id: 2, attempt_no: 1, worker_agent: "codex", verifier_agent: null, outcome: "RUNNING", error_detail: null },
+      { id: 12, task_id: 3, attempt_no: 1, worker_agent: "agy", verifier_agent: "codex", outcome: "ERROR", error_detail: xss1, tier1_status: "SKIPPED" },
+      { id: 13, task_id: 3, attempt_no: 2, worker_agent: "codex", verifier_agent: "claude", outcome: "OK", error_detail: null },
+      { id: 14, task_id: 4, attempt_no: 1, worker_agent: "agy", verifier_agent: null, outcome: "ERROR", error_detail: "Old error one" },
+      { id: 15, task_id: 4, attempt_no: 2, worker_agent: "codex", verifier_agent: null, outcome: "ERROR", error_detail: "Second error two" },
+      { id: 16, task_id: 4, attempt_no: 3, worker_agent: "claude", verifier_agent: null, outcome: "TIMEOUT", error_detail: "Third error three" },
+      { id: 17, task_id: 4, attempt_no: 4, worker_agent: "agy", verifier_agent: null, outcome: "ERROR", error_detail: xss2 },
+      { id: 18, task_id: 4, attempt_no: 5, worker_agent: "codex", verifier_agent: "claude", outcome: "OK", error_detail: null },
+      { id: 19, task_id: 5, attempt_no: 1, worker_agent: "agy", verifier_agent: null, outcome: "ERROR", error_detail: fullSameError },
+      { id: 20, task_id: 6, attempt_no: 1, worker_agent: "codex", verifier_agent: null, outcome: "ERROR", error_detail: fullDiffError, tier1_status: "SKIPPED" },
+      { id: 21, task_id: 6, attempt_no: 1, worker_agent: "claude", verifier_agent: null, outcome: "ERROR", error_detail: xssSkipped, tier1_status: "SKIPPED" },
+    ],
+    board_md: "",
+  };
+  // Adjust task 6 to have a single attempt for pre-truncation dedup check; move xssSkipped to task 7
+  trailSwarm.tasks.push({ id: 7, task_key: "t-skip", title: "Skipped Tier1 XSS", status: "REDO", allowed_paths: ["g.py"], last_feedback: "" });
+  trailSwarm.attempts[trailSwarm.attempts.length - 1].task_id = 7;
+
+  latestEventSource.emit("swarm", { data: JSON.stringify(trailSwarm) });
+
+  const taskRows = collectByClass(elements["swarm-tasks-list"], "swarm-task-card");
+  const rowById = (id) => taskRows.find((r) => r.dataset.taskId === String(id));
+
+  // Single OK and Single RUNNING keep .swarm-attempt-trail.hidden
+  const okTrail = findFirstByClass(rowById(1), "swarm-attempt-trail");
+  const runTrail = findFirstByClass(rowById(2), "swarm-attempt-trail");
+  assert.ok(okTrail && okTrail.classList.contains("hidden"), "Single OK must keep .swarm-attempt-trail hidden");
+  assert.ok(runTrail && runTrail.classList.contains("hidden"), "Single RUNNING must keep .swarm-attempt-trail hidden");
+
+  // Retried task reveals .swarm-attempt-trail with badge-err / badge-ok and literal XSS text
+  const retryRow = rowById(3);
+  const retryTrail = findFirstByClass(retryRow, "swarm-attempt-trail");
+  assert.ok(retryTrail && !retryTrail.classList.contains("hidden"));
+  const retryPills = collectByClass(findFirstByClass(retryTrail, "swarm-attempt-pills"), "badge");
+  assert.strictEqual(retryPills.length, 2);
+  assert.strictEqual(retryPills[0].classList.contains("badge-err"), true);
+  assert.strictEqual(retryPills[0].textContent, "#1 agy ERROR");
+  assert.strictEqual(retryPills[1].classList.contains("badge-ok"), true);
+  assert.strictEqual(retryPills[1].textContent, "#2 codex OK");
+  const retryErrs = collectByClass(retryTrail, "swarm-attempt-error");
+  assert.strictEqual(retryErrs.length, 1);
+  assert.strictEqual(retryErrs[0].textContent, "#1 (agy): Worker failed <script>alert(1)</script>");
+  assert.strictEqual(collectByTag(retryRow, "script").length, 0);
+  assert.strictEqual(collectByTag(retryRow, "img").length, 0);
+
+  // Capped to latest 3 chronological failed attempts + truncation <= 220 + XSS safe
+  const capTrail = findFirstByClass(rowById(4), "swarm-attempt-trail");
+  const capErrs = collectByClass(capTrail, "swarm-attempt-error");
+  assert.strictEqual(capErrs.length, 3, "Must cap displayed errors to latest 3 failed attempts");
+  assert.strictEqual(capErrs[0].textContent, "#2 (codex): Second error two");
+  assert.strictEqual(capErrs[1].textContent, "#3 (claude): Third error three");
+  assert.ok(capErrs[2].textContent.startsWith("#4 (agy): Boom <img src=x onerror=alert(2)> "));
+  assert.ok(capErrs[2].textContent.endsWith("..."));
+  const capMsg = capErrs[2].textContent.slice("#4 (agy): ".length);
+  assert.ok(capMsg.length <= 220, "Error detail must be truncated to <= 220 chars");
+  assert.strictEqual(collectByTag(capTrail, "img").length, 0);
+
+  // Pre-truncation deduplication: identical >220 skips error line, differing >220 keeps error line
+  const dedupSkipTrail = findFirstByClass(rowById(5), "swarm-attempt-trail");
+  assert.strictEqual(collectByClass(dedupSkipTrail, "swarm-attempt-error").length, 0, "Matching full normalized >220 error_detail must be deduplicated");
+  const dedupKeepTrail = findFirstByClass(rowById(6), "swarm-attempt-trail");
+  const dedupKeepErrs = collectByClass(dedupKeepTrail, "swarm-attempt-error");
+  assert.strictEqual(dedupKeepErrs.length, 1, "Error differing past char 220 must NOT be deduplicated");
+  assert.ok(dedupKeepErrs[0].textContent.endsWith("..."));
+  assert.ok(dedupKeepErrs[0].textContent.slice("#1 (codex): ".length).length <= 220);
+
+  // #swarm-attempts-list renders .list-item-error for SKIPPED tier1 attempts safely via textContent
+  const attList = elements["swarm-attempts-list"];
+  const attErrs = collectByClass(attList, "list-item-error");
+  assert.ok(attErrs.some((el) => el.textContent === "Worker failed <script>alert(1)</script>"));
+  const skippedErrEl = attErrs.find((el) => el.textContent.startsWith("Tier1 skipped <img src=x onerror=alert(3)> "));
+  assert.ok(skippedErrEl, "SKIPPED attempt must show error_detail in .list-item-error");
+  assert.ok(skippedErrEl.textContent.length <= 220 && skippedErrEl.textContent.endsWith("..."));
+  assert.strictEqual(collectByTag(attList, "script").length, 0);
+  assert.strictEqual(collectByTag(attList, "img").length, 0);
+
+  // Dedup must NOT suppress error line when taskAttempts.length > 1 even if error_detail equals task.last_feedback
+  const dedupRetryCheck = JSON.parse(JSON.stringify(trailSwarm));
+  dedupRetryCheck.tasks.push({ id: 8, task_key: "t-dedup-retry", title: "Retried Same Feedback", status: "REDO", allowed_paths: ["h.py"], last_feedback: "Repeated exact error" });
+  dedupRetryCheck.attempts.push({ id: 22, task_id: 8, attempt_no: 1, worker_agent: "agy", verifier_agent: null, outcome: "ERROR", error_detail: "Repeated exact error" });
+  dedupRetryCheck.attempts.push({ id: 23, task_id: 8, attempt_no: 2, worker_agent: "codex", verifier_agent: null, outcome: "RUNNING", error_detail: null });
+  latestEventSource.emit("swarm", { data: JSON.stringify(dedupRetryCheck) });
+  const dedupRetryRow = collectByClass(elements["swarm-tasks-list"], "swarm-task-card").find((r) => r.dataset.taskId === "8");
+  const dedupRetryErrs = collectByClass(findFirstByClass(dedupRetryRow, "swarm-attempt-trail"), "swarm-attempt-error");
+  assert.strictEqual(dedupRetryErrs.length, 1, "Dedup must apply only when taskAttempts.length === 1");
+  assert.strictEqual(dedupRetryErrs[0].textContent, "#1 (agy): Repeated exact error");
+
+  // 5) Terminal FAILED & INTERRUPTED backup-orchestrator failover + primary tie-breaks
+  const failoverFailed = {
+    run: {
+      id: "sw-fo-failed",
+      status: "RUNNING",
+      orchestrator_agent: "agy",
+      verifier_agent: "codex",
+      max_total_workers: 2,
+      cycle_count: 1,
+      total_llm_turns: 2,
+      integration_branch: "rika/swarm/sw-fo-failed/integration",
+    },
+    tasks: [],
+    controls: [],
+    attempts: [],
+    board_md: "",
+  };
+  latestEventSource.emit("swarm", { data: JSON.stringify(failoverFailed) });
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "codex",
+      role: "orchestrator",
+      task_id: 0,
+      kind: "status",
+      text: "thinking",
+      timestamp: "2026-12-18T01:00:00Z",
+      activity: "thinking",
+      detail: "Backup planner active",
+      replay: false,
+    }),
+  });
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "codex",
+      role: "orchestrator",
+      task_id: 0,
+      kind: "stderr",
+      text: "error",
+      timestamp: "2026-12-18T01:00:01Z",
+      activity: "error",
+      detail: "Backup codex crashed: 503",
+      replay: false,
+    }),
+  });
+  failoverFailed.run.status = "FAILED";
+  latestEventSource.emit("swarm", { data: JSON.stringify(failoverFailed) });
+  const foFailNode = findFirstByClass(elements["swarm-topology"], "swarm-node-orchestrator");
+  assert.strictEqual(findFirstByClass(foFailNode, "badge").textContent, "codex");
+  assert.strictEqual(findFirstByClass(foFailNode, "swarm-activity-ticker").textContent, "Backup codex crashed: 503");
+
+  // Also preserve backup fault on terminal INTERRUPTED when primary has no record
+  failoverFailed.run.status = "INTERRUPTED";
+  latestEventSource.emit("swarm", { data: JSON.stringify(failoverFailed) });
+  assert.strictEqual(findFirstByClass(foFailNode, "badge").textContent, "codex");
+  assert.strictEqual(findFirstByClass(foFailNode, "swarm-activity-ticker").textContent, "Backup codex crashed: 503");
+
+  // Terminal INTERRUPTED (max_cycles) after earlier failover fault MUST NOT resurrect stale backup fault when baseOrchAgent has non-fault settled record
+  const intrAfterFailover = {
+    run: {
+      id: "sw-intr-stale-fo",
+      status: "RUNNING",
+      orchestrator_agent: "agy",
+      verifier_agent: "codex",
+      max_total_workers: 2,
+      cycle_count: 5,
+      total_llm_turns: 8,
+      integration_branch: "rika/swarm/sw-intr-stale-fo/integration",
+    },
+    tasks: [],
+    controls: [],
+    attempts: [],
+    board_md: "",
+  };
+  latestEventSource.emit("swarm", { data: JSON.stringify(intrAfterFailover) });
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "agy",
+      role: "orchestrator",
+      task_id: 0,
+      kind: "status",
+      text: "done",
+      timestamp: "2026-12-18T01:02:00Z",
+      activity: "done",
+      detail: "Cycle 5 complete",
+      replay: true,
+    }),
+  });
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "codex",
+      role: "orchestrator",
+      task_id: 0,
+      kind: "stderr",
+      text: "error",
+      timestamp: "2026-12-18T01:01:00Z",
+      activity: "error",
+      detail: "Stale cycle 1 backup fault",
+      replay: true,
+    }),
+  });
+  intrAfterFailover.run.status = "INTERRUPTED";
+  latestEventSource.emit("swarm", { data: JSON.stringify(intrAfterFailover) });
+  const intrNode = findFirstByClass(elements["swarm-topology"], "swarm-node-orchestrator");
+  assert.strictEqual(findFirstByClass(intrNode, "badge").textContent, "agy");
+  assert.strictEqual(findFirstByClass(intrNode, "swarm-activity-ticker").textContent, "Status: INTERRUPTED");
+  assert.ok(!intrNode.textContent.includes("Stale cycle 1 backup fault"));
+
+  // Primary-agent fault tie-break in findActiveOrchestratorTelemetryAgent()
+  const tieOrchSwarm = {
+    run: {
+      id: "sw-tie-orch",
+      status: "RUNNING",
+      orchestrator_agent: "agy",
+      verifier_agent: "codex",
+      max_total_workers: 2,
+      cycle_count: 1,
+      total_llm_turns: 2,
+      integration_branch: "rika/swarm/sw-tie-orch/integration",
+    },
+    tasks: [],
+    controls: [],
+    attempts: [],
+    board_md: "",
+  };
+  latestEventSource.emit("swarm", { data: JSON.stringify(tieOrchSwarm) });
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "codex",
+      role: "orchestrator",
+      task_id: 0,
+      kind: "stderr",
+      text: "error",
+      timestamp: "2026-12-18T01:03:00Z",
+      activity: "error",
+      detail: "Backup codex fault",
+      replay: true,
+    }),
+  });
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "agy",
+      role: "orchestrator",
+      task_id: 0,
+      kind: "stderr",
+      text: "error",
+      timestamp: "2026-12-18T01:03:01Z",
+      activity: "error",
+      detail: "Primary agy fault",
+      replay: true,
+    }),
+  });
+  tieOrchSwarm.run.status = "FAILED";
+  latestEventSource.emit("swarm", { data: JSON.stringify(tieOrchSwarm) });
+  const tieOrchNode = findFirstByClass(elements["swarm-topology"], "swarm-node-orchestrator");
+  assert.strictEqual(findFirstByClass(tieOrchNode, "badge").textContent, "agy");
+  assert.strictEqual(findFirstByClass(tieOrchNode, "swarm-activity-ticker").textContent, "Primary agy fault");
+
+  // Primary-agent fault tie-break in findLiveVerifierEntry()
+  const tieVerSwarm = {
+    run: {
+      id: "sw-tie-ver",
+      status: "RUNNING",
+      orchestrator_agent: "agy",
+      verifier_agent: "codex",
+      max_total_workers: 2,
+      cycle_count: 1,
+      total_llm_turns: 2,
+      integration_branch: "rika/swarm/sw-tie-ver/integration",
+    },
+    tasks: [
+      { id: 80, task_key: "t80", status: "VERIFYING", assigned_agent: "agy", verifier_agent: "codex", allowed_paths: ["x.py"] },
+    ],
+    controls: [],
+    attempts: [
+      { id: 90, task_id: 80, outcome: "RUNNING", finished_at: null, started_at: "2026-12-18T01:04:00Z" },
+    ],
+    board_md: "",
+  };
+  latestEventSource.emit("swarm", { data: JSON.stringify(tieVerSwarm) });
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "claude",
+      role: "verifier",
+      task_id: 80,
+      kind: "stderr",
+      text: "error",
+      timestamp: "2026-12-18T01:04:01Z",
+      activity: "error",
+      detail: "Old peer claude fault",
+      replay: true,
+    }),
+  });
+  latestEventSource.emit("stream", {
+    data: JSON.stringify({
+      agent_name: "codex",
+      role: "verifier",
+      task_id: 80,
+      kind: "stderr",
+      text: "error",
+      timestamp: "2026-12-18T01:04:02Z",
+      activity: "error",
+      detail: "Primary verifier codex fault",
+      replay: true,
+    }),
+  });
+  const tieVerNode = findFirstByClass(elements["swarm-topology"], "swarm-node-verifier");
+  assert.strictEqual(findFirstByClass(tieVerNode, "badge").textContent, "codex");
+  assert.strictEqual(findFirstByClass(tieVerNode, "swarm-activity-ticker").textContent, "Primary verifier codex fault");
+
+  // 6) PAUSED empty-detail fallback displays "Paused on #<id>" / "Paused verifying #<id>"
+  const pausedSwarm = {
+    run: {
+      id: "sw-paused-copy",
+      status: "PAUSED",
+      orchestrator_agent: "agy",
+      verifier_agent: "codex",
+      max_total_workers: 2,
+      cycle_count: 1,
+      total_llm_turns: 2,
+      integration_branch: "rika/swarm/sw-paused-copy/integration",
+    },
+    tasks: [
+      { id: 40, task_key: "t40", status: "RUNNING", assigned_agent: "agy", verifier_agent: null, allowed_paths: ["src/a.py"] },
+      { id: 41, task_key: "t41", status: "VERIFYING", assigned_agent: "codex", verifier_agent: "claude", allowed_paths: ["src/b.py"] },
+    ],
+    controls: [],
+    attempts: [
+      { id: 60, task_id: 40, outcome: "RUNNING", finished_at: null, started_at: "2026-12-18T01:05:00Z" },
+      { id: 61, task_id: 41, outcome: "RUNNING", finished_at: null, started_at: "2026-12-18T01:05:01Z" },
+    ],
+    board_md: "",
+  };
+  latestEventSource.emit("swarm", { data: JSON.stringify(pausedSwarm) });
+  const pausedWorkerCard = collectByClass(elements["swarm-topology"], "swarm-worker-card").find(
+    (el) => el.dataset.taskId === "40"
+  );
+  const pausedVerNode = findFirstByClass(elements["swarm-topology"], "swarm-node-verifier");
+  assert.strictEqual(findFirstByClass(pausedWorkerCard, "stage-activity-ticker").textContent, "Paused on #40");
+  assert.strictEqual(findFirstByClass(pausedVerNode, "swarm-activity-ticker").textContent, "Paused verifying #41 t41");
+
+  // 7) syncHealthButtons() & reprobeAgentHealth() guard during live RUNNING/PAUSING swarm (including renderAgents rebuild) AND savingAgents
+  const agentList = elements["agent-list"];
+  const getReprobes = () => collectByClass(agentList, "agent-reprobe-btn");
+  assert.strictEqual(elements["check-health-btn"].disabled, false);
+  assert.ok(getReprobes().every((btn) => btn.disabled === false));
+
+  // Emit RUNNING swarm -> immediately locks #check-health-btn and all .agent-reprobe-btn
+  const liveSwarm = JSON.parse(JSON.stringify(pausedSwarm));
+  liveSwarm.run.status = "RUNNING";
+  latestEventSource.emit("swarm", { data: JSON.stringify(liveSwarm) });
+  assert.strictEqual(elements["check-health-btn"].disabled, true, "RUNNING swarm must disable #check-health-btn");
+  assert.ok(getReprobes().every((btn) => btn.disabled === true), "RUNNING swarm must disable .agent-reprobe-btn");
+
+  const healthPostsBeforeLive = fetchCalls.filter((c) => c.url.includes("health-check")).length;
+  elements["check-health-btn"].dispatchEvent("click");
+  getReprobes()[0].dispatchEvent("click");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.strictEqual(
+    fetchCalls.filter((c) => c.url.includes("health-check")).length,
+    healthPostsBeforeLive,
+    "reprobeAgentHealth() must reject while swarm is RUNNING"
+  );
+
+  // Trigger renderAgents() rebuild branch (change agent count) while swarm is RUNNING
+  const expandedState = JSON.parse(JSON.stringify(currentState));
+  expandedState.agents.push({
+    name: "backup",
+    adapter: "codex",
+    enabled: true,
+    status: "ERROR",
+    turns: 0,
+    total_turns: 0,
+    cooldown_until: null,
+    last_error: "Needs probe",
+    configured_model: "gpt-5.3-codex",
+    configured_effort: null,
+    reported_model: null,
+    configurable: true,
+    effort_options: [],
+    is_running: false,
+    active_command: null,
+  });
+  latestEventSource.emit("snapshot", { data: JSON.stringify(expandedState) });
+  assert.strictEqual(elements["check-health-btn"].disabled, true);
+  assert.ok(getReprobes().every((btn) => btn.disabled === true), "renderAgents rebuild branch must call syncHealthButtons()");
+
+  // Switch to PAUSING -> stays disabled
+  liveSwarm.run.status = "PAUSING";
+  latestEventSource.emit("swarm", { data: JSON.stringify(liveSwarm) });
+  assert.strictEqual(elements["check-health-btn"].disabled, true);
+  assert.ok(getReprobes().every((btn) => btn.disabled === true));
+
+  // Switch to COMPLETED -> unlocks
+  liveSwarm.run.status = "COMPLETED";
+  latestEventSource.emit("swarm", { data: JSON.stringify(liveSwarm) });
+  assert.strictEqual(elements["check-health-btn"].disabled, false);
+  assert.ok(getReprobes().every((btn) => btn.disabled === false));
+
+  // Start saving agy -> locks #check-health-btn AND ALL .agent-reprobe-btn (including codex's)
+  const agyRow = Array.from(agentList.children).find((li) => li.dataset.agent === "agy");
+  const agyBtns = collectByTag(agyRow, "button");
+  const agyCfgBtn = agyBtns.find((b) => b.textContent === "Configure");
+  agyCfgBtn.dispatchEvent("click");
+  const agySaveBtn = collectByTag(agyRow, "button").find((b) => b.textContent === "Save");
+  agySaveBtn.dispatchEvent("click");
+  assert.strictEqual(elements["check-health-btn"].disabled, true, "savingAgents must disable #check-health-btn");
+  assert.ok(getReprobes().every((btn) => btn.disabled === true), "savingAgents must disable all .agent-reprobe-btn");
+  const healthPostsBeforeSave = fetchCalls.filter((c) => c.url.includes("health-check")).length;
+  elements["check-health-btn"].dispatchEvent("click");
+  getReprobes()[1].dispatchEvent("click");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.strictEqual(
+    fetchCalls.filter((c) => c.url.includes("health-check")).length,
+    healthPostsBeforeSave,
+    "reprobeAgentHealth() must reject while savingAgents is active"
+  );
+  holdSaveResolve({ ok: true, status: 200, json: async () => ({ ok: true }) });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.strictEqual(elements["check-health-btn"].disabled, false);
+  assert.ok(getReprobes().every((btn) => btn.disabled === false));
+
+  console.log("PASS");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    _run_app_js_in_node(node_script)

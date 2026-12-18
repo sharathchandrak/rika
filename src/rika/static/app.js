@@ -296,6 +296,11 @@
     return "badge-neutral";
   }
 
+  function isSwarmRunLive(run) {
+    const runStatus = run && run.status ? String(run.status).toUpperCase() : "";
+    return runStatus === "RUNNING" || runStatus === "PAUSING";
+  }
+
   function isPlaceholderBrief(text) {
     if (typeof text !== "string") {
       return true;
@@ -316,6 +321,21 @@
       return str.slice(0, limit - 3) + "...";
     }
     return str;
+  }
+
+  function normalizeAttemptError(text, maxChars) {
+    const normalized = String(text || "")
+      .replace(/\s+/g, " ")
+      .trim();
+    if (!normalized) {
+      return "";
+    }
+    if (typeof maxChars === "number" && maxChars > 0 && normalized.length > maxChars) {
+      return maxChars > 3
+        ? normalized.slice(0, maxChars - 3) + "..."
+        : normalized.slice(0, maxChars);
+    }
+    return normalized;
   }
 
   function roundFeedbackKind(statusStr) {
@@ -958,13 +978,14 @@
     }
 
     const activeSwarm = swarmState !== undefined ? swarmState : lastSwarmState;
+    const activeRun = activeSwarm && activeSwarm.run ? activeSwarm.run : null;
     const runStatus =
-      activeSwarm && activeSwarm.run && activeSwarm.run.status
-        ? String(activeSwarm.run.status).toUpperCase()
+      activeRun && activeRun.status
+        ? String(activeRun.status).toUpperCase()
         : "";
     const statusEl = byId("room-status");
     if (statusEl) {
-      if (runStatus === "RUNNING" || runStatus === "PAUSING") {
+      if (isSwarmRunLive(activeRun)) {
         statusEl.textContent = "SWARM " + runStatus;
         if (statusEl.classList) {
           statusEl.classList.add("status-live-swarm");
@@ -1501,7 +1522,9 @@
   function syncHealthButtons() {
     const enabledCount = countEnabledAgents(lastSnapshot);
     const hasReprobing = Object.keys(reprobingAgents).length > 0;
+    const hasSaving = Object.keys(savingAgents).length > 0;
     const leaseActive = Boolean(lastSnapshot && lastSnapshot.lease_active);
+    const swarmLive = isSwarmRunLive(lastSwarmState && lastSwarmState.run);
     const checkBtn = byId("check-health-btn");
     if (checkBtn) {
       checkBtn.disabled =
@@ -1509,9 +1532,11 @@
         enabledCount === 0 ||
         healthCheckInFlight ||
         hasReprobing ||
+        hasSaving ||
         actionInFlight ||
         swarmConfigInFlight ||
-        leaseActive;
+        leaseActive ||
+        swarmLive;
       checkBtn.textContent = healthCheckInFlight ? "Checking..." : "Check Health";
     }
     const list = byId("agent-list");
@@ -1533,9 +1558,11 @@
           healthCheckInFlight ||
           isReprobing ||
           isSaving ||
+          hasSaving ||
           actionInFlight ||
           swarmConfigInFlight ||
-          leaseActive;
+          leaseActive ||
+          swarmLive;
         li._rikaRefs.reprobeBtn.textContent = isReprobing
           ? "Checking..."
           : "Re-probe";
@@ -2077,6 +2104,7 @@
       updateAgentRow(li, agent, true);
       list.appendChild(li);
     }
+    syncHealthButtons();
   }
 
   function isAgentActive(agent, state) {
@@ -4451,22 +4479,32 @@
     return slots;
   }
 
-  function findActiveOrchestratorTelemetryAgent() {
+  function findActiveOrchestratorTelemetryAgent(preferredAgent) {
     const keys = Object.keys(swarmActivity);
-    let faultAgent = "";
+    const preferred = preferredAgent ? String(preferredAgent) : "";
+    let preferredNonFault = "";
+    let preferredFault = "";
+    let backupFault = "";
     for (let i = 0; i < keys.length; i += 1) {
       const rec = swarmActivity[keys[i]];
       if (!rec || rec.role !== "orchestrator" || rec.taskId !== 0 || !rec.agentName) {
         continue;
       }
+      const recName = String(rec.agentName);
       if (!rec.settled) {
-        return String(rec.agentName);
+        return recName;
       }
-      if (rec.settledReason === "fault" && !faultAgent) {
-        faultAgent = String(rec.agentName);
+      if (rec.settledReason === "fault") {
+        if (preferred && recName === preferred) {
+          preferredFault = recName;
+        } else if (!backupFault) {
+          backupFault = recName;
+        }
+      } else if (preferred && recName === preferred) {
+        preferredNonFault = recName;
       }
     }
-    return faultAgent;
+    return preferredFault || preferredNonFault || backupFault;
   }
 
   function findLiveVerifierEntry(verifyingTasks) {
@@ -4494,6 +4532,7 @@
     for (let i = 0; i < verifyingTasks.length; i += 1) {
       const vt = verifyingTasks[i];
       const vtId = Number(vt.id);
+      let fallbackFault = null;
       for (let j = 0; j < keys.length; j += 1) {
         const rec = swarmActivity[keys[j]];
         if (
@@ -4503,8 +4542,16 @@
           rec.agentName &&
           rec.settledReason === "fault"
         ) {
-          return rec;
+          if (vt.verifier_agent && rec.agentName === String(vt.verifier_agent)) {
+            return rec;
+          }
+          if (!fallbackFault) {
+            fallbackFault = rec;
+          }
         }
+      }
+      if (fallbackFault) {
+        return fallbackFault;
       }
     }
     return null;
@@ -4513,6 +4560,7 @@
   function updateSwarmWorkerCard(card, slotIndex, task, verAgent, isLiveRun, emptyCtx) {
     const refs = card._workerRefs;
     const slotLabel = "Slot " + String(slotIndex + 1);
+    const runStatus = String((emptyCtx && emptyCtx.runStatus) || "IDLE").toUpperCase();
     if (!task) {
       if (card.dataset) {
         delete card.dataset.taskId;
@@ -4522,7 +4570,6 @@
       }
       const ctx = emptyCtx || {};
       const run = ctx.run || null;
-      const runStatus = ctx.runStatus || "IDLE";
       const tasksLen = Number(ctx.tasksLen || 0);
       const finishedCount = Number(ctx.finishedCount || 0);
       const queuedCount = Number(ctx.queuedCount || 0);
@@ -4595,12 +4642,16 @@
     }
 
     const workerAgent = String(task.assigned_agent || task.preferred_agent || "worker");
+    const fallbackWorkerDetail =
+      !isLiveRun && runStatus === "PAUSED"
+        ? "Paused on #" + tidStr
+        : "Working on #" + tidStr;
     const live = resolveSwarmRoleActivity(
       "worker",
       task.id,
       workerAgent,
       "coding",
-      "Working on #" + tidStr
+      fallbackWorkerDetail
     );
     const faultActive =
       live.activity === "retrying" ||
@@ -4749,7 +4800,10 @@
     const topoKey = [run ? String(run.id || "") : "", String(slotCount)].join("|");
 
     // Orchestrator derived state
-    const orchTelemetryAgent = isLiveRun ? findActiveOrchestratorTelemetryAgent() : "";
+    const orchTelemetryAgent =
+      isLiveRun || runStatus === "FAILED" || runStatus === "INTERRUPTED"
+        ? findActiveOrchestratorTelemetryAgent(baseOrchAgent)
+        : "";
     const orchAgent = orchTelemetryAgent || baseOrchAgent;
     const orchRec =
       swarmActivity[makeSwarmActivityKey("orchestrator", 0, orchAgent)] || null;
@@ -4887,12 +4941,17 @@
             (rawVerAct === "error" && isLiveRun))
       );
       verStateClass = rawVerAct;
+      const verifierTaskSuffix =
+        String(primaryTask.id) +
+        (primaryTask.task_key ? " " + String(primaryTask.task_key) : "");
+      const fallbackVerDetail =
+        !isLiveRun && runStatus === "PAUSED"
+          ? "Paused verifying #" + verifierTaskSuffix
+          : "Verifying #" + verifierTaskSuffix;
       const rawVerDetail =
         primaryLiveVer && primaryLiveVer.detail
           ? primaryLiveVer.detail
-          : "Verifying #" +
-            String(primaryTask.id) +
-            (primaryTask.task_key ? " " + String(primaryTask.task_key) : "");
+          : fallbackVerDetail;
       verTickerText = formatActivityCaption(
         rawVerDetail,
         verStateClass,
@@ -5295,6 +5354,10 @@
     fbEl.className = "list-item-body hidden";
     li.appendChild(fbEl);
 
+    const attemptTrailEl = document.createElement("div");
+    attemptTrailEl.className = "swarm-attempt-trail hidden";
+    li.appendChild(attemptTrailEl);
+
     const actionsRow = document.createElement("div");
     actionsRow.className = "swarm-task-actions";
 
@@ -5338,6 +5401,7 @@
       verifyBadge: verifyBadge,
       metaEl: metaEl,
       fbEl: fbEl,
+      attemptTrailEl: attemptTrailEl,
       diffBtn: diffBtn,
       editBtn: editBtn,
       overrideBtn: overrideBtn,
@@ -5432,6 +5496,88 @@
     } else {
       refs.fbEl.textContent = "";
       refs.fbEl.classList.add("hidden");
+    }
+
+    clearChildren(refs.attemptTrailEl);
+    const taskAttempts = [];
+    if (Array.isArray(attempts)) {
+      const targetTaskId = Number(task.id);
+      for (let i = 0; i < attempts.length; i += 1) {
+        const att = attempts[i];
+        if (att && Number(att.task_id) === targetTaskId) {
+          taskAttempts.push(att);
+        }
+      }
+    }
+    taskAttempts.sort(function (a, b) {
+      const aNo = Number(a.attempt_no || 0);
+      const bNo = Number(b.attempt_no || 0);
+      if (aNo !== bNo) {
+        return aNo - bNo;
+      }
+      return Number(a.id || 0) - Number(b.id || 0);
+    });
+    const errorEntries = [];
+    for (let i = 0; i < taskAttempts.length; i += 1) {
+      const att = taskAttempts[i];
+      const fullNorm = normalizeAttemptError(att.error_detail);
+      if (fullNorm) {
+        errorEntries.push({
+          attemptNo: String(att.attempt_no || i + 1),
+          workerAgent: String(att.worker_agent || "-"),
+          rawDetail: att.error_detail,
+          fullNorm: fullNorm,
+        });
+      }
+    }
+    if (taskAttempts.length > 1 || errorEntries.length > 0) {
+      const pillsRow = document.createElement("div");
+      pillsRow.className = "swarm-attempt-pills";
+      for (let i = 0; i < taskAttempts.length; i += 1) {
+        const att = taskAttempts[i];
+        const attNo = String(att.attempt_no || i + 1);
+        const attAgent = String(att.worker_agent || "-");
+        const attOutcome = String(att.outcome || "RUNNING").toUpperCase();
+        pillsRow.appendChild(
+          makeBadge(
+            "#" + attNo + " " + attAgent + " " + attOutcome,
+            statusBadgeVariant(attOutcome)
+          )
+        );
+      }
+      refs.attemptTrailEl.appendChild(pillsRow);
+
+      const fullFeedbackNorm = normalizeAttemptError(task.last_feedback);
+      const visibleErrors = [];
+      for (let i = 0; i < errorEntries.length; i += 1) {
+        const entry = errorEntries[i];
+        if (
+          taskAttempts.length === 1 &&
+          fullFeedbackNorm &&
+          entry.fullNorm === fullFeedbackNorm
+        ) {
+          continue;
+        }
+        visibleErrors.push(entry);
+      }
+      const cappedErrors =
+        visibleErrors.length > 3 ? visibleErrors.slice(-3) : visibleErrors;
+      for (let i = 0; i < cappedErrors.length; i += 1) {
+        const entry = cappedErrors[i];
+        const errEl = document.createElement("div");
+        errEl.className = "swarm-attempt-error";
+        errEl.textContent =
+          "#" +
+          entry.attemptNo +
+          " (" +
+          entry.workerAgent +
+          "): " +
+          normalizeAttemptError(entry.rawDetail, 220);
+        refs.attemptTrailEl.appendChild(errEl);
+      }
+      refs.attemptTrailEl.classList.remove("hidden");
+    } else {
+      refs.attemptTrailEl.classList.add("hidden");
     }
 
     const hasDiff = Boolean(findTaskDiffPath(task, attempts));
@@ -5616,6 +5762,14 @@
         li.appendChild(summary);
       }
 
+      const errDetailText = normalizeAttemptError(att.error_detail, 220);
+      if (errDetailText) {
+        const errEl = document.createElement("div");
+        errEl.className = "list-item-error";
+        errEl.textContent = errDetailText;
+        li.appendChild(errEl);
+      }
+
       if (att.diff_path) {
         const btnRow = document.createElement("div");
         btnRow.className = "list-item-row";
@@ -5662,6 +5816,7 @@
     renderSwarmQueueRail(swarmState);
     renderSwarmPanel(swarmState);
     updateSwarmAvailability(lastSnapshot, swarmState);
+    syncHealthButtons();
   }
 
   function applySnapshot(state) {
@@ -6246,15 +6401,16 @@
       typeof agentNameOrNull === "string" && agentNameOrNull.trim()
         ? agentNameOrNull.trim()
         : null;
+    const hasSaving = Object.keys(savingAgents).length > 0;
+    const swarmLive = isSwarmRunLive(lastSwarmState && lastSwarmState.run);
     if (
       healthCheckInFlight ||
       actionInFlight ||
       swarmConfigInFlight ||
+      hasSaving ||
+      swarmLive ||
       Object.keys(reprobingAgents).length > 0
     ) {
-      return false;
-    }
-    if (targetName && savingAgents[targetName]) {
       return false;
     }
 
@@ -6995,7 +7151,6 @@
         if (
           workersRes.status === "empty" &&
           swarmConfigDirty &&
-          lastSwarmConfig &&
           workersEl &&
           workersEl.id &&
           workersEl.tagName === "INPUT"
@@ -7020,7 +7175,6 @@
         if (
           capRes.status === "empty" &&
           swarmConfigDirty &&
-          lastSwarmConfig &&
           capEl &&
           capEl.id &&
           capEl.tagName === "INPUT"

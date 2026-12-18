@@ -2341,6 +2341,27 @@ body.motion-paused .rika-anim {
   }
 }
 
+.swarm-attempt-trail {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  margin-top: 2px;
+}
+
+.swarm-attempt-pills {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.swarm-attempt-error {
+  color: #fca5a5;
+  font-size: 12px;
+  font-family: var(--mono);
+  word-break: break-word;
+}
+
 .hidden {
   display: none;
 }
