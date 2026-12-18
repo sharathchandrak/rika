@@ -174,11 +174,37 @@ def test_wave7_swarm_docs_and_modules_present() -> None:
 def test_wave9_docs_and_version() -> None:
     import rika
 
-    assert rika.__version__ == "0.7.0"
+    assert rika.__version__ == "0.8.0"
     readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
     skill_text = (REPO_ROOT / "src" / "rika" / "skills" / "rika" / "SKILL.md").read_text(
         encoding="utf-8"
     )
     assert "rika swarm config" in readme_text and "--reset-health" in readme_text
     assert "rika swarm config" in skill_text and "--reset-health" in skill_text
+
+
+def test_wave10_docs_and_version() -> None:
+    import rika
+
+    assert rika.__version__ == "0.8.0"
+    readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    assert "5 purely additive tables" in readme_text
+    assert "POST`/`PUT`/`PATCH`/`DELETE" in readme_text
+    assert "GET /api/stream" in readme_text
+
+    skill_path = REPO_ROOT / "src" / "rika" / "skills" / "rika" / "SKILL.md"
+    skill_lines = skill_path.read_text(encoding="utf-8").splitlines()
+    assert len(skill_lines) < 500
+    skill_text = "\n".join(skill_lines)
+    assert "`config`," in skill_text or "config," in skill_text
+    assert "[--edit]" in skill_text
+    assert "[--description" in skill_text
+    assert "[--task-key" in skill_text
+
+    spec_text = (REPO_ROOT / "docs" / "designs" / "RIKA_ARCHITECTURE_SPEC.md").read_text(
+        encoding="utf-8"
+    )
+    assert "Rev 1.8" in spec_text
+    assert "error_detail" in spec_text
+    assert "worktree_lock" in spec_text
 

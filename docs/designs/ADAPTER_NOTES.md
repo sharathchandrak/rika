@@ -1,7 +1,7 @@
 # Adapter Verification Notes — Project Rika
 
 **Verified On:** Windows 11 (`PowerShell 5.1`, `Python 3.14.3`, `uv 0.9.30`, `git 2.56.1.windows.2`)  
-**Scope:** Live non-mutating capability spike, Python 3.14.3 wheel check, Win32 Job Object process-tree verification (Wave 0), live `READ_ONLY` dogfood fix (Wave 2), bounded `WORKTREE_WRITE` git worktree spikes (Wave 3), live `--help` MCP-suppression flag audit (Wave 4), Wave 5 live model/effort flag & discovery verification, Wave 6.1 live `claude 2.1.348` verification + `agy 1.5.32` `finished_reason == "print_timeout"` schema, and Wave 7 Swarm role reuse & `StreamEvent` `(task_id, role)` telemetry (`2026-12-16`).
+**Scope:** `Wave 0..Wave 10 (2026-12-18)` — live non-mutating capability spike, Python 3.14.3 wheel check, Win32 Job Object process-tree verification (Wave 0), live `READ_ONLY` dogfood fix (Wave 2), bounded `WORKTREE_WRITE` git worktree spikes (Wave 3), live `--help` MCP-suppression flag audit (Wave 4), Wave 5 live model/effort flag & discovery verification, Wave 6.1 live `claude 2.1.348` verification + `agy 1.5.32` `finished_reason == "print_timeout"` schema, Wave 7 Swarm role reuse & `StreamEvent` `(task_id, role)` telemetry, Wave 9 `doctor --smoke-timeout 90` re-probe, and Wave 10 live 3-CLI `WORKTREE_WRITE` diagnostic probe (`agy 1.6.0`, `codex-cli 0.177.4`, `claude 2.1.348`) + `codex` `file_change` / `base.py` delta-suppression fixes.
 
 ---
 
@@ -92,7 +92,8 @@ Verified via `C:\Python314\python.exe` `ctypes` spike spawning `cmd.exe /c pytho
   - `{"type": "thread.started", "thread_id": "<uuid>"}` (captures `cli_session_id`)
   - `{"type": "turn.started"}`
   - `{"type": "item.started", "item": {"id": "...", "type": "command_execution", "command": "...", "status": "in_progress"}}`
-  - `{"type": "item.completed", "item": {"id": "...", "type": "agent_message"|"command_execution", "text": "...", "phase": "commentary"|"final_answer", "status": "completed"}}`
+  - `{"type": "item.completed", "item": {"id": "...", "type": "agent_message"|"command_execution"|"file_change", "text": "...", "phase": "commentary"|"final_answer", "status": "completed"}}`
+  - **`file_change` Activity Mapping (Wave 10, `codex-cli 0.177.4`):** Live Wave 10 `WORKTREE_WRITE` probing (`41.4s`, `status="OK"`) confirmed `codex` emits `item.started` / `item.completed` with `item.type == "file_change"`. `_CodexTurnParser.on_stdout_events()` maps `file_change` explicitly to `("tool", ..., "coding", "file_change", "edit")` in `WORKTREE_WRITE` mode and `("tool", ..., "reading", "file_change", "read")` in `READ_ONLY` mode.
   - `{"type": "turn.completed", "usage": {"input_tokens": ..., "cached_input_tokens": ..., "output_tokens": ...}}`
 - **Session Resume (Verified Live):**
   - `codex.exe exec resume <thread_id> --config approval_policy="never" --config sandbox_mode="read-only" --skip-git-repo-check --json -o <staging_out_file> -` (run with `cwd=<cwd>` since `exec resume --help` omits `-C`, `-s`, `-a`).
@@ -119,8 +120,9 @@ Verified via `C:\Python314\python.exe` `ctypes` spike spawning `cmd.exe /c pytho
 - **Headless Turns & Session Resume (Verified Live `2026-12-16` on `2.1.348` via `ClaudeAdapter`):**
   - **Turn 1 (`READ_ONLY`):** `-p --output-format json --permission-mode dontAsk --tools Read,Glob,Grep --disable-slash-commands --strict-mcp-config --model sonnet --effort low` (`status="OK"`, `exit_code=0`, `duration_ms=4453`, `cli_session_id="a139d165-567f-402c-b652-c3c831844544"`, read `README.md` and wrote `CLAUDE_T1_OK`).
   - **Turn 2 (`READ_ONLY` Resume via `-r <uuid>`):** Resumed `a139d165-567f-402c-b652-c3c831844544` (`status="OK"`, `exit_code=0`, `duration_ms=2816`, returned `CLAUDE_T2_RESUME_OK`).
-  - **Turn 3 (`WORKTREE_WRITE`):** `-p --output-format json --permission-mode acceptEdits --allowedTools Bash,Edit,Write,Read,Glob,Grep --disable-slash-commands --strict-mcp-config --model sonnet --effort low` (`status="OK"`, `exit_code=0`, `duration_ms=4101`, created `spike_claude.txt` with `CLAUDE_WRITE_OK` directly via Write tool without prompting or git commits).
+  - **Turn 3 (`WORKTREE_WRITE`):** `-p --output-format json --permission-mode acceptEdits --allowedTools Bash,Edit,Write,Read,Glob,Grep --disable-slash-commands --strict-mcp-config --model sonnet --effort low` (`status="OK"`, `exit_code=0`, `duration_ms=4101`, created `spike_claude.txt` with `CLAUDE_WRITE_OK` directly via Write tool without prompting or git commits; re-confirmed live in Wave 10 `WORKTREE_WRITE` diagnostic probe on `2.1.348` in `56.0s`).
   - *(Note: `ClaudeAdapter` intentionally uses `--output-format json` rather than `stream-json --verbose`, so no `--verbose` NDJSON probe is required.)*
+  - **`2026-12-18` Wave 10 Live `WORKTREE_WRITE` Probe (`agy 1.6.0`):** `agy 1.6.0` completed a live isolated git worktree edit cleanly (`84.6s`, `status="OK"`), confirming `WORKTREE_WRITE` compatibility on `1.6.0`. During streaming delta output, `CliAdapterBase.run_turn()` (`src/rika/adapters/base.py`) also suppresses repeated empty `text=""` `delta=true` events via `last_delta_sig` while `StreamingSecretRedactor.feed()` buffers incomplete lines, emitting only the initial activity-transition event and resetting `last_delta_sig = None` on `_flush_delta_redactor()` / non-delta `_emit()`.
 
 ---
 

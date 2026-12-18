@@ -60,14 +60,23 @@ Delivered in Wave 5 (`62c5a7a`) and released as `v0.3.0`:
 
 ---
 
-## 7. Deferred Future Advancements
+## 7. Wave 10 (`v0.8.0`): Swarm Failure Diagnostics, Worktree Concurrency & Telemetry Hardening, and Wave 9 Polish *(Completed in `v0.8.0`)*
+- **Design Doc:** [2026-12-18-wave10-swarm-diagnostics-and-polish-design.md](superpowers/specs/2026-12-18-wave10-swarm-diagnostics-and-polish-design.md)
+- **Scope Delivered:**
+  - **Per-Attempt Forensic Diagnostics (`src/rika/db.py`, `src/rika/worktrees.py`, `src/rika/swarm.py`, `src/rika/cli.py`, `src/rika/static/{app.js,styles.css}`):** Added `swarm_task_attempts.error_detail` (DDL + rollback-safe `ALTER TABLE` migration + `ReadOnlyDatabase._decode_swarm_attempt_row()` fallback + `_normalize_error_detail()` stripping/redaction/1500-char bounding), `OK` invariant (`error_detail = NULL` in `finish_swarm_attempt()` and `finalize_swarm_task_merge()`), atomic pre-attempt `create_failed_swarm_attempt()`, unified `_sql_interrupt_running_attempts()` across `reconcile_startup_recovery()` and `recover_aborted_swarm_run()`, shared `worktrees.format_attempt_trail()`, `.rika/SWARM_BOARD.md` + Cycle `>= 1` Orchestrator prompt attempt/error visibility (`attempts` passed to `render_swarm_board_md()`), `rika swarm status [--json]` attempt/error diagnostics, and `textContent`-only `.swarm-attempt-trail` + `#swarm-attempts-list` `.list-item-error` UI rendering.
+  - **Worktree Concurrency & Adapter Telemetry Hardening (`src/rika/swarm.py`, `src/rika/adapters/{codex.py,base.py}`):** Added async `_SwarmRuntime.worktree_lock` (strictly disjoint from `merge_lock`) serializing `worktree add`/`remove`/`prune`, teardown-safe cancellable `run_git_async` `finally:` cleanup with synchronous top-of-`finally:` resource release, orphan `t*_a*` branch pruning in `reconcile_swarm_git_recovery()`, `_effective_worker_agents()` extraction, `codex.py` `file_change` activity mapping (`coding`/`edit` vs `reading`/`read`), and `base.py` `last_delta_sig` blank `delta=true` event suppression.
+  - **Wave 9 Deferred Polish, Timing Stabilization & Doc Sweep:** Added `isSwarmRunLive()`, `syncHealthButtons()` guards in `applySwarmState()`, `renderAgents()` rebuild, and `reprobeAgentHealth()`, terminal failover-orchestrator fault preservation without stale `INTERRUPTED` leakage, primary-agent fault tie-breaks, `PAUSED` fallback captions, `#swarm-config-btn` dirty empty validation without `lastSwarmConfig`, Wave 9 deferred DB/CLI/HTTP/UI tests, Wave 8 Windows timing-flake stabilization (`tests/test_orchestrator.py`, `tests/test_swarm.py`), all 10 `2026-12-18_WAVE9_DRIFT_REPORT.md` doc nits, `RIKA_ARCHITECTURE_SPEC.md` Rev 1.8, and `v0.8.0` packaging.
+
+---
+
+## 8. Deferred Future Advancements
 - **Optional `rika[ui]` Extra / Split UI Wheel:** Separate Starlette/Uvicorn UI dependencies into an optional `rika[ui]` extra (or companion wheel) if UI dependencies ever grow beyond the current thin local server footprint.
 - **Optional BYOK Vendor Python SDK Adapters:** Add optional API-key (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`) adapters behind `BaseAdapter` for headless CI/automation without replacing Rika's core unmodified official CLI subprocess engine (preserving flat-rate subscription compatibility and ToS boundaries).
 - **Long-Term Rust Core Rewrite Evaluation:** Re-evaluate porting the CLI/state/daemon core to Rust only after Track A and Track B UX/orchestration settle (cloud LLM inference dominates 99%+ of runtime today, so Python ergonomics take priority while the protocol evolves).
 
 ---
 
-## 8. Maintenance & Verification Backlog
+## 9. Maintenance & Verification Backlog
 - **Resolved in `475d8c2` (`v0.2.0`):**
   - Reordered `run_bakeoff` to check `phase` before `rooms.status == "ERROR"` and removed duplicate `_validate_agent_name` ([src/rika/bakeoff.py](../src/rika/bakeoff.py)).
   - Materialized a filtered read-only `.rika/` subset (`BRIEF.md`, `DECISIONS.md`, filtered `MANIFEST.md`, redacted `< N` artifacts; excluding Round `>= N`, `state.sqlite*`, `config.toml`, `deltas/`, `archive/`) inside `_IsolatedRetryWorkspace` ([src/rika/orchestrator.py](../src/rika/orchestrator.py)).
