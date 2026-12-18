@@ -74,6 +74,13 @@
             >
               Detect Models
             </button>
+            <button
+              id="check-health-btn"
+              type="button"
+              class="btn btn-small btn-secondary"
+            >
+              Check Health
+            </button>
           </div>
         </div>
         <ul id="agent-list" class="stack-list agent-pill-strip"></ul>
@@ -206,7 +213,7 @@
                   class="btn btn-secondary btn-small"
                   data-swarm-action="config"
                 >
-                  Save Roles
+                  Save Swarm Config
                 </button>
                 <button
                   id="swarm-start-btn"
@@ -244,6 +251,47 @@
                 <input id="swarm-review-plan" type="checkbox" />
                 <span>Review DAG first</span>
               </label>
+            </div>
+            <div class="swarm-composer-config-row">
+              <div class="swarm-num-field">
+                <label class="field-label" for="swarm-max-workers">
+                  Max Workers
+                </label>
+                <input
+                  id="swarm-max-workers"
+                  type="number"
+                  min="1"
+                  max="6"
+                  step="1"
+                  value="3"
+                  class="input-text input-num"
+                />
+              </div>
+              <div class="swarm-num-field">
+                <label class="field-label" for="swarm-per-cli-cap">
+                  Per-CLI Cap
+                </label>
+                <input
+                  id="swarm-per-cli-cap"
+                  type="number"
+                  min="1"
+                  max="4"
+                  step="1"
+                  value="1"
+                  class="input-text input-num"
+                />
+              </div>
+              <label
+                class="checkbox-row"
+                title="Run Tier-1 lint/test checks concurrently across isolated worktrees (disable if tests share a local port or DB)"
+              >
+                <input id="swarm-test-parallel" type="checkbox" />
+                <span>Parallel Tier-1</span>
+              </label>
+              <span
+                id="swarm-concurrency-hint"
+                class="meta-text swarm-concurrency-hint hidden"
+              ></span>
             </div>
           </form>
         </div>

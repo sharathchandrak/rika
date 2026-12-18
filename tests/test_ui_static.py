@@ -111,8 +111,13 @@ def test_static_ui_assets_exist_follow_csp_and_forbid_unsafe_dom() -> None:
         "swarm-review-plan",
         "swarm-orchestrator-select",
         "swarm-verifier-select",
+        "swarm-max-workers",
+        "swarm-per-cli-cap",
+        "swarm-test-parallel",
+        "swarm-concurrency-hint",
         "swarm-config-btn",
         "swarm-start-btn",
+        "check-health-btn",
         "swarm-controls-bar",
         "swarm-pause-btn",
         "swarm-pause-now-btn",
@@ -218,6 +223,7 @@ def test_static_ui_assets_exist_follow_csp_and_forbid_unsafe_dom() -> None:
         "/api/bakeoff",
         "/api/clean",
         "/api/agents/",
+        "/api/agents/health-check",
         "/api/models/discover",
     ):
         assert endpoint in js, f"Missing endpoint reference in app.js: {endpoint}"
@@ -702,6 +708,19 @@ const fetch = (url, opts) => {
       json: async () => ({ cached: false, discovered_at: null, agents: null }),
     });
   }
+  if (url === "/api/swarm/config") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        orchestrator_agent: "agy",
+        verifier_agent: "codex",
+        max_concurrent_per_cli: 1,
+        max_total_workers: 3,
+        test_parallel: false,
+      }),
+    });
+  }
   return new Promise((resolve, reject) => {
     pendingInspector.push({ url, opts, resolve, reject });
   });
@@ -1024,6 +1043,19 @@ const fetch = (url, opts = {}) => {
       ok: true,
       status: 200,
       json: async () => ({ run: null, tasks: [], controls: [], attempts: [], board_md: "" }),
+    });
+  }
+  if (url === "/api/swarm/config") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        orchestrator_agent: "agy",
+        verifier_agent: "codex",
+        max_concurrent_per_cli: 1,
+        max_total_workers: 3,
+        test_parallel: false,
+      }),
     });
   }
   return Promise.reject(new Error("Unexpected fetch: " + url));
@@ -1540,6 +1572,19 @@ const fetch = (url, opts = {}) => {
       json: async () => ({ run: null, tasks: [], controls: [], attempts: [], board_md: "" }),
     });
   }
+  if (url === "/api/swarm/config") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        orchestrator_agent: "agy",
+        verifier_agent: "codex",
+        max_concurrent_per_cli: 1,
+        max_total_workers: 3,
+        test_parallel: false,
+      }),
+    });
+  }
   return Promise.reject(new Error("Unexpected fetch: " + url));
 };
 
@@ -2022,6 +2067,19 @@ const fetch = (url, opts = {}) => {
       ok: true,
       status: 200,
       json: async () => ({ run: null, tasks: [], controls: [], attempts: [], board_md: "" }),
+    });
+  }
+  if (url === "/api/swarm/config") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        orchestrator_agent: "agy",
+        verifier_agent: "codex",
+        max_concurrent_per_cli: 1,
+        max_total_workers: 3,
+        test_parallel: false,
+      }),
     });
   }
   return Promise.reject(new Error("Unexpected fetch: " + url));
@@ -2538,6 +2596,19 @@ const fetch = (url) => {
       ok: true,
       status: 200,
       json: async () => ({ run: null, tasks: [], controls: [], attempts: [], board_md: "" }),
+    });
+  }
+  if (url === "/api/swarm/config") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        orchestrator_agent: "agy",
+        verifier_agent: "codex",
+        max_concurrent_per_cli: 1,
+        max_total_workers: 3,
+        test_parallel: false,
+      }),
     });
   }
   if (Object.prototype.hasOwnProperty.call(actionResponses, url)) {
@@ -3085,6 +3156,19 @@ const fetch = (url) => {
       json: async () => ({ cached: false, discovered_at: null, agents: null }),
     });
   }
+  if (url === "/api/swarm/config") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        orchestrator_agent: "agy",
+        verifier_agent: "codex",
+        max_concurrent_per_cli: 1,
+        max_total_workers: 3,
+        test_parallel: false,
+      }),
+    });
+  }
   return Promise.reject(new Error("Unexpected fetch: " + url));
 };
 
@@ -3385,6 +3469,7 @@ for (const id of [
   "inspector-title",
   "inspector-output",
   "detect-models-btn",
+  "check-health-btn",
   "refresh-state-btn",
   "toggle-decisions-view-btn",
   "clear-stream-btn",
@@ -3411,6 +3496,10 @@ for (const id of [
   "swarm-review-plan",
   "swarm-orchestrator-select",
   "swarm-verifier-select",
+  "swarm-max-workers",
+  "swarm-per-cli-cap",
+  "swarm-test-parallel",
+  "swarm-concurrency-hint",
   "swarm-controls-bar",
   "swarm-run-meta",
   "swarm-cockpit",
@@ -3442,17 +3531,28 @@ for (const id of [
 ]) {
   const tag = id.endsWith("-select") || id === "swarm-inject-preferred" || id === "swarm-override-status"
     ? "select"
-    : id.endsWith("-form")
-      ? "form"
-      : id.endsWith("-btn")
-        ? "button"
-        : "div";
+    : id === "swarm-max-workers" || id === "swarm-per-cli-cap" || id === "swarm-test-parallel"
+      ? "input"
+      : id === "swarm-concurrency-hint"
+        ? "span"
+        : id.endsWith("-form")
+          ? "form"
+          : id.endsWith("-btn")
+            ? "button"
+            : "div";
   elements[id] = makeElement(tag);
   elements[id].id = id;
 }
 
+elements["swarm-max-workers"].type = "number";
+elements["swarm-max-workers"].value = "3";
+elements["swarm-per-cli-cap"].type = "number";
+elements["swarm-per-cli-cap"].value = "1";
+elements["swarm-concurrency-hint"].className = "meta-text swarm-concurrency-hint hidden";
+
 for (const cbId of [
   "swarm-review-plan",
+  "swarm-test-parallel",
   "swarm-promote-merge",
   "swarm-promote-partial",
   "swarm-override-approve",
@@ -3689,10 +3789,48 @@ const fetch = (url, opts = {}) => {
     });
   }
   if (url === "/api/swarm/config") {
+    if (method === "GET") {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          orchestrator_agent: "agy",
+          verifier_agent: "codex",
+          max_concurrent_per_cli: 1,
+          max_total_workers: 3,
+          test_parallel: false,
+        }),
+      });
+    }
     return Promise.resolve({
       ok: true,
       status: 200,
-      json: async () => ({ orchestrator_agent: body.orchestrator_agent, verifier_agent: body.verifier_agent }),
+      json: async () => ({
+        orchestrator_agent: body.orchestrator_agent || "agy",
+        verifier_agent: body.verifier_agent || "codex",
+        max_concurrent_per_cli: body.max_concurrent_per_cli ?? 1,
+        max_total_workers: body.max_total_workers ?? 3,
+        test_parallel: Boolean(body.test_parallel),
+      }),
+    });
+  }
+  if (url === "/api/agents/health-check" && method === "POST") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ checked_at: "2026-12-18T00:00:00Z", reset_count: 0, agents: {} }),
+    });
+  }
+  if (url.startsWith("/api/agents/") && url.endsWith("/health-check") && method === "POST") {
+    const agName = decodeURIComponent(url.slice("/api/agents/".length, -"/health-check".length));
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({
+        checked_at: "2026-12-18T00:00:00Z",
+        reset_count: 0,
+        agents: { [agName]: { agent_name: agName, enabled: true, ok: true, reset: false, detail: "" } },
+      }),
     });
   }
   if (url === "/api/swarm/pause") {
@@ -4273,7 +4411,12 @@ function assertCleanFeedback(expectedSubstring, expectedClass) {
   latestEventSource.emit("swarm", { data: JSON.stringify(currentSwarmState) });
   elements["swarm-config-btn"].dispatchEvent("click");
   await new Promise((r) => setTimeout(r, 15));
-  assert.ok(fetchCalls.some((c) => c.url === "/api/swarm/config"));
+  const cfgPostCall = fetchCalls.find((c) => c.url === "/api/swarm/config" && c.method === "POST");
+  assert.ok(cfgPostCall);
+  assert.strictEqual(cfgPostCall.body.max_total_workers, 3);
+  assert.strictEqual(cfgPostCall.body.max_concurrent_per_cli, 1);
+  assert.strictEqual(cfgPostCall.body.test_parallel, false);
+  assertCleanFeedback("workers: 3, per-CLI: 1, parallel Tier-1: off", "feedback-ok");
 
   elements["swarm-promote-btn"].dispatchEvent("click");
   await new Promise((r) => setTimeout(r, 15));
@@ -4489,6 +4632,665 @@ function assertCleanFeedback(expectedSubstring, expectedClass) {
   assert.strictEqual(elements["swarm-start-btn"].disabled, false, "finally() must unlock swarm-start-btn after network error");
   assert.strictEqual(elements["swarm-config-btn"].disabled, false);
   assert.strictEqual(elements["swarm-clean-btn"].disabled, false);
+
+  console.log("PASS");
+})().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});
+"""
+    _run_app_js_in_node(node_script)
+
+
+def test_app_js_task4_topbar_swarm_config_and_health_recovery() -> None:
+    node_script = """
+const fs = require("fs");
+const vm = require("vm");
+const assert = require("assert");
+
+const elements = {};
+for (const id of [
+  "action-feedback",
+  "sse-badge",
+  "room-name-badge",
+  "room-phase",
+  "room-status",
+  "room-round",
+  "room-decisions-rev",
+  "room-quorum",
+  "agent-list",
+  "decisions-list",
+  "decisions-md-view",
+  "rounds-list",
+  "brief-content",
+  "artifacts-list",
+  "worktrees-list",
+  "events-list",
+  "sse-stream-feed",
+  "heartbeat-meta",
+  "motion-toggle-btn",
+  "model-cache-badge",
+  "stage-phase-banner",
+  "stage-mode-toggle-btn",
+  "cyber-dojo-stage",
+  "sse-console-details",
+  "inspector-title",
+  "inspector-output",
+  "detect-models-btn",
+  "check-health-btn",
+  "refresh-state-btn",
+  "toggle-decisions-view-btn",
+  "clear-stream-btn",
+  "inspector-clear-btn",
+  "council-form",
+  "council-task",
+  "council-allow-partial",
+  "critique-form",
+  "critique-fresh",
+  "critique-allow-partial",
+  "retry-form",
+  "retry-force",
+  "bakeoff-form",
+  "bakeoff-spec",
+  "bakeoff-allow-dirty",
+  "clean-form",
+  "clean-all",
+  "lock-form",
+  "lock-title",
+  "lock-body",
+  "lock-supersedes",
+  "swarm-form",
+  "swarm-goal",
+  "swarm-review-plan",
+  "swarm-orchestrator-select",
+  "swarm-verifier-select",
+  "swarm-max-workers",
+  "swarm-per-cli-cap",
+  "swarm-test-parallel",
+  "swarm-concurrency-hint",
+  "swarm-controls-bar",
+  "swarm-run-meta",
+  "swarm-cockpit",
+  "swarm-topology",
+  "swarm-queue-rail",
+  "swarm-tasks-list",
+  "swarm-promote-merge",
+  "swarm-promote-partial",
+  "swarm-attempts-list",
+  "swarm-board-pre",
+  "swarm-tier1-badge",
+  "swarm-inject-form",
+  "swarm-inject-title",
+  "swarm-inject-desc",
+  "swarm-inject-paths",
+  "swarm-inject-deps",
+  "swarm-inject-preferred",
+  "swarm-edit-form",
+  "swarm-edit-task-id",
+  "swarm-edit-title",
+  "swarm-edit-desc",
+  "swarm-edit-paths",
+  "swarm-edit-priority",
+  "swarm-override-form",
+  "swarm-override-task-id",
+  "swarm-override-status",
+  "swarm-override-reason",
+  "swarm-override-approve",
+]) {
+  const tag = id.endsWith("-select") || id === "swarm-inject-preferred" || id === "swarm-override-status"
+    ? "select"
+    : id === "swarm-max-workers" || id === "swarm-per-cli-cap" || id === "swarm-test-parallel"
+      ? "input"
+      : id === "swarm-concurrency-hint"
+        ? "span"
+        : id.endsWith("-form")
+          ? "form"
+          : id.endsWith("-btn")
+            ? "button"
+            : "div";
+  elements[id] = makeElement(tag);
+  elements[id].id = id;
+}
+
+elements["swarm-max-workers"].type = "number";
+elements["swarm-max-workers"].value = "3";
+elements["swarm-per-cli-cap"].type = "number";
+elements["swarm-per-cli-cap"].value = "1";
+elements["swarm-test-parallel"].type = "checkbox";
+elements["swarm-concurrency-hint"].className = "meta-text swarm-concurrency-hint hidden";
+elements["room-phase"].textContent = "INIT_SENTINEL";
+elements["room-round"].textContent = "9";
+elements["action-feedback"].className = "feedback-banner hidden";
+elements["stage-phase-banner"].className = "stage-phase-banner phase-init";
+elements["swarm-cockpit"].className = "swarm-cockpit hidden";
+elements["swarm-controls-bar"].className = "swarm-controls-bar hidden";
+
+for (const [btnId, actionName] of [
+  ["swarm-start-btn", "start"],
+  ["swarm-config-btn", "config"],
+  ["swarm-pause-btn", "pause"],
+  ["swarm-pause-now-btn", "pause_immediate"],
+  ["swarm-resume-btn", "resume"],
+  ["swarm-cancel-btn", "cancel"],
+  ["swarm-inject-open-btn", "inject"],
+  ["swarm-promote-btn", "promote"],
+  ["swarm-clean-btn", "clean"],
+]) {
+  const btn = makeElement("button");
+  btn.id = btnId;
+  btn.setAttribute("data-swarm-action", actionName);
+  elements[btnId] = btn;
+}
+
+const tabElements = makeStudioTabsAndPanels(elements);
+
+function collectMatchingFromTrees(selector) {
+  const visited = new Set();
+  const matches = [];
+  function walk(node) {
+    if (!node || visited.has(node)) return;
+    visited.add(node);
+    if (_nodeMatchesSelector(node, selector)) {
+      matches.push(node);
+    }
+    for (const ch of node.childNodes || []) {
+      walk(ch);
+    }
+  }
+  for (const key of Object.keys(elements)) {
+    walk(elements[key]);
+  }
+  return matches;
+}
+
+const bodyEl = makeElement("body");
+const docListeners = {};
+const document = {
+  body: bodyEl,
+  getElementById(id) {
+    if (!elements[id]) elements[id] = makeElement();
+    return elements[id];
+  },
+  createElement(tag) {
+    return makeElement(tag);
+  },
+  createElementNS(ns, tag) {
+    return makeElement(tag);
+  },
+  querySelectorAll(selector) {
+    if (selector === '[role="tab"]') return tabElements;
+    if (selector === "button[data-action]") return [];
+    return collectMatchingFromTrees(selector);
+  },
+  addEventListener(type, fn) {
+    (docListeners[type] ||= []).push(fn);
+  },
+};
+
+let latestEventSource = null;
+function FakeEventSource(url) {
+  this.url = url;
+  this.listeners = {};
+  this.readyState = 1;
+  latestEventSource = this;
+}
+FakeEventSource.CLOSED = 2;
+FakeEventSource.prototype.addEventListener = function (type, fn) {
+  (this.listeners[type] ||= []).push(fn);
+};
+FakeEventSource.prototype.emit = function (type, ev) {
+  for (const fn of this.listeners[type] || []) {
+    fn(ev);
+  }
+};
+FakeEventSource.prototype.close = function () {
+  this.readyState = 2;
+};
+
+let currentState = {
+  room: { name: "dojo", phase: "LOCKED", status: "IDLE", current_round: 2, decisions_rev: 1 },
+  quorum: { min_quorum: 2, effective_quorum: 2 },
+  lease_active: false,
+  brief_md: "# Brief",
+  decisions_md: "",
+  decisions: [],
+  agents: [
+    {
+      name: "agy",
+      adapter: "agy",
+      enabled: true,
+      status: "ERROR",
+      turns: 1,
+      total_turns: 2,
+      cooldown_until: null,
+      last_error: "Timed out",
+      configured_model: "gemini-4-neon",
+      configured_effort: null,
+      reported_model: null,
+      configurable: true,
+      effort_options: [],
+      is_running: false,
+      active_command: null,
+    },
+    {
+      name: "codex",
+      adapter: "codex",
+      enabled: true,
+      status: "RATE_LIMITED",
+      turns: 1,
+      total_turns: 1,
+      cooldown_until: "2026-12-30T00:00:00Z",
+      last_error: "429 rate limited",
+      configured_model: "gpt-5.3-codex",
+      configured_effort: null,
+      reported_model: null,
+      configurable: true,
+      effort_options: [],
+      is_running: false,
+      active_command: null,
+    },
+    {
+      name: "claude",
+      adapter: "claude",
+      enabled: true,
+      status: "READY",
+      turns: 0,
+      total_turns: 0,
+      cooldown_until: null,
+      last_error: null,
+      configured_model: "sonnet",
+      configured_effort: null,
+      reported_model: null,
+      configurable: true,
+      effort_options: [],
+      is_running: false,
+      active_command: null,
+    },
+    {
+      name: "disabled_bot",
+      adapter: "claude",
+      enabled: false,
+      status: "ERROR",
+      turns: 0,
+      total_turns: 0,
+      cooldown_until: null,
+      last_error: "Disabled error",
+      configured_model: null,
+      configured_effort: null,
+      reported_model: null,
+      configurable: true,
+      effort_options: [],
+      is_running: false,
+      active_command: null,
+    },
+  ],
+  rounds: [],
+  events: [],
+  artifacts: [],
+  worktrees: [],
+};
+
+let currentSwarmConfig = {
+  orchestrator_agent: "codex",
+  verifier_agent: "claude",
+  max_concurrent_per_cli: 2,
+  max_total_workers: 4,
+  test_parallel: true,
+};
+let holdStateResolve = null;
+let holdHealthAllResolve = null;
+let holdHealthSingleResolve = null;
+let nextHealthSingleResult = {
+  checked_at: "2026-12-18T00:00:00Z",
+  reset_count: 1,
+  agents: { agy: { agent_name: "agy", enabled: true, ok: true, reset: true, detail: "" } },
+};
+const fetchCalls = [];
+
+const fetch = (url, opts = {}) => {
+  const method = (opts && opts.method) || "GET";
+  const body = opts && opts.body ? JSON.parse(opts.body) : null;
+  fetchCalls.push({ url, method, body });
+
+  if (url === "/api/state") {
+    if (holdStateResolve) {
+      return new Promise((resolve) => {
+        const resolver = holdStateResolve;
+        holdStateResolve = null;
+        resolver(() => resolve({
+          ok: true,
+          status: 200,
+          json: async () => JSON.parse(JSON.stringify(currentState)),
+        }));
+      });
+    }
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => JSON.parse(JSON.stringify(currentState)),
+    });
+  }
+  if (url === "/api/swarm") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ run: null, tasks: [], controls: [], attempts: [], board_md: "" }),
+    });
+  }
+  if (url === "/api/models/discover") {
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => ({ cached: false, discovered_at: null, agents: null }),
+    });
+  }
+  if (url === "/api/swarm/config") {
+    if (method === "GET") {
+      return Promise.resolve({
+        ok: true,
+        status: 200,
+        json: async () => JSON.parse(JSON.stringify(currentSwarmConfig)),
+      });
+    }
+    currentSwarmConfig = {
+      orchestrator_agent: body.orchestrator_agent || currentSwarmConfig.orchestrator_agent,
+      verifier_agent: body.verifier_agent || currentSwarmConfig.verifier_agent,
+      max_concurrent_per_cli: body.max_concurrent_per_cli ?? currentSwarmConfig.max_concurrent_per_cli,
+      max_total_workers: body.max_total_workers ?? currentSwarmConfig.max_total_workers,
+      test_parallel: body.test_parallel !== undefined ? Boolean(body.test_parallel) : currentSwarmConfig.test_parallel,
+    };
+    return Promise.resolve({
+      ok: true,
+      status: 200,
+      json: async () => JSON.parse(JSON.stringify(currentSwarmConfig)),
+    });
+  }
+  if (url === "/api/swarm/start") {
+    return Promise.resolve({
+      ok: true,
+      status: 202,
+      json: async () => ({ run_id: "sw-9", status: "RUNNING" }),
+    });
+  }
+  if (url === "/api/agents/health-check" && method === "POST") {
+    return new Promise((resolve) => {
+      holdHealthAllResolve = resolve;
+    });
+  }
+  if (url === "/api/agents/agy/health-check" && method === "POST") {
+    return new Promise((resolve) => {
+      holdHealthSingleResolve = resolve;
+    });
+  }
+  return Promise.reject(new Error("Unexpected fetch: " + method + " " + url));
+};
+
+const context = {
+  document,
+  window: { matchMedia: () => ({ matches: false, addEventListener() {} }), innerWidth: 1280 },
+  EventSource: FakeEventSource,
+  fetch,
+  Date,
+  JSON,
+  String,
+  Number,
+  Boolean,
+  Array,
+  Object,
+  Promise,
+  encodeURIComponent,
+  decodeURIComponent,
+};
+
+vm.runInNewContext(fs.readFileSync(process.argv[1], "utf8"), context);
+
+function collectByTag(root, tag) {
+  const out = [];
+  if (root.tagName === tag.toUpperCase()) out.push(root);
+  for (const ch of root.childNodes || []) {
+    out.push(...collectByTag(ch, tag));
+  }
+  return out;
+}
+
+function collectByClass(root, cls) {
+  const out = [];
+  if (root.classList && root.classList.contains(cls)) out.push(root);
+  for (const ch of root.childNodes || []) {
+    out.push(...collectByClass(ch, cls));
+  }
+  return out;
+}
+
+(async () => {
+  let releaseInitialState = null;
+  holdStateResolve = (fn) => {
+    releaseInitialState = fn;
+  };
+
+  for (const fn of docListeners["DOMContentLoaded"] || []) fn();
+  await new Promise((r) => setTimeout(r, 15));
+
+  // 1) fetchSwarmConfig({ silent: true }) resolved before /api/state: feedback stays hidden
+  assert.strictEqual(elements["action-feedback"].classList.contains("hidden"), true);
+  assert.strictEqual(elements["swarm-max-workers"].value, "4");
+  assert.strictEqual(elements["swarm-per-cli-cap"].value, "2");
+  assert.strictEqual(elements["swarm-test-parallel"].checked, true);
+
+  // 2) Early "swarm" SSE before first snapshot: renderRoomState(null, runningSwarm) must not throw or clobber room fields
+  const earlySwarm = {
+    run: { id: "sw-early", status: "RUNNING", orchestrator_agent: "codex", verifier_agent: "claude", max_total_workers: 4, cycle_count: 1, total_llm_turns: 0 },
+    tasks: [],
+    controls: [],
+    attempts: [],
+    board_md: "",
+  };
+  latestEventSource.emit("swarm", { data: JSON.stringify(earlySwarm) });
+  assert.strictEqual(elements["room-status"].textContent, "SWARM RUNNING");
+  assert.strictEqual(elements["room-status"].classList.contains("status-live-swarm"), true);
+  assert.strictEqual(elements["room-phase"].textContent, "INIT_SENTINEL");
+  assert.strictEqual(elements["room-round"].textContent, "9");
+
+  // Resolve initial /api/state -> role selects keep lastSwarmConfig ("codex"/"claude"), NOT names[0]/names[1]
+  releaseInitialState();
+  await new Promise((r) => setTimeout(r, 15));
+
+  assert.strictEqual(elements["room-phase"].textContent, "LOCKED");
+  assert.strictEqual(elements["room-status"].textContent, "SWARM RUNNING");
+  assert.strictEqual(elements["room-status"].classList.contains("status-live-swarm"), true);
+  assert.strictEqual(elements["swarm-orchestrator-select"].value, "codex");
+  assert.strictEqual(elements["swarm-verifier-select"].value, "claude");
+  assert.strictEqual(elements["swarm-config-btn"].disabled, true);
+  assert.ok(elements["swarm-config-btn"].title.includes("Pause or finish swarm before saving config"));
+
+  // PAUSING keeps SWARM PAUSING + .status-live-swarm; COMPLETED reverts to room.status (IDLE)
+  earlySwarm.run.status = "PAUSING";
+  latestEventSource.emit("swarm", { data: JSON.stringify(earlySwarm) });
+  assert.strictEqual(elements["room-status"].textContent, "SWARM PAUSING");
+  assert.strictEqual(elements["room-status"].classList.contains("status-live-swarm"), true);
+
+  earlySwarm.run.status = "COMPLETED";
+  latestEventSource.emit("swarm", { data: JSON.stringify(earlySwarm) });
+  assert.strictEqual(elements["room-status"].textContent, "IDLE");
+  assert.strictEqual(elements["room-status"].classList.contains("status-live-swarm"), false);
+  assert.strictEqual(elements["swarm-config-btn"].disabled, false);
+
+  // 3) Dirty preservation on refresh + strict /^\\d+$/ validation + concurrency hint + legacy pass-through
+  elements["swarm-max-workers"].value = "6";
+  elements["swarm-max-workers"].dispatchEvent("input");
+  elements["swarm-per-cli-cap"].value = "1";
+  elements["swarm-per-cli-cap"].dispatchEvent("input");
+  assert.strictEqual(elements["swarm-concurrency-hint"].classList.contains("hidden"), false);
+  assert.ok(elements["swarm-concurrency-hint"].textContent.includes("Max 3 concurrent worker LLM turns"));
+  assert.ok(elements["swarm-concurrency-hint"].textContent.includes("3 CLIs x 1 per-CLI"));
+  assert.ok(elements["swarm-concurrency-hint"].textContent.includes("6 pipelined slots"));
+
+  elements["refresh-state-btn"].dispatchEvent("click");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(elements["swarm-max-workers"].value, "6", "Dirty input overwritten by refresh");
+
+  // Reject invalid integers on #swarm-config-btn with zero POST
+  fetchCalls.length = 0;
+  for (const badVal of ["0", "7", "1.5", "3e0", ""]) {
+    elements["swarm-max-workers"].value = badVal;
+    elements["swarm-max-workers"].dispatchEvent("input");
+    elements["swarm-config-btn"].dispatchEvent("click");
+    await new Promise((r) => setTimeout(r, 10));
+    assert.strictEqual(elements["action-feedback"].classList.contains("feedback-err"), true, "Expected err for " + JSON.stringify(badVal));
+    assert.strictEqual(fetchCalls.some((c) => c.url === "/api/swarm/config" && c.method === "POST"), false);
+  }
+
+  // Reject invalid #swarm-max-workers on #swarm-form submit with zero POST
+  elements["swarm-max-workers"].value = "1.5";
+  elements["swarm-form"].dispatchEvent("submit");
+  await new Promise((r) => setTimeout(r, 10));
+  assert.strictEqual(elements["action-feedback"].classList.contains("feedback-err"), true);
+  assert.strictEqual(fetchCalls.some((c) => c.url === "/api/swarm/start"), false);
+
+  // Reject invalid #swarm-per-cli-cap
+  elements["swarm-max-workers"].value = "3";
+  for (const badCap of ["0", "5", "1.5", "2e0"]) {
+    elements["swarm-per-cli-cap"].value = badCap;
+    elements["swarm-per-cli-cap"].dispatchEvent("input");
+    elements["swarm-config-btn"].dispatchEvent("click");
+    await new Promise((r) => setTimeout(r, 10));
+    assert.strictEqual(elements["action-feedback"].classList.contains("feedback-err"), true);
+    assert.strictEqual(fetchCalls.some((c) => c.url === "/api/swarm/config" && c.method === "POST"), false);
+  }
+
+  // Hint hides when workers <= enabledCount * perCliCap and within caps
+  elements["swarm-per-cli-cap"].value = "1";
+  elements["swarm-per-cli-cap"].dispatchEvent("input");
+  assert.strictEqual(elements["swarm-concurrency-hint"].classList.contains("hidden"), true);
+
+  // Legacy out-of-range pass-through: refresh loads legacy 10 / 8, user toggles test_parallel -> POST omits out-of-range bounds
+  // Save valid config first to reset swarmConfigDirty, then load legacy 10 / 8 on refresh
+  elements["swarm-config-btn"].dispatchEvent("click");
+  await new Promise((r) => setTimeout(r, 15));
+  currentSwarmConfig = {
+    orchestrator_agent: "agy",
+    verifier_agent: "codex",
+    max_concurrent_per_cli: 8,
+    max_total_workers: 10,
+    test_parallel: false,
+  };
+  elements["refresh-state-btn"].dispatchEvent("click");
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(elements["swarm-max-workers"].value, "10");
+  assert.strictEqual(elements["swarm-per-cli-cap"].value, "8");
+  assert.strictEqual(elements["swarm-concurrency-hint"].classList.contains("hidden"), false);
+  assert.ok(elements["swarm-concurrency-hint"].textContent.includes("Legacy config exceeds 1..6 / 1..4 caps"));
+
+  fetchCalls.length = 0;
+  elements["swarm-test-parallel"].checked = true;
+  elements["swarm-test-parallel"].dispatchEvent("change");
+  elements["swarm-config-btn"].dispatchEvent("click");
+  await new Promise((r) => setTimeout(r, 15));
+  const legacySaveCall = fetchCalls.find((c) => c.url === "/api/swarm/config" && c.method === "POST");
+  assert.ok(legacySaveCall, "Legacy pass-through save should succeed");
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(legacySaveCall.body, "max_total_workers"), false);
+  assert.strictEqual(Object.prototype.hasOwnProperty.call(legacySaveCall.body, "max_concurrent_per_cli"), false);
+  assert.strictEqual(legacySaveCall.body.test_parallel, true);
+
+  // 4) #check-health-btn & .agent-reprobe-btn visibility, button order, mutual exclusion, and feedback
+  const rows = elements["agent-list"].children;
+  const agyLi = rows.find((r) => r.dataset.agent === "agy");
+  const codexLi = rows.find((r) => r.dataset.agent === "codex");
+  const claudeLi = rows.find((r) => r.dataset.agent === "claude");
+  const disabledLi = rows.find((r) => r.dataset.agent === "disabled_bot");
+
+  const agyButtons = collectByTag(agyLi, "button");
+  assert.strictEqual(agyButtons[0].textContent, "Configure", "Configure button must stay at index 0");
+  const agyReprobe = collectByClass(agyLi, "agent-reprobe-btn")[0];
+  const codexReprobe = collectByClass(codexLi, "agent-reprobe-btn")[0];
+  const claudeReprobe = collectByClass(claudeLi, "agent-reprobe-btn")[0];
+  const disabledReprobe = collectByClass(disabledLi, "agent-reprobe-btn")[0];
+
+  assert.strictEqual(agyReprobe.classList.contains("hidden"), false);
+  assert.strictEqual(codexReprobe.classList.contains("hidden"), true, "Active cooldown_until must hide Re-probe");
+  assert.strictEqual(claudeReprobe.classList.contains("hidden"), true, "READY without last_error must hide Re-probe");
+  assert.strictEqual(disabledReprobe.classList.contains("hidden"), true, "Disabled agent must hide Re-probe");
+
+  // Open agy editor to verify saveBtn mutual exclusion
+  agyButtons[0].dispatchEvent("click");
+  const agySaveBtn = collectByTag(agyLi, "button").find((b) => b.textContent === "Save");
+  assert.ok(agySaveBtn);
+
+  // Click #check-health-btn -> locks check-health-btn, reprobeBtn, saveBtn, swarm-config-btn, swarm-start-btn
+  assert.strictEqual(elements["check-health-btn"].disabled, false);
+  elements["check-health-btn"].dispatchEvent("click");
+  assert.strictEqual(elements["check-health-btn"].disabled, true);
+  assert.strictEqual(elements["check-health-btn"].textContent, "Checking...");
+  assert.strictEqual(agyReprobe.disabled, true);
+  assert.strictEqual(agySaveBtn.disabled, true);
+  assert.strictEqual(elements["swarm-config-btn"].disabled, true);
+  assert.strictEqual(elements["swarm-start-btn"].disabled, true);
+
+  holdHealthAllResolve({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      checked_at: "2026-12-18T00:00:00Z",
+      reset_count: 1,
+      agents: {
+        agy: { agent_name: "agy", enabled: true, ok: true, reset: true, detail: "" },
+        codex: { agent_name: "codex", enabled: true, ok: true, reset: false, detail: "" },
+        claude: { agent_name: "claude", enabled: true, ok: true, reset: false, detail: "" },
+        disabled_bot: { agent_name: "disabled_bot", enabled: false, ok: false, reset: false, detail: "Disabled in config.toml" },
+      },
+    }),
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(elements["check-health-btn"].disabled, false);
+  assert.strictEqual(elements["check-health-btn"].textContent, "Check Health");
+  assert.strictEqual(agyReprobe.disabled, false);
+  assert.strictEqual(agySaveBtn.disabled, false);
+  assert.strictEqual(elements["action-feedback"].textContent, "Health check ok: reset 1 agent(s) to READY.");
+  assert.strictEqual(elements["action-feedback"].classList.contains("feedback-ok"), true);
+
+  // Single-agent Re-probe failure -> feedback-err, keeps Re-probe visible
+  agyReprobe.dispatchEvent("click");
+  assert.strictEqual(agyReprobe.disabled, true);
+  assert.strictEqual(agyReprobe.textContent, "Checking...");
+  assert.strictEqual(elements["check-health-btn"].disabled, true);
+  assert.strictEqual(agySaveBtn.disabled, true);
+  assert.strictEqual(elements["swarm-config-btn"].disabled, true);
+
+  holdHealthSingleResolve({
+    ok: true,
+    status: 200,
+    json: async () => ({
+      checked_at: "2026-12-18T00:00:00Z",
+      reset_count: 0,
+      agents: {
+        agy: { agent_name: "agy", enabled: true, ok: false, reset: false, detail: "Auth expired" },
+      },
+    }),
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(agyReprobe.textContent, "Re-probe");
+  assert.strictEqual(elements["action-feedback"].classList.contains("feedback-err"), true);
+  assert.ok(elements["action-feedback"].textContent.includes("Health check failed for agy: Auth expired"));
+
+  // Single-agent Re-probe success -> resets agy to READY and hides Re-probe after state refresh
+  currentState.agents[0].status = "READY";
+  currentState.agents[0].last_error = null;
+  agyReprobe.dispatchEvent("click");
+  holdHealthSingleResolve({
+    ok: true,
+    status: 200,
+    json: async () => nextHealthSingleResult,
+  });
+  await new Promise((r) => setTimeout(r, 15));
+  assert.strictEqual(elements["action-feedback"].textContent, "Health check ok: reset agy to READY.");
+  assert.strictEqual(elements["action-feedback"].classList.contains("feedback-ok"), true);
+  assert.strictEqual(agyReprobe.classList.contains("hidden"), true);
+
+  // Active lease disables #check-health-btn
+  const leasedSnap = JSON.parse(JSON.stringify(currentState));
+  leasedSnap.lease_active = true;
+  latestEventSource.emit("snapshot", { data: JSON.stringify(leasedSnap) });
+  assert.strictEqual(elements["check-health-btn"].disabled, true);
 
   console.log("PASS");
 })().catch((err) => {

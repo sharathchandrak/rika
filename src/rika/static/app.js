@@ -71,11 +71,15 @@
   let councilPrecheckInFlight = false;
   let discoverInFlight = false;
   let swrInFlight = false;
+  let healthCheckInFlight = false;
+  let swarmConfigInFlight = false;
   let discoverySeq = 0;
   let hasLiveDiscovery = false;
   let showDecisionsMarkdown = false;
   let motionPaused = false;
   let lastSnapshot = null;
+  let lastSwarmConfig = null;
+  let swarmConfigDirty = false;
   let eventSource = null;
   let inspectorSeq = 0;
   let agentRowSeq = 0;
@@ -83,6 +87,7 @@
   let openEditors = Object.create(null);
   let editorDrafts = Object.create(null);
   let savingAgents = Object.create(null);
+  let reprobingAgents = Object.create(null);
   let openPickers = Object.create(null);
   let pickerQueries = Object.create(null);
   let renderedPickerKeys = Object.create(null);
@@ -446,9 +451,28 @@
     if (endpoint === "/api/swarm/config") {
       const orch = data.orchestrator_agent ? String(data.orchestrator_agent) : "-";
       const ver = data.verifier_agent ? String(data.verifier_agent) : "-";
+      const workers =
+        data.max_total_workers !== undefined && data.max_total_workers !== null
+          ? String(data.max_total_workers)
+          : "-";
+      const perCli =
+        data.max_concurrent_per_cli !== undefined && data.max_concurrent_per_cli !== null
+          ? String(data.max_concurrent_per_cli)
+          : "-";
+      const testParallel = data.test_parallel ? "on" : "off";
       return {
         text: truncateFeedbackText(
-          "Swarm config saved (orchestrator: " + orch + ", verifier: " + ver + ")."
+          "Swarm config saved (orchestrator: " +
+            orch +
+            ", verifier: " +
+            ver +
+            ", workers: " +
+            workers +
+            ", per-CLI: " +
+            perCli +
+            ", parallel Tier-1: " +
+            testParallel +
+            ")."
         ),
         kind: "ok",
       };
@@ -790,6 +814,7 @@
     actionInFlight = Boolean(disabled);
     updateActionAvailability(lastSnapshot);
     updateSwarmAvailability(lastSnapshot, lastSwarmState);
+    syncHealthButtons();
   }
 
   function setSseStatus(label, variant) {
@@ -801,42 +826,64 @@
     badge.textContent = label;
   }
 
-  function renderRoomState(state) {
-    const room = state.room || {};
-    const quorum = state.quorum || {};
-    const nameBadge = byId("room-name-badge");
-    if (nameBadge) {
-      nameBadge.textContent = room.name ? String(room.name) : "default";
+  function renderRoomState(state, swarmState) {
+    if (state && typeof state === "object") {
+      const room = state.room || {};
+      const quorum = state.quorum || {};
+      const nameBadge = byId("room-name-badge");
+      if (nameBadge) {
+        nameBadge.textContent = room.name ? String(room.name) : "default";
+      }
+      const phaseEl = byId("room-phase");
+      if (phaseEl) {
+        phaseEl.textContent = room.phase ? String(room.phase) : "-";
+      }
+      const roundEl = byId("room-round");
+      if (roundEl) {
+        roundEl.textContent = String(
+          room.current_round !== undefined && room.current_round !== null
+            ? room.current_round
+            : 0
+        );
+      }
+      const revEl = byId("room-decisions-rev");
+      if (revEl) {
+        revEl.textContent = String(
+          room.decisions_rev !== undefined && room.decisions_rev !== null
+            ? room.decisions_rev
+            : 0
+        );
+      }
+      const quorumEl = byId("room-quorum");
+      if (quorumEl) {
+        const eff = quorum.effective_quorum !== undefined ? quorum.effective_quorum : 0;
+        const minQ = quorum.min_quorum !== undefined ? quorum.min_quorum : 0;
+        quorumEl.textContent = String(eff) + " / " + String(minQ);
+      }
     }
-    const phaseEl = byId("room-phase");
-    if (phaseEl) {
-      phaseEl.textContent = room.phase ? String(room.phase) : "-";
-    }
+
+    const activeSwarm = swarmState !== undefined ? swarmState : lastSwarmState;
+    const runStatus =
+      activeSwarm && activeSwarm.run && activeSwarm.run.status
+        ? String(activeSwarm.run.status).toUpperCase()
+        : "";
     const statusEl = byId("room-status");
     if (statusEl) {
-      statusEl.textContent = room.status ? String(room.status) : "-";
-    }
-    const roundEl = byId("room-round");
-    if (roundEl) {
-      roundEl.textContent = String(
-        room.current_round !== undefined && room.current_round !== null
-          ? room.current_round
-          : 0
-      );
-    }
-    const revEl = byId("room-decisions-rev");
-    if (revEl) {
-      revEl.textContent = String(
-        room.decisions_rev !== undefined && room.decisions_rev !== null
-          ? room.decisions_rev
-          : 0
-      );
-    }
-    const quorumEl = byId("room-quorum");
-    if (quorumEl) {
-      const eff = quorum.effective_quorum !== undefined ? quorum.effective_quorum : 0;
-      const minQ = quorum.min_quorum !== undefined ? quorum.min_quorum : 0;
-      quorumEl.textContent = String(eff) + " / " + String(minQ);
+      if (runStatus === "RUNNING" || runStatus === "PAUSING") {
+        statusEl.textContent = "SWARM " + runStatus;
+        if (statusEl.classList) {
+          statusEl.classList.add("status-live-swarm");
+        }
+      } else {
+        const roomStatus =
+          state && typeof state === "object" && state.room && state.room.status
+            ? String(state.room.status)
+            : "-";
+        statusEl.textContent = roomStatus;
+        if (statusEl.classList) {
+          statusEl.classList.remove("status-live-swarm");
+        }
+      }
     }
   }
 
@@ -1347,7 +1394,8 @@
 
   function syncEditorButtons(refs, name) {
     const isSaving = Boolean(savingAgents[name]);
-    refs.saveBtn.disabled = isSaving;
+    const isHealthBusy = healthCheckInFlight || Boolean(reprobingAgents[name]);
+    refs.saveBtn.disabled = isSaving || isHealthBusy;
     refs.saveBtn.textContent = isSaving ? "Saving..." : "Save";
     refs.cancelBtn.disabled = isSaving;
     refs.configureBtn.disabled = isSaving;
@@ -1355,8 +1403,54 @@
     refs.modelTriggerBtn.disabled = isSaving;
   }
 
+  function syncHealthButtons() {
+    const enabledCount = countEnabledAgents(lastSnapshot);
+    const hasReprobing = Object.keys(reprobingAgents).length > 0;
+    const leaseActive = Boolean(lastSnapshot && lastSnapshot.lease_active);
+    const checkBtn = byId("check-health-btn");
+    if (checkBtn) {
+      checkBtn.disabled =
+        !lastSnapshot ||
+        enabledCount === 0 ||
+        healthCheckInFlight ||
+        hasReprobing ||
+        actionInFlight ||
+        swarmConfigInFlight ||
+        leaseActive;
+      checkBtn.textContent = healthCheckInFlight ? "Checking..." : "Check Health";
+    }
+    const list = byId("agent-list");
+    if (!list || !list.children) {
+      return;
+    }
+    for (let i = 0; i < list.children.length; i += 1) {
+      const li = list.children[i];
+      if (!li || !li._rikaRefs) {
+        continue;
+      }
+      const name = String(
+        (li._rikaAgent && li._rikaAgent.name) || (li.dataset && li.dataset.agent) || ""
+      );
+      const isReprobing = Boolean(reprobingAgents[name]);
+      const isSaving = Boolean(savingAgents[name]);
+      if (li._rikaRefs.reprobeBtn) {
+        li._rikaRefs.reprobeBtn.disabled =
+          healthCheckInFlight ||
+          isReprobing ||
+          isSaving ||
+          actionInFlight ||
+          swarmConfigInFlight ||
+          leaseActive;
+        li._rikaRefs.reprobeBtn.textContent = isReprobing
+          ? "Checking..."
+          : "Re-probe";
+      }
+      syncEditorButtons(li._rikaRefs, name);
+    }
+  }
+
   async function saveAgentConfig(name, li) {
-    if (savingAgents[name]) {
+    if (savingAgents[name] || healthCheckInFlight || reprobingAgents[name]) {
       return false;
     }
     const refs = li._rikaRefs;
@@ -1375,6 +1469,7 @@
     savingAgents[name] = true;
     delete openPickers[name];
     syncEditorButtons(refs, name);
+    syncHealthButtons();
     syncAgentEffortOptions(name, refs.effortSelect, li._rikaAgent, rawModel, editorDrafts[name]);
     setFeedback("Saving configuration for " + name + "...", "info");
 
@@ -1450,6 +1545,7 @@
       } else {
         syncEditorButtons(refs, name);
       }
+      syncHealthButtons();
     }
   }
 
@@ -1538,6 +1634,17 @@
       syncAgentEffortOptions(name, refs.effortSelect, agent, selectedModel, draft);
     }
 
+    if (refs.reprobeBtn) {
+      const statusUpper = String((agent && agent.status) || "READY").toUpperCase();
+      const canReprobe = Boolean(
+        agent &&
+          agent.enabled &&
+          !agent.cooldown_until &&
+          (statusUpper === "ERROR" || Boolean(agent.last_error))
+      );
+      refs.reprobeBtn.classList.toggle("hidden", !canReprobe);
+    }
+
     syncEditorButtons(refs, name);
   }
 
@@ -1573,9 +1680,14 @@
     configureBtn.className = "btn btn-small btn-secondary";
     configureBtn.textContent = "Configure";
     configureBtn.setAttribute("aria-expanded", "false");
+    const reprobeBtn = document.createElement("button");
+    reprobeBtn.type = "button";
+    reprobeBtn.className = "btn btn-small btn-secondary agent-reprobe-btn hidden";
+    reprobeBtn.textContent = "Re-probe";
     badges.appendChild(enabledBadge);
     badges.appendChild(statusBadge);
     badges.appendChild(configureBtn);
+    badges.appendChild(reprobeBtn);
     row.appendChild(badges);
     li.appendChild(row);
 
@@ -1693,6 +1805,7 @@
       enabledBadge: enabledBadge,
       statusBadge: statusBadge,
       configureBtn: configureBtn,
+      reprobeBtn: reprobeBtn,
       metaEl: metaEl,
       discoveryEl: discoveryEl,
       errEl: errEl,
@@ -1792,6 +1905,13 @@
       saveAgentConfig(name, li);
     });
 
+    reprobeBtn.addEventListener("click", function (event) {
+      if (event && typeof event.stopPropagation === "function") {
+        event.stopPropagation();
+      }
+      reprobeAgentHealth(name);
+    });
+
     return li;
   }
 
@@ -1833,6 +1953,7 @@
       for (let i = 0; i < agents.length; i += 1) {
         updateAgentRow(existingItems[i], agents[i], false);
       }
+      syncHealthButtons();
       return;
     }
 
@@ -3193,6 +3314,114 @@
     return count;
   }
 
+  function selectHasOption(sel, value) {
+    const opts = sel && (sel.options || sel.children);
+    if (!opts) {
+      return false;
+    }
+    for (let i = 0; i < opts.length; i += 1) {
+      if (opts[i] && String(opts[i].value) === value) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  function parseBoundedIntInput(el, label, min, max, legacyRaw) {
+    if (!el || el.value === undefined || el.value === null) {
+      return { status: "empty", value: null };
+    }
+    const raw = String(el.value).trim();
+    if (raw === "") {
+      return { status: "empty", value: null };
+    }
+    if (!/^\d+$/.test(raw)) {
+      if (legacyRaw !== undefined && legacyRaw !== null && raw === String(legacyRaw)) {
+        return { status: "legacy_unchanged", value: null };
+      }
+      return {
+        status: "invalid",
+        value: null,
+        error: label + " must be an integer between " + String(min) + " and " + String(max) + ".",
+      };
+    }
+    const num = Number(raw);
+    if (!Number.isInteger(num) || num < min || num > max) {
+      if (legacyRaw !== undefined && legacyRaw !== null && raw === String(legacyRaw)) {
+        return { status: "legacy_unchanged", value: null };
+      }
+      return {
+        status: "invalid",
+        value: null,
+        error: label + " must be an integer between " + String(min) + " and " + String(max) + ".",
+      };
+    }
+    return { status: "valid", value: num };
+  }
+
+  function updateSwarmConcurrencyHint() {
+    const hintEl = byId("swarm-concurrency-hint");
+    if (!hintEl) {
+      return;
+    }
+    const enabledCount = countEnabledAgents(lastSnapshot);
+    if (!lastSnapshot || enabledCount < 1) {
+      hintEl.textContent = "";
+      hintEl.classList.add("hidden");
+      return;
+    }
+    const workersEl = byId("swarm-max-workers");
+    const capEl = byId("swarm-per-cli-cap");
+    const workersRaw =
+      workersEl && workersEl.value !== undefined ? String(workersEl.value).trim() : "";
+    const capRaw =
+      capEl && capEl.value !== undefined ? String(capEl.value).trim() : "";
+    const workersVal = /^\d+$/.test(workersRaw)
+      ? Number(workersRaw)
+      : (lastSwarmConfig && Number(lastSwarmConfig.max_total_workers)) || 3;
+    const capVal = /^\d+$/.test(capRaw)
+      ? Number(capRaw)
+      : (lastSwarmConfig && Number(lastSwarmConfig.max_concurrent_per_cli)) || 1;
+
+    const legacyExceeds = Boolean(
+      (lastSwarmConfig &&
+        (Number(lastSwarmConfig.max_total_workers) > 6 ||
+          Number(lastSwarmConfig.max_concurrent_per_cli) > 4)) ||
+        workersVal > 6 ||
+        capVal > 4
+    );
+
+    const effectiveCap = Math.max(1, Math.min(capVal, 4));
+    const effectiveSlots = Math.max(1, Math.min(workersVal, 6));
+    const maxConcurrentTurns = enabledCount * effectiveCap;
+    const parts = [];
+
+    if (effectiveSlots > maxConcurrentTurns) {
+      parts.push(
+        "Max " +
+          String(maxConcurrentTurns) +
+          " concurrent worker LLM turns (" +
+          String(enabledCount) +
+          " CLIs x " +
+          String(effectiveCap) +
+          " per-CLI); up to " +
+          String(effectiveSlots) +
+          " pipelined slots across coding, Tier-1, and verifying"
+      );
+    }
+    if (legacyExceeds) {
+      parts.push("Legacy config exceeds 1..6 / 1..4 caps (runtime clamps safely)");
+    }
+
+    if (parts.length > 0) {
+      hintEl.textContent = parts.join(" | ");
+      hintEl.classList.remove("hidden");
+    } else {
+      hintEl.textContent = "";
+      hintEl.classList.add("hidden");
+    }
+  }
+
   function renderSwarmRoleSelects(state) {
     const agents = state && Array.isArray(state.agents) ? state.agents : [];
     const names = [];
@@ -3210,8 +3439,24 @@
       const prevOrch = String(orchSel.value || "");
       const prevVer = String(verSel.value || "");
       const selects = [
-        { el: orchSel, prev: prevOrch, fallbackIdx: 0 },
-        { el: verSel, prev: prevVer, fallbackIdx: names.length > 1 ? 1 : 0 },
+        {
+          el: orchSel,
+          prev: prevOrch,
+          fallbackIdx: 0,
+          configVal:
+            lastSwarmConfig && lastSwarmConfig.orchestrator_agent
+              ? String(lastSwarmConfig.orchestrator_agent)
+              : "",
+        },
+        {
+          el: verSel,
+          prev: prevVer,
+          fallbackIdx: names.length > 1 ? 1 : 0,
+          configVal:
+            lastSwarmConfig && lastSwarmConfig.verifier_agent
+              ? String(lastSwarmConfig.verifier_agent)
+              : "",
+        },
       ];
       for (let s = 0; s < selects.length; s += 1) {
         const cfg = selects[s];
@@ -3231,7 +3476,10 @@
             opt.textContent = names[i];
             cfg.el.appendChild(opt);
           }
-          if (cfg.prev && names.indexOf(cfg.prev) !== -1) {
+          const cfgPreferred = !swarmConfigDirty && cfg.configVal ? cfg.configVal : "";
+          if (cfgPreferred && names.indexOf(cfgPreferred) !== -1) {
+            cfg.el.value = cfgPreferred;
+          } else if (cfg.prev && names.indexOf(cfg.prev) !== -1) {
             cfg.el.value = cfg.prev;
           } else {
             cfg.el.value = names[cfg.fallbackIdx] || names[0];
@@ -3436,6 +3684,12 @@
     const enabledAgents = countEnabledAgents(state);
 
     if (action === "start") {
+      if (swarmConfigInFlight) {
+        return { enabled: false, hint: "Saving swarm config..." };
+      }
+      if (healthCheckInFlight || Object.keys(reprobingAgents).length > 0) {
+        return { enabled: false, hint: "Health check in progress" };
+      }
       const roomStatus =
         state.room && state.room.status ? String(state.room.status).toUpperCase() : "";
       if (roomStatus === "ERROR") {
@@ -3460,11 +3714,17 @@
     }
 
     if (action === "config") {
+      if (swarmConfigInFlight) {
+        return { enabled: false, hint: "Saving swarm config..." };
+      }
+      if (healthCheckInFlight || Object.keys(reprobingAgents).length > 0) {
+        return { enabled: false, hint: "Health check in progress" };
+      }
       if (enabledAgents < 1) {
         return { enabled: false, hint: "Enable at least one agent" };
       }
       if (run && isLiveRun) {
-        return { enabled: false, hint: "Cannot update swarm roles while " + runStatus };
+        return { enabled: false, hint: "Pause or finish swarm before saving config" };
       }
       return { enabled: true, hint: "" };
     }
@@ -4729,6 +4989,7 @@
     lastSwarmRunId = nextRunId;
     lastSwarmState = swarmState;
     reconcileSwarmActivityWithState(swarmState);
+    renderRoomState(lastSnapshot, swarmState);
     syncStageMode(swarmState);
     renderSwarmControlsMeta(swarmState);
     renderSwarmTopology(swarmState);
@@ -4743,9 +5004,10 @@
     }
     lastSnapshot = state;
     reconcileActivityWithSnapshot(state);
-    renderRoomState(state);
+    renderRoomState(state, lastSwarmState);
     renderAgents(state.agents);
     renderSwarmRoleSelects(state);
+    updateSwarmConcurrencyHint();
     renderStage(state);
     renderBrief(state.brief_md);
     renderDecisions(state.decisions, state.decisions_md);
@@ -4755,6 +5017,7 @@
     renderWorktrees(state.worktrees);
     updateActionAvailability(state);
     updateSwarmAvailability(state, lastSwarmState);
+    syncHealthButtons();
     syncStageMode(lastSwarmState);
     if (lastSwarmState) {
       renderSwarmTopology(lastSwarmState);
@@ -5198,6 +5461,205 @@
     }
   }
 
+  async function fetchSwarmConfig(options) {
+    const silent = options && options.silent !== undefined ? Boolean(options.silent) : true;
+    try {
+      const resp = await fetch("/api/swarm/config", {
+        method: "GET",
+        credentials: "same-origin",
+      });
+      let data = null;
+      try {
+        data = await resp.json();
+      } catch (parseErr) {
+        data = null;
+      }
+      if (!resp.ok || !data || typeof data !== "object") {
+        if (!silent) {
+          setFeedback(
+            "Swarm config refresh failed: " +
+              String((data && data.error) || resp.status),
+            "err"
+          );
+        }
+        return false;
+      }
+      lastSwarmConfig = data;
+      if (!swarmConfigDirty) {
+        const workersEl = byId("swarm-max-workers");
+        const capEl = byId("swarm-per-cli-cap");
+        const parallelEl = byId("swarm-test-parallel");
+        const orchSel = byId("swarm-orchestrator-select");
+        const verSel = byId("swarm-verifier-select");
+        if (workersEl && data.max_total_workers !== undefined && data.max_total_workers !== null) {
+          workersEl.value = String(data.max_total_workers);
+        }
+        if (capEl && data.max_concurrent_per_cli !== undefined && data.max_concurrent_per_cli !== null) {
+          capEl.value = String(data.max_concurrent_per_cli);
+        }
+        if (parallelEl && data.test_parallel !== undefined) {
+          parallelEl.checked = Boolean(data.test_parallel);
+        }
+        if (orchSel && data.orchestrator_agent && selectHasOption(orchSel, String(data.orchestrator_agent))) {
+          orchSel.value = String(data.orchestrator_agent);
+        }
+        if (verSel && data.verifier_agent && selectHasOption(verSel, String(data.verifier_agent))) {
+          verSel.value = String(data.verifier_agent);
+        }
+      }
+      updateSwarmConcurrencyHint();
+      if (lastSwarmState) {
+        renderSwarmTopology(lastSwarmState);
+      }
+      return true;
+    } catch (err) {
+      if (!silent) {
+        setFeedback("Swarm config refresh error: " + String(err), "err");
+      }
+      return false;
+    }
+  }
+
+  async function reprobeAgentHealth(agentNameOrNull) {
+    const targetName =
+      typeof agentNameOrNull === "string" && agentNameOrNull.trim()
+        ? agentNameOrNull.trim()
+        : null;
+    if (
+      healthCheckInFlight ||
+      actionInFlight ||
+      swarmConfigInFlight ||
+      Object.keys(reprobingAgents).length > 0
+    ) {
+      return false;
+    }
+    if (targetName && savingAgents[targetName]) {
+      return false;
+    }
+
+    if (targetName) {
+      reprobingAgents[targetName] = true;
+    } else {
+      healthCheckInFlight = true;
+    }
+    syncHealthButtons();
+    updateSwarmAvailability(lastSnapshot, lastSwarmState);
+    setFeedback(
+      targetName
+        ? "Re-probing " + targetName + " health (zero-token)..."
+        : "Checking health for enabled agents (zero-token)...",
+      "info"
+    );
+
+    const endpoint = targetName
+      ? "/api/agents/" + encodeURIComponent(targetName) + "/health-check"
+      : "/api/agents/health-check";
+
+    try {
+      const resp = await fetch(endpoint, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({}),
+      });
+      let data = null;
+      try {
+        data = await resp.json();
+      } catch (parseErr) {
+        data = null;
+      }
+
+      if (!resp.ok) {
+        const msg =
+          data && data.error
+            ? String(data.error)
+            : "HTTP " + String(resp.status);
+        setFeedback(
+          "Health check failed (" + String(resp.status) + "): " + msg,
+          "err"
+        );
+        if (resp.status === 409) {
+          await fetchState();
+        }
+        return false;
+      }
+
+      const agentsMap =
+        data && data.agents && typeof data.agents === "object" ? data.agents : {};
+      if (targetName) {
+        const entry = agentsMap[targetName] || null;
+        if (entry && entry.ok && entry.reset) {
+          setFeedback("Health check ok: reset " + targetName + " to READY.", "ok");
+        } else if (entry && entry.ok) {
+          setFeedback(targetName + " is healthy (READY).", "ok");
+        } else {
+          const detail =
+            entry && entry.detail ? String(entry.detail) : "Probe failed";
+          setFeedback(
+            "Health check failed for " + targetName + ": " + detail,
+            "err"
+          );
+        }
+      } else {
+        const entries = Object.keys(agentsMap).map(function (k) {
+          return agentsMap[k];
+        });
+        const enabledEntries = entries.filter(function (e) {
+          return e && e.enabled !== false;
+        });
+        if (enabledEntries.length === 0) {
+          setFeedback("No enabled agents to check.", "info");
+        } else {
+          const failedNames = [];
+          let healthyCount = 0;
+          for (let i = 0; i < enabledEntries.length; i += 1) {
+            if (enabledEntries[i].ok) {
+              healthyCount += 1;
+            } else {
+              failedNames.push(String(enabledEntries[i].agent_name || "unknown"));
+            }
+          }
+          const resetCount = Number((data && data.reset_count) || 0);
+          if (failedNames.length > 0) {
+            setFeedback(
+              "Health check complete: " +
+                String(healthyCount) +
+                " healthy, " +
+                String(failedNames.length) +
+                " failed (" +
+                failedNames.join(", ") +
+                ").",
+              healthyCount === 0 ? "err" : "info"
+            );
+          } else if (resetCount > 0) {
+            setFeedback(
+              "Health check ok: reset " + String(resetCount) + " agent(s) to READY.",
+              "ok"
+            );
+          } else {
+            setFeedback("Health check complete (all enabled agents healthy).", "ok");
+          }
+        }
+      }
+
+      await fetchState();
+      return true;
+    } catch (err) {
+      setFeedback("Health check error: " + String(err), "err");
+      return false;
+    } finally {
+      if (targetName) {
+        delete reprobingAgents[targetName];
+      } else {
+        healthCheckInFlight = false;
+      }
+      syncHealthButtons();
+      updateSwarmAvailability(lastSnapshot, lastSwarmState);
+    }
+  }
+
   async function postSwarmAction(url, labelOrOpts, maybeOpts) {
     let label = "Swarm Action";
     let opts = {};
@@ -5561,9 +6023,17 @@
       });
     }
 
+    const checkHealthBtn = byId("check-health-btn");
+    if (checkHealthBtn) {
+      checkHealthBtn.addEventListener("click", function () {
+        reprobeAgentHealth(null);
+      });
+    }
+
     byId("refresh-state-btn").addEventListener("click", function () {
       fetchState();
       fetchSwarmState();
+      fetchSwarmConfig({ silent: true });
     });
 
     const stageModeBtn = byId("stage-mode-toggle-btn");
@@ -5683,6 +6153,38 @@
   }
 
   function bindSwarmHandlers() {
+    const workersInput = byId("swarm-max-workers");
+    const capInput = byId("swarm-per-cli-cap");
+    const parallelInput = byId("swarm-test-parallel");
+    const orchInput = byId("swarm-orchestrator-select");
+    const verInput = byId("swarm-verifier-select");
+
+    for (const numEl of [workersInput, capInput]) {
+      if (numEl) {
+        numEl.addEventListener("input", function () {
+          swarmConfigDirty = true;
+          updateSwarmConcurrencyHint();
+        });
+        numEl.addEventListener("change", function () {
+          swarmConfigDirty = true;
+          updateSwarmConcurrencyHint();
+        });
+      }
+    }
+    if (parallelInput) {
+      parallelInput.addEventListener("change", function () {
+        swarmConfigDirty = true;
+        updateSwarmConcurrencyHint();
+      });
+    }
+    for (const roleEl of [orchInput, verInput]) {
+      if (roleEl) {
+        roleEl.addEventListener("change", function () {
+          swarmConfigDirty = true;
+        });
+      }
+    }
+
     const swarmForm = byId("swarm-form");
     if (swarmForm) {
       swarmForm.addEventListener("submit", async function (event) {
@@ -5692,17 +6194,38 @@
         const orchEl = byId("swarm-orchestrator-select");
         const verEl = byId("swarm-verifier-select");
         const revEl = byId("swarm-review-plan");
+        const workersEl = byId("swarm-max-workers");
+        const legacyWorkers =
+          lastSwarmConfig && lastSwarmConfig.max_total_workers !== undefined
+            ? lastSwarmConfig.max_total_workers
+            : undefined;
+        const workersRes = parseBoundedIntInput(
+          workersEl,
+          "Max Workers",
+          1,
+          6,
+          legacyWorkers
+        );
+        if (workersRes.status === "invalid") {
+          setFeedback(workersRes.error, "err");
+          focusEl(workersEl);
+          return;
+        }
         const orchVal = orchEl ? String(orchEl.value || "").trim() : "";
         const verVal = verEl ? String(verEl.value || "").trim() : "";
+        const payload = {
+          goal: rawGoal ? rawGoal : null,
+          from_brief: !rawGoal,
+          orchestrator_agent: orchVal ? orchVal : null,
+          verifier_agent: verVal ? verVal : null,
+          review_plan: Boolean(revEl && revEl.checked),
+        };
+        if (workersRes.status === "valid") {
+          payload.max_workers = workersRes.value;
+        }
         const ok = await postSwarmAction("/api/swarm/start", "Start Swarm", {
           method: "POST",
-          payload: {
-            goal: rawGoal ? rawGoal : null,
-            from_brief: !rawGoal,
-            orchestrator_agent: orchVal ? orchVal : null,
-            verifier_agent: verVal ? verVal : null,
-            review_plan: Boolean(revEl && revEl.checked),
-          },
+          payload: payload,
         });
         if (ok && goalEl) {
           goalEl.value = "";
@@ -5712,9 +6235,80 @@
 
     const configBtn = byId("swarm-config-btn");
     if (configBtn) {
-      configBtn.addEventListener("click", function () {
+      configBtn.addEventListener("click", async function () {
+        if (
+          swarmConfigInFlight ||
+          actionInFlight ||
+          healthCheckInFlight ||
+          Object.keys(reprobingAgents).length > 0
+        ) {
+          return;
+        }
         const orchEl = byId("swarm-orchestrator-select");
         const verEl = byId("swarm-verifier-select");
+        const workersEl = byId("swarm-max-workers");
+        const capEl = byId("swarm-per-cli-cap");
+        const parallelEl = byId("swarm-test-parallel");
+
+        const legacyWorkers =
+          lastSwarmConfig && lastSwarmConfig.max_total_workers !== undefined
+            ? lastSwarmConfig.max_total_workers
+            : undefined;
+        const legacyCap =
+          lastSwarmConfig && lastSwarmConfig.max_concurrent_per_cli !== undefined
+            ? lastSwarmConfig.max_concurrent_per_cli
+            : undefined;
+
+        const workersRes = parseBoundedIntInput(
+          workersEl,
+          "Max Workers",
+          1,
+          6,
+          legacyWorkers
+        );
+        if (workersRes.status === "invalid") {
+          setFeedback(workersRes.error, "err");
+          focusEl(workersEl);
+          return;
+        }
+        if (
+          workersRes.status === "empty" &&
+          swarmConfigDirty &&
+          lastSwarmConfig &&
+          workersEl &&
+          workersEl.id &&
+          workersEl.tagName === "INPUT"
+        ) {
+          setFeedback("Max Workers must be an integer between 1 and 6.", "err");
+          focusEl(workersEl);
+          return;
+        }
+
+        const capRes = parseBoundedIntInput(
+          capEl,
+          "Per-CLI Cap",
+          1,
+          4,
+          legacyCap
+        );
+        if (capRes.status === "invalid") {
+          setFeedback(capRes.error, "err");
+          focusEl(capEl);
+          return;
+        }
+        if (
+          capRes.status === "empty" &&
+          swarmConfigDirty &&
+          lastSwarmConfig &&
+          capEl &&
+          capEl.id &&
+          capEl.tagName === "INPUT"
+        ) {
+          setFeedback("Per-CLI Cap must be an integer between 1 and 4.", "err");
+          focusEl(capEl);
+          return;
+        }
+
         const payload = {};
         if (orchEl && String(orchEl.value || "").trim()) {
           payload.orchestrator_agent = String(orchEl.value).trim();
@@ -5722,10 +6316,33 @@
         if (verEl && String(verEl.value || "").trim()) {
           payload.verifier_agent = String(verEl.value).trim();
         }
-        postSwarmAction("/api/swarm/config", "Swarm Config", {
-          method: "POST",
-          payload: payload,
-        });
+        if (workersRes.status === "valid") {
+          payload.max_total_workers = workersRes.value;
+        }
+        if (capRes.status === "valid") {
+          payload.max_concurrent_per_cli = capRes.value;
+        }
+        if (parallelEl && parallelEl.type === "checkbox") {
+          payload.test_parallel = Boolean(parallelEl.checked);
+        }
+
+        swarmConfigInFlight = true;
+        syncHealthButtons();
+        updateSwarmAvailability(lastSnapshot, lastSwarmState);
+        try {
+          const ok = await postSwarmAction("/api/swarm/config", "Swarm Config", {
+            method: "POST",
+            payload: payload,
+          });
+          if (ok) {
+            swarmConfigDirty = false;
+            await fetchSwarmConfig({ silent: true });
+          }
+        } finally {
+          swarmConfigInFlight = false;
+          syncHealthButtons();
+          updateSwarmAvailability(lastSnapshot, lastSwarmState);
+        }
       });
     }
 
@@ -5971,6 +6588,7 @@
   document.addEventListener("DOMContentLoaded", function () {
     updateActionAvailability(null);
     updateSwarmAvailability(null, null);
+    syncHealthButtons();
     updateModelCacheBadge(null);
     syncMotionButton();
     syncStageMode(null);
@@ -5978,6 +6596,7 @@
     bindUiHandlers();
     fetchState();
     fetchSwarmState();
+    fetchSwarmConfig({ silent: true });
     discoverModels({ cacheOnly: true, silent: true });
     connectSse();
   });
