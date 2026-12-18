@@ -4577,6 +4577,92 @@ def test_swarm_config_get_post_and_health_check_route_precedence(tmp_path: Path,
     anyio.run(_run)
 
 
+def test_health_check_route_forwarding_errors_and_swarm_error_detail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    import anyio
+    import httpx
+    from rika.blackboard import init_blackboard
+    from rika.db import Database, LeaseError
+    from rika.proc import get_process_create_time
+    from rika.ui_server import create_ui_app
+
+    init_blackboard(tmp_path)
+    db = Database(tmp_path / ".rika" / "state.sqlite")
+    with db.lease_session("swarm", os.getpid(), get_process_create_time(os.getpid())) as tok:
+        db.create_swarm_run(
+            run_id="r-ui-att",
+            goal_md="UI error detail test",
+            base_branch="main",
+            base_commit="abc123",
+            integration_branch="rika/swarm/r-ui-att/integration",
+            integration_worktree=str(tmp_path / "wt"),
+            orchestrator_agent="agy",
+            verifier_agent="codex",
+            max_total_workers=2,
+            review_plan=False,
+            lease_token=tok,
+        )
+        tasks = db.upsert_swarm_tasks(
+            "r-ui-att",
+            [{"task_key": "t1", "title": "Task One", "status": "REDO", "priority": 10}],
+            [],
+            lease_token=tok,
+        )
+        db.create_failed_swarm_attempt(
+            task_id=tasks[0]["id"],
+            run_id="r-ui-att",
+            worker_agent="claude",
+            error_detail="Worker failed sk-uisecret123",
+            outcome="ERROR",
+            lease_token=tok,
+        )
+
+    app, _, bearer = create_ui_app(tmp_path, bound_port=43299)
+    hdrs = {"Authorization": f"Bearer {bearer}", "Origin": "http://127.0.0.1:43299"}
+    recorded_agents: list[str | None] = []
+    mode = {"outcome": "ok"}
+
+    async def _fake_reprobe(repo: Path, agent_name: str | None = None) -> dict[str, Any]:
+        del repo
+        recorded_agents.append(agent_name)
+        if mode["outcome"] == "key_error":
+            raise KeyError(f"Unknown agent: {agent_name}")
+        if mode["outcome"] == "lease_error":
+            raise LeaseError("Swarm lease held")
+        return {"checked_at": "2026-12-18T00:00:00Z", "reset_count": 0, "agents": {}}
+
+    monkeypatch.setattr("rika.settings.reprobe_agent_health", _fake_reprobe)
+
+    async def _run() -> None:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app),
+            base_url="http://127.0.0.1:43299",
+        ) as client:
+            ok_res = await client.post("/api/agents/claude/health-check", headers=hdrs, json={})
+            assert ok_res.status_code == 200
+            assert recorded_agents == ["claude"]
+
+            mode["outcome"] = "key_error"
+            missing_res = await client.post("/api/agents/claude/health-check", headers=hdrs, json={})
+            assert missing_res.status_code == 404
+
+            mode["outcome"] = "lease_error"
+            lease_res = await client.post("/api/agents/claude/health-check", headers=hdrs, json={})
+            assert lease_res.status_code == 409
+
+            swarm_res = await client.get("/api/swarm", headers=hdrs)
+            assert swarm_res.status_code == 200
+            swarm_body = swarm_res.json()
+            assert "sk-uisecret123" not in swarm_res.text
+            assert len(swarm_body["attempts"]) == 1
+            assert swarm_body["attempts"][0]["error_detail"] == "Worker failed [REDACTED]"
+
+    anyio.run(_run)
+
+
+
 
 
 

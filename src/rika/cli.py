@@ -95,6 +95,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "serve_ui": ("rika.ui_server", "serve_ui"),
     "run_stdio_server": ("rika.mcp_server", "run_stdio_server"),
     "sync_memory_md": ("rika.memory", "sync_memory_md"),
+    "worktrees": ("rika.worktrees", None),
 }
 
 _HANDLED_ERROR_SPECS: tuple[tuple[str, str, bool], ...] = (
@@ -721,6 +722,13 @@ def _echo_swarm_status(state: dict[str, Any]) -> None:
         typer.echo("Tasks: none")
         return
 
+    by_task: dict[int, list[dict[str, Any]]] = {}
+    for att in state.get("attempts") or []:
+        tid = att.get("task_id")
+        if tid is None:
+            continue
+        by_task.setdefault(int(tid), []).append(att)
+
     typer.echo("Tasks:")
     for task in tasks:
         worker = task.get("assigned_agent") or "-"
@@ -731,6 +739,18 @@ def _echo_swarm_status(state: dict[str, Any]) -> None:
             f"(p={task['priority']}) {task['title']} "
             f"worker={worker} verifier={verifier} retries={task['retry_count']}{diff_part}"
         )
+        has_non_ok, trail_str, error_lines = _lazy("worktrees").format_attempt_trail(
+            by_task.get(int(task["id"]), []),
+            max_attempts=4,
+            max_error_chars=160,
+            max_errors=3,
+        )
+        if has_non_ok:
+            typer.echo(f"    attempts: {trail_str}")
+            for att_no, worker_name, outcome, err_line in error_lines:
+                typer.echo(
+                    f"    error #{att_no} ({worker_name}, {outcome}): {err_line}"
+                )
 
 
 def _echo_swarm_clean_summary(summary: SwarmCleanSummary) -> None:

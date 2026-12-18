@@ -1438,5 +1438,188 @@ def test_cli_swarm_config_and_doctor_reset_health(tmp_path: Path, monkeypatch: p
     assert db.get_agent_health("codex")["status"] == "ERROR"  # auth=False not cleared
 
 
+def test_cli_swarm_config_readonly_and_no_test_parallel(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import tomllib
+    from rika.blackboard import init_blackboard
+
+    init_blackboard(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    runner = CliRunner()
+    db_path = tmp_path / ".rika" / "state.sqlite"
+
+    def _snapshot_counts() -> dict[str, int]:
+        conn = sqlite3.connect(db_path)
+        try:
+            tables = [
+                row[0]
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+                ).fetchall()
+            ]
+            return {
+                tbl: int(conn.execute(f"SELECT COUNT(*) FROM {tbl}").fetchone()[0])
+                for tbl in tables
+            }
+        finally:
+            conn.close()
+
+    before_counts = _snapshot_counts()
+    assert before_counts["leases"] == 0
+
+    res_human = runner.invoke(app, ["swarm", "config"])
+    assert res_human.exit_code == 0, res_human.output
+    assert "test_parallel=False" in _strip_ansi(res_human.output)
+
+    res_json = runner.invoke(app, ["swarm", "config", "--json"])
+    assert res_json.exit_code == 0, res_json.output
+    assert json.loads(res_json.output)["test_parallel"] is False
+
+    after_counts = _snapshot_counts()
+    assert after_counts == before_counts
+    assert after_counts["leases"] == 0
+
+    res_enable = runner.invoke(app, ["swarm", "config", "--test-parallel", "--json"])
+    assert res_enable.exit_code == 0, res_enable.output
+    assert json.loads(res_enable.output)["test_parallel"] is True
+
+    res_disable = runner.invoke(app, ["swarm", "config", "--no-test-parallel", "--json"])
+    assert res_disable.exit_code == 0, res_disable.output
+    assert json.loads(res_disable.output)["test_parallel"] is False
+
+    res_verify = runner.invoke(app, ["swarm", "config", "--json"])
+    assert res_verify.exit_code == 0, res_verify.output
+    assert json.loads(res_verify.output)["test_parallel"] is False
+    parsed_toml = tomllib.loads((tmp_path / ".rika" / "config.toml").read_text(encoding="utf-8"))
+    assert parsed_toml["bakeoff"]["test_parallel"] is False
+
+
+def test_cli_swarm_status_attempt_trail_and_json_error_detail(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rika.blackboard import init_blackboard
+
+    init_blackboard(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    db = Database(tmp_path / ".rika" / "state.sqlite")
+    with db.lease_session("swarm", os.getpid(), get_process_create_time(os.getpid())) as tok:
+        db.create_swarm_run(
+            run_id="r-cli-att",
+            goal_md="Verify attempt diagnostics",
+            base_branch="main",
+            base_commit="abc123",
+            integration_branch="rika/swarm/r-cli-att/integration",
+            integration_worktree=str(tmp_path / "wt"),
+            orchestrator_agent="agy",
+            verifier_agent="codex",
+            max_total_workers=2,
+            review_plan=False,
+            lease_token=tok,
+        )
+        tasks = db.upsert_swarm_tasks(
+            "r-cli-att",
+            [
+                {"task_key": "t1", "title": "Task One", "status": "FINISHED", "priority": 10},
+                {"task_key": "t2", "title": "Task Two", "status": "REDO", "priority": 20},
+                {"task_key": "t3", "title": "Task Three", "status": "FINISHED", "priority": 30},
+            ],
+            [],
+            lease_token=tok,
+        )
+        t1_id, t2_id, t3_id = tasks[0]["id"], tasks[1]["id"], tasks[2]["id"]
+
+        db.create_failed_swarm_attempt(
+            task_id=t1_id,
+            run_id="r-cli-att",
+            worker_agent="agy",
+            error_detail="Worker 'agy' failed sk-cli123",
+            outcome="ERROR",
+            lease_token=tok,
+        )
+        a1_2 = db.create_swarm_attempt(
+            task_id=t1_id,
+            run_id="r-cli-att",
+            attempt_no=2,
+            worker_agent="codex",
+            start_commit="abc123",
+            lease_token=tok,
+        )
+        db.finish_swarm_attempt(a1_2, lease_token=tok, outcome="OK")
+
+        db.create_failed_swarm_attempt(
+            task_id=t2_id,
+            run_id="r-cli-att",
+            worker_agent="agy",
+            error_detail="first failure hidden",
+            outcome="ERROR",
+            lease_token=tok,
+        )
+        db.create_failed_swarm_attempt(
+            task_id=t2_id,
+            run_id="r-cli-att",
+            worker_agent="codex",
+            error_detail="second failure kept",
+            outcome="TIMEOUT",
+            lease_token=tok,
+        )
+        db.create_failed_swarm_attempt(
+            task_id=t2_id,
+            run_id="r-cli-att",
+            worker_agent="claude",
+            error_detail="third failure kept",
+            outcome="REDO",
+            lease_token=tok,
+        )
+        db.create_failed_swarm_attempt(
+            task_id=t2_id,
+            run_id="r-cli-att",
+            worker_agent="agy",
+            error_detail="fourth failure kept",
+            outcome="CONFLICT",
+            lease_token=tok,
+        )
+
+        a3_1 = db.create_swarm_attempt(
+            task_id=t3_id,
+            run_id="r-cli-att",
+            attempt_no=1,
+            worker_agent="claude",
+            start_commit="abc123",
+            lease_token=tok,
+        )
+        db.finish_swarm_attempt(a3_1, lease_token=tok, outcome="OK")
+
+    runner = CliRunner()
+    res = runner.invoke(app, ["swarm", "status"])
+    assert res.exit_code == 0, res.output
+    out = _strip_ansi(res.output)
+    assert "sk-cli123" not in out
+    assert "    attempts: #1 agy=ERROR -> #2 codex=OK" in out
+    assert "    error #1 (agy, ERROR): Worker 'agy' failed [REDACTED]" in out
+    assert "    attempts: #1 agy=ERROR -> #2 codex=TIMEOUT -> #3 claude=REDO -> #4 agy=CONFLICT" in out
+    assert "first failure hidden" not in out
+    assert "    error #2 (codex, TIMEOUT): second failure kept" in out
+    assert "    error #3 (claude, REDO): third failure kept" in out
+    assert "    error #4 (agy, CONFLICT): fourth failure kept" in out
+
+    non_empty_lines = [line for line in out.splitlines() if line.strip()]
+    assert "t3 [FINISHED]" in non_empty_lines[-1]
+
+    res_json = runner.invoke(app, ["swarm", "status", "--json"])
+    assert res_json.exit_code == 0, res_json.output
+    assert "sk-cli123" not in res_json.output
+    payload = json.loads(res_json.output)
+    attempts = payload["attempts"]
+    assert len(attempts) == 7
+    assert all("error_detail" in att for att in attempts)
+    t1_atts = [att for att in attempts if att["task_id"] == t1_id]
+    assert t1_atts[0]["error_detail"] == "Worker 'agy' failed [REDACTED]"
+    assert t1_atts[1]["error_detail"] is None
+    t3_atts = [att for att in attempts if att["task_id"] == t3_id]
+    assert t3_atts[0]["error_detail"] is None
+
+
+
 
 
