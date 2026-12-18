@@ -1814,6 +1814,283 @@ def test_list_dirty_agent_names_raw_rows_and_active_cooldowns(tmp_path: Path) ->
     assert ReadOnlyDatabase(tmp_path / "missing.sqlite").list_dirty_agent_names() == set()
 
 
+def test_swarm_attempt_error_detail_migration_pre_attempt_ok_clear_and_recovery(
+    tmp_path: Path,
+) -> None:
+    import contextlib
+    from rika.blackboard import init_blackboard
+    from rika.proc import get_process_create_time
+
+    # 1) Fresh schema has error_detail on swarm_task_attempts
+    fresh_dir = init_blackboard(tmp_path / "fresh")
+    fresh_db = Database(fresh_dir / "state.sqlite")
+    with fresh_db.connect() as conn:
+        cols = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(swarm_task_attempts)").fetchall()
+        }
+    assert "error_detail" in cols
+
+    # 2) Legacy DB missing error_detail: ?mode=ro reads error_detail=None, rollback preserves unmigrated state,
+    #    and first valid _write_tx upgrades cleanly.
+    legacy_path = tmp_path / "legacy.sqlite"
+    with contextlib.closing(sqlite3.connect(legacy_path)) as conn:
+        conn.executescript(
+            """
+            CREATE TABLE rooms (id TEXT PRIMARY KEY, name TEXT NOT NULL, phase TEXT NOT NULL, status TEXT NOT NULL, current_round INTEGER NOT NULL DEFAULT 0, decisions_rev INTEGER NOT NULL DEFAULT 0, created_at TEXT NOT NULL, updated_at TEXT NOT NULL);
+            CREATE TABLE leases (room_id TEXT PRIMARY KEY REFERENCES rooms(id), lease_token TEXT NOT NULL, owner_pid INTEGER NOT NULL, owner_create_time REAL, command TEXT NOT NULL, acquired_at TEXT NOT NULL, heartbeat_at TEXT NOT NULL, expires_at TEXT NOT NULL);
+            CREATE TABLE active_processes (pid INTEGER PRIMARY KEY, pgid INTEGER, process_create_time REAL, executable TEXT NOT NULL, started_at TEXT NOT NULL, room_id TEXT NOT NULL REFERENCES rooms(id), round_no INTEGER, agent_name TEXT NOT NULL, command TEXT NOT NULL, task_id INTEGER, role TEXT);
+            CREATE TABLE agent_health (room_id TEXT NOT NULL REFERENCES rooms(id), agent_name TEXT NOT NULL, status TEXT NOT NULL, cooldown_until TEXT, last_error TEXT, updated_at TEXT NOT NULL, reported_model TEXT, reported_for_model TEXT, reported_for_effort TEXT, PRIMARY KEY (room_id, agent_name));
+            CREATE TABLE agent_sessions (id INTEGER PRIMARY KEY AUTOINCREMENT, room_id TEXT NOT NULL REFERENCES rooms(id), agent_name TEXT NOT NULL, cli_session_id TEXT, last_seen_seq INTEGER NOT NULL DEFAULT 0, turn_count INTEGER NOT NULL DEFAULT 0, decisions_rev INTEGER NOT NULL DEFAULT 0, cwd TEXT NOT NULL, last_turn_status TEXT, last_turn_at TEXT, is_active INTEGER NOT NULL DEFAULT 1, archived_at TEXT, model TEXT, effort TEXT);
+            CREATE TABLE swarm_runs (id TEXT PRIMARY KEY, room_id TEXT NOT NULL DEFAULT 'default' REFERENCES rooms(id), goal_md TEXT NOT NULL DEFAULT '', base_branch TEXT NOT NULL DEFAULT '', base_commit TEXT NOT NULL DEFAULT '', integration_branch TEXT NOT NULL DEFAULT '', integration_worktree TEXT NOT NULL DEFAULT '', orchestrator_agent TEXT NOT NULL DEFAULT 'agy', verifier_agent TEXT NOT NULL DEFAULT 'codex', orchestrator_session_id TEXT, orchestrator_decisions_rev INTEGER NOT NULL DEFAULT 0, orchestrator_model TEXT NOT NULL DEFAULT '', orchestrator_effort TEXT NOT NULL DEFAULT '', max_total_workers INTEGER NOT NULL DEFAULT 3, review_plan INTEGER NOT NULL DEFAULT 0, status TEXT NOT NULL, cycle_count INTEGER NOT NULL DEFAULT 0, no_progress_count INTEGER NOT NULL DEFAULT 0, scope_grace_used INTEGER NOT NULL DEFAULT 0, total_tasks INTEGER NOT NULL DEFAULT 0, total_llm_turns INTEGER NOT NULL DEFAULT 0, started_at TEXT NOT NULL DEFAULT '', updated_at TEXT NOT NULL DEFAULT '', finished_at TEXT, stop_reason TEXT, promoted_at TEXT, cleaned_at TEXT);
+            CREATE TABLE swarm_tasks (id INTEGER PRIMARY KEY AUTOINCREMENT, run_id TEXT NOT NULL REFERENCES swarm_runs(id), task_key TEXT NOT NULL, title TEXT NOT NULL, description TEXT NOT NULL, acceptance_criteria_json TEXT NOT NULL DEFAULT '[]', allowed_paths_json TEXT NOT NULL DEFAULT '["*"]', depends_on_json TEXT NOT NULL DEFAULT '[]', preferred_agent TEXT, assigned_agent TEXT, verifier_agent TEXT, cross_cli_verified INTEGER, priority INTEGER NOT NULL DEFAULT 100, status TEXT NOT NULL, retry_count INTEGER NOT NULL DEFAULT 0, remediated_after_attempt_no INTEGER NOT NULL DEFAULT 0, rate_limit_count INTEGER NOT NULL DEFAULT 0, last_feedback TEXT, last_diff_path TEXT, merged_base_commit TEXT, merged_commit TEXT, handoff_md TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL, UNIQUE (run_id, task_key));
+            CREATE TABLE swarm_task_attempts (id INTEGER PRIMARY KEY AUTOINCREMENT, task_id INTEGER NOT NULL REFERENCES swarm_tasks(id), run_id TEXT NOT NULL REFERENCES swarm_runs(id), attempt_no INTEGER NOT NULL, worker_agent TEXT NOT NULL, verifier_agent TEXT, worktree_path TEXT, start_commit TEXT NOT NULL, tier1_checks_configured INTEGER NOT NULL DEFAULT 0, tier1_status TEXT, tier1_summary TEXT, tier1_failures_json TEXT, tier2_verdict TEXT, tier2_summary TEXT, verdict_json TEXT, diff_path TEXT, outcome TEXT NOT NULL, started_at TEXT NOT NULL, finished_at TEXT);
+            INSERT INTO rooms VALUES ('default', 'default', 'INIT', 'IDLE', 0, 0, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            INSERT INTO swarm_runs (id, room_id, goal_md, base_branch, base_commit, integration_branch, integration_worktree, orchestrator_agent, verifier_agent, max_total_workers, status, started_at, updated_at)
+            VALUES ('r0', 'default', 'g', 'main', 'c0', 'b', '/tmp', 'agy', 'codex', 1, 'COMPLETED', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            INSERT INTO swarm_tasks (id, run_id, task_key, title, description, status, created_at, updated_at)
+            VALUES (1, 'r0', 't0', 'T0', '', 'FINISHED', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+            INSERT INTO swarm_task_attempts (id, task_id, run_id, attempt_no, worker_agent, start_commit, outcome, started_at, finished_at)
+            VALUES (1, 1, 'r0', 1, 'agy', 'c0', 'OK', '2026-01-01T00:00:00Z', '2026-01-01T00:01:00Z');
+            """
+        )
+        conn.commit()
+
+    mtime_before = legacy_path.stat().st_mtime_ns
+    ro_legacy = ReadOnlyDatabase(legacy_path)
+    legacy_attempts = ro_legacy.list_swarm_task_attempts("r0", 1)
+    assert len(legacy_attempts) == 1
+    assert legacy_attempts[0]["error_detail"] is None
+    assert legacy_path.stat().st_mtime_ns == mtime_before
+
+    legacy_db = Database(legacy_path)
+    with pytest.raises(RuntimeError, match="abort migration"):
+        with legacy_db._write_tx():
+            raise RuntimeError("abort migration")
+    assert legacy_db._schema_migrated is False
+    with legacy_db.connect() as conn:
+        cols_after_abort = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(swarm_task_attempts)").fetchall()
+        }
+    assert "error_detail" not in cols_after_abort
+
+    with legacy_db._write_tx():
+        pass
+    assert legacy_db._schema_migrated is True
+    with legacy_db.connect() as conn:
+        cols_after_upgrade = {
+            str(r["name"])
+            for r in conn.execute("PRAGMA table_info(swarm_task_attempts)").fetchall()
+        }
+    assert "error_detail" in cols_after_upgrade
+
+    # 3) Pre-attempt failed record, normalization/redaction, OK clearing, merge clearing, and crash recovery
+    rika_dir = init_blackboard(tmp_path / "run")
+    db = Database(rika_dir / "state.sqlite")
+    ro = ReadOnlyDatabase(rika_dir / "state.sqlite")
+    tok = db.acquire_lease("swarm", os.getpid(), get_process_create_time(os.getpid()), ttl_sec=60)
+    try:
+        db.create_swarm_run(
+            run_id="r1",
+            goal_md="g",
+            base_branch="main",
+            base_commit="c0",
+            integration_branch="rika/swarm/r1/integration",
+            integration_worktree=str(tmp_path / "run"),
+            orchestrator_agent="agy",
+            verifier_agent="codex",
+            max_total_workers=2,
+            review_plan=False,
+            lease_token=tok,
+        )
+        t1 = db.upsert_swarm_tasks(
+            "r1",
+            new_tasks=[
+                {
+                    "task_key": "t1",
+                    "title": "T1",
+                    "description": "",
+                    "acceptance_criteria": [],
+                    "allowed_paths": ["*"],
+                    "depends_on": [],
+                    "preferred_agent": None,
+                    "priority": 100,
+                }
+            ],
+            updates=[],
+            lease_token=tok,
+        )[0]
+        tid = int(t1["id"])
+
+        pre_id = db.create_failed_swarm_attempt(
+            task_id=tid,
+            run_id="r1",
+            worker_agent="agy",
+            start_commit="",
+            error_detail="Pre-attempt setup failed sk-secret1234",
+            lease_token=tok,
+        )
+        pre_row = next(a for a in ro.list_swarm_task_attempts("r1", tid) if a["id"] == pre_id)
+        assert pre_row["attempt_no"] == 1
+        assert pre_row["worktree_path"] is None
+        assert pre_row["finished_at"] == pre_row["started_at"]
+        assert pre_row["outcome"] == "ERROR"
+        assert pre_row["tier1_status"] == "SKIPPED"
+        assert pre_row["error_detail"] == "Pre-attempt setup failed [REDACTED]"
+
+        att2 = db.create_swarm_attempt(tid, "r1", 2, "codex", start_commit="c0", lease_token=tok)
+        db.finish_swarm_attempt(
+            att2,
+            lease_token=tok,
+            outcome="ERROR",
+            error_detail="  worker err sk-abc1234  ",
+        )
+        row2 = next(a for a in ro.list_swarm_task_attempts("r1", tid) if a["id"] == att2)
+        assert row2["error_detail"] == "worker err [REDACTED]"
+
+        att3 = db.create_swarm_attempt(tid, "r1", 3, "codex", start_commit="c0", lease_token=tok)
+        db.finish_swarm_attempt(
+            att3,
+            lease_token=tok,
+            outcome="ERROR",
+            error_detail="   ",
+        )
+        row3 = next(a for a in ro.list_swarm_task_attempts("r1", tid) if a["id"] == att3)
+        assert row3["error_detail"] is None
+
+        att4 = db.create_swarm_attempt(tid, "r1", 4, "codex", start_commit="c0", lease_token=tok)
+        db.finish_swarm_attempt(
+            att4,
+            lease_token=tok,
+            outcome="OK",
+            error_detail="should be cleared",
+        )
+        row4 = next(a for a in ro.list_swarm_task_attempts("r1", tid) if a["id"] == att4)
+        assert row4["error_detail"] is None
+
+        att5 = db.create_swarm_attempt(tid, "r1", 5, "codex", start_commit="c0", lease_token=tok)
+        with db._write_tx(lease_token=tok) as conn:
+            conn.execute(
+                "UPDATE swarm_task_attempts SET error_detail = ? WHERE id = ?",
+                ("stale error on running row", att5),
+            )
+        db.update_swarm_task(tid, status="VERIFYING", lease_token=tok)
+        assert db.finalize_swarm_task_merge(
+            run_id="r1",
+            task_id=tid,
+            attempt_id=att5,
+            merged_base_commit="c0",
+            merged_commit="c1",
+            handoff_md="done",
+            tier1_status="PASSED",
+            tier1_summary="ok",
+            verifier_agent="agy",
+            cross_cli_verified=True,
+            tier2_summary="ok",
+            diff_path=None,
+            lease_token=tok,
+        ) is True
+        row5 = next(a for a in ro.list_swarm_task_attempts("r1", tid) if a["id"] == att5)
+        assert row5["outcome"] == "OK"
+        assert row5["error_detail"] is None
+
+        # recover_aborted_swarm_run populates error_detail on RUNNING attempts with secret redaction
+        att6 = db.create_swarm_attempt(tid, "r1", 6, "agy", start_commit="c1", lease_token=tok)
+        assert db.recover_aborted_swarm_run(
+            "r1",
+            status="INTERRUPTED",
+            stop_reason="Aborted sk-xyz999",
+            lease_token=tok,
+        ) is True
+        row6 = next(a for a in ro.list_swarm_task_attempts("r1", tid) if a["id"] == att6)
+        assert row6["outcome"] == "INTERRUPTED"
+        assert row6["error_detail"] == "Aborted [REDACTED]"
+
+        # reconcile_startup_recovery populates error_detail via COALESCE(error_detail, ?)
+        db.create_swarm_run(
+            run_id="r2",
+            goal_md="g2",
+            base_branch="main",
+            base_commit="c0",
+            integration_branch="rika/swarm/r2/integration",
+            integration_worktree=str(tmp_path / "run"),
+            orchestrator_agent="agy",
+            verifier_agent="codex",
+            max_total_workers=1,
+            review_plan=False,
+            lease_token=tok,
+        )
+        t2 = db.upsert_swarm_tasks(
+            "r2",
+            new_tasks=[
+                {
+                    "task_key": "t2",
+                    "title": "T2",
+                    "description": "",
+                    "acceptance_criteria": [],
+                    "allowed_paths": ["*"],
+                    "depends_on": [],
+                    "preferred_agent": None,
+                    "priority": 100,
+                }
+            ],
+            updates=[],
+            lease_token=tok,
+        )[0]
+        t2_id = int(t2["id"])
+        att_rec_blank = db.create_swarm_attempt(
+            t2_id, "r2", 1, "agy", start_commit="c0", lease_token=tok
+        )
+        att_rec_preset = db.create_swarm_attempt(
+            t2_id, "r2", 2, "codex", start_commit="c0", lease_token=tok
+        )
+        with db._write_tx(lease_token=tok) as conn:
+            conn.execute(
+                "UPDATE swarm_task_attempts SET error_detail = ? WHERE id = ?",
+                ("already recorded", att_rec_preset),
+            )
+    finally:
+        db.release_lease(tok)
+
+    db.reconcile_startup_recovery(lambda _pid, _pgid, _ct: True)
+    rec_attempts = ro.list_swarm_task_attempts("r2", t2_id)
+    rec_blank_row = next(a for a in rec_attempts if a["id"] == att_rec_blank)
+    rec_preset_row = next(a for a in rec_attempts if a["id"] == att_rec_preset)
+    assert rec_blank_row["outcome"] == "INTERRUPTED"
+    assert rec_blank_row["error_detail"] == "Interrupted by process exit / crash recovery"
+    assert rec_preset_row["outcome"] == "INTERRUPTED"
+    assert rec_preset_row["error_detail"] == "already recorded"
+
+
+def test_list_dirty_agent_names_expired_last_error_only_and_missing_table(
+    tmp_path: Path,
+) -> None:
+    import contextlib
+    from datetime import datetime, timedelta, timezone
+
+    db_path = tmp_path / "state.sqlite"
+    db = Database(db_path)
+    db.init_schema()
+    db.ensure_default_room()
+    now = datetime(2026, 12, 18, 12, 0, 0, tzinfo=timezone.utc)
+    past = (now - timedelta(minutes=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with db.lease_session("test", os.getpid(), None) as tok:
+        db.set_agent_health("codex", "RATE_LIMITED", cooldown_until=past, lease_token=tok)
+        db.set_agent_health("agy", "READY", last_error="stale err", lease_token=tok)
+        db.set_agent_health("claude", "READY", lease_token=tok)
+
+    ro = ReadOnlyDatabase(db_path)
+    assert ro.list_dirty_agent_names(now_utc=now) == {"codex", "agy"}
+
+    no_health_path = tmp_path / "no_health.sqlite"
+    with contextlib.closing(sqlite3.connect(no_health_path)) as conn:
+        conn.execute("CREATE TABLE rooms (id TEXT PRIMARY KEY)")
+        conn.commit()
+    assert ReadOnlyDatabase(no_health_path).list_dirty_agent_names(now_utc=now) == set()
+
+
+
 
 
 

@@ -260,6 +260,7 @@ _SWARM_SCHEMA_STATEMENTS: tuple[str, ...] = (
         outcome TEXT NOT NULL CHECK (outcome IN (
             'RUNNING','OK','REDO','RATE_LIMITED','TIMEOUT','ERROR','INVALID','UNFINISHED','CONFLICT','INTERRUPTED','SKIPPED'
         )),
+        error_detail TEXT,
         started_at TEXT NOT NULL,
         finished_at TEXT
     )
@@ -440,6 +441,7 @@ _SWARM_TASKS_MIGRATIONS: tuple[tuple[str, str], ...] = (
 )
 _SWARM_TASK_ATTEMPTS_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("tier1_failures_json", "TEXT"),
+    ("error_detail", "TEXT"),
 )
 
 _DOMAIN_MEMORY_KINDS: frozenset[str] = frozenset({"convention", "invariant"})
@@ -549,6 +551,19 @@ def _redact_text(value: str | None) -> str | None:
     return redact_secrets(value)
 
 
+def _normalize_error_detail(value: str | None, *, max_chars: int = 1500) -> str | None:
+    """Strip, redact secrets from, and bound an optional error detail string."""
+    if value is None:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    redacted = _redact_text(stripped)
+    if redacted is None:
+        return None
+    return redacted[:max_chars]
+
+
 def _table_exists(conn: sqlite3.Connection, table_name: str) -> bool:
     row = conn.execute(
         "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
@@ -634,6 +649,7 @@ def _decode_swarm_run_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
 def _decode_swarm_attempt_row(row: sqlite3.Row | dict[str, Any]) -> dict[str, Any]:
     data = _row_to_dict(row) if isinstance(row, sqlite3.Row) else dict(row)
     data.setdefault("tier1_failures_json", None)
+    data.setdefault("error_detail", None)
     return data
 
 
@@ -978,6 +994,43 @@ def _sql_list_swarm_task_attempts(
             (run_id, task_id),
         ).fetchall()
     return [_decode_swarm_attempt_row(row) for row in rows]
+
+
+def _sql_interrupt_running_attempts(
+    conn: sqlite3.Connection,
+    *,
+    run_id: str | None,
+    room_id: str | None,
+    reason: str,
+    now_str: str,
+) -> int:
+    if run_id is None and room_id is None:
+        raise ValueError("Either run_id or room_id must be provided")
+    if not _table_exists(conn, "swarm_task_attempts"):
+        return 0
+    if room_id is not None and not _table_exists(conn, "swarm_runs"):
+        return 0
+    detail = _normalize_error_detail(reason)
+    clauses = ["outcome = 'RUNNING'"]
+    params: list[Any] = [now_str, detail]
+    if run_id is not None:
+        clauses.append("run_id = ?")
+        params.append(run_id)
+    if room_id is not None:
+        clauses.append("run_id IN (SELECT id FROM swarm_runs WHERE room_id = ?)")
+        params.append(room_id)
+    where_sql = " AND ".join(clauses)
+    cur = conn.execute(
+        f"""
+        UPDATE swarm_task_attempts
+        SET outcome = 'INTERRUPTED',
+            finished_at = COALESCE(finished_at, ?),
+            error_detail = COALESCE(error_detail, ?)
+        WHERE {where_sql}
+        """,
+        params,
+    )
+    return int(cur.rowcount)
 
 
 def _sql_list_swarm_controls(
@@ -2739,18 +2792,17 @@ class Database(_ReadQueryMixin):
                     )
                     if st_cur.rowcount > 0:
                         modified = True
-                if _table_exists(conn, "swarm_task_attempts"):
-                    sa_cur = conn.execute(
-                        """
-                        UPDATE swarm_task_attempts
-                        SET outcome = 'INTERRUPTED', finished_at = COALESCE(finished_at, ?)
-                        WHERE run_id IN (SELECT id FROM swarm_runs WHERE room_id = ?)
-                          AND outcome = 'RUNNING'
-                        """,
-                        (now_str, room_id),
+                if (
+                    _sql_interrupt_running_attempts(
+                        conn,
+                        run_id=None,
+                        room_id=room_id,
+                        reason="Interrupted by process exit / crash recovery",
+                        now_str=now_str,
                     )
-                    if sa_cur.rowcount > 0:
-                        modified = True
+                    > 0
+                ):
+                    modified = True
 
             room_row = conn.execute(
                 "SELECT status, current_round FROM rooms WHERE id = ?",
@@ -3195,6 +3247,62 @@ class Database(_ReadQueryMixin):
             assert cur.lastrowid is not None
             return int(cur.lastrowid)
 
+    def create_failed_swarm_attempt(
+        self,
+        *,
+        task_id: int,
+        run_id: str,
+        worker_agent: str,
+        start_commit: str = "",
+        error_detail: str,
+        outcome: str = "ERROR",
+        tier1_status: str = "SKIPPED",
+        worktree_path: str | None = None,
+        tier1_checks_configured: bool = False,
+        attempt_no: int | None = None,
+        lease_token: str,
+        room_id: str = "default",
+    ) -> int:
+        """Atomically record a pre-attempt or immediate failed swarm task attempt."""
+        started_at = _format_utc(_utc_now())
+        normalized_detail = _normalize_error_detail(error_detail)
+        with self._write_tx(lease_token=lease_token, room_id=room_id) as conn:
+            resolved_attempt_no = attempt_no
+            if resolved_attempt_no is None:
+                row = conn.execute(
+                    "SELECT COALESCE(MAX(attempt_no), 0) + 1 FROM swarm_task_attempts WHERE run_id = ? AND task_id = ?",
+                    (run_id, int(task_id)),
+                ).fetchone()
+                assert row is not None
+                resolved_attempt_no = int(row[0])
+            else:
+                resolved_attempt_no = int(resolved_attempt_no)
+            cur = conn.execute(
+                """
+                INSERT INTO swarm_task_attempts (
+                    task_id, run_id, attempt_no, worker_agent, worktree_path,
+                    start_commit, tier1_checks_configured, tier1_status,
+                    outcome, error_detail, started_at, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    int(task_id),
+                    run_id,
+                    resolved_attempt_no,
+                    worker_agent,
+                    worktree_path,
+                    start_commit,
+                    1 if tier1_checks_configured else 0,
+                    tier1_status,
+                    outcome,
+                    normalized_detail,
+                    started_at,
+                    started_at,
+                ),
+            )
+            assert cur.lastrowid is not None
+            return int(cur.lastrowid)
+
     def finish_swarm_attempt(
         self,
         attempt_id: int,
@@ -3210,6 +3318,7 @@ class Database(_ReadQueryMixin):
         tier2_summary: str | None = None,
         verdict_json: str | None = None,
         diff_path: str | None = None,
+        error_detail: str | None = None,
         room_id: str = "default",
     ) -> None:
         """Finalize a swarm task attempt with redacted verification diagnostics."""
@@ -3236,6 +3345,10 @@ class Database(_ReadQueryMixin):
             assignments["verdict_json"] = _redact_text(verdict_json)
         if diff_path is not None:
             assignments["diff_path"] = diff_path
+        if outcome == "OK":
+            assignments["error_detail"] = None
+        elif error_detail is not None:
+            assignments["error_detail"] = _normalize_error_detail(error_detail)
 
         cols = list(assignments.keys())
         set_clause = ", ".join(f"{col} = ?" for col in cols)
@@ -3304,7 +3417,8 @@ class Database(_ReadQueryMixin):
                     tier2_verdict = 'FINISHED',
                     tier2_summary = ?,
                     verdict_json = COALESCE(?, verdict_json),
-                    diff_path = ?
+                    diff_path = ?,
+                    error_detail = NULL
                 WHERE id = ? AND task_id = ? AND run_id = ?
                 """,
                 (
@@ -3661,15 +3775,13 @@ class Database(_ReadQueryMixin):
                     """,
                     (now_str, run_id),
                 )
-            if _table_exists(conn, "swarm_task_attempts"):
-                conn.execute(
-                    """
-                    UPDATE swarm_task_attempts
-                    SET outcome = 'INTERRUPTED', finished_at = COALESCE(finished_at, ?)
-                    WHERE run_id = ? AND outcome = 'RUNNING'
-                    """,
-                    (now_str, run_id),
-                )
+            _sql_interrupt_running_attempts(
+                conn,
+                run_id=run_id,
+                room_id=room_id,
+                reason=stop_reason,
+                now_str=now_str,
+            )
             conn.execute(
                 """
                 UPDATE swarm_runs
