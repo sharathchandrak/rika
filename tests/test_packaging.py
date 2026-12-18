@@ -169,3 +169,16 @@ def test_wave7_swarm_docs_and_modules_present() -> None:
 
     for mod_name in ("worktrees.py", "swarm_schemas.py", "swarm.py"):
         assert (REPO_ROOT / "src" / "rika" / mod_name).is_file()
+
+
+def test_wave9_docs_and_version() -> None:
+    import rika
+
+    assert rika.__version__ == "0.7.0"
+    readme_text = (REPO_ROOT / "README.md").read_text(encoding="utf-8")
+    skill_text = (REPO_ROOT / "src" / "rika" / "skills" / "rika" / "SKILL.md").read_text(
+        encoding="utf-8"
+    )
+    assert "rika swarm config" in readme_text and "--reset-health" in readme_text
+    assert "rika swarm config" in skill_text and "--reset-health" in skill_text
+

@@ -40,7 +40,7 @@ Before running `rika lock`, `rika bakeoff`, or `rika swarm promote`: **STOP**, s
 
 | Stage / Need | Command | Behavior & Recovery |
 |---|---|---|
-| Initialize & check CLIs | `rika init`, `rika doctor [--smoke] [--smoke-timeout SEC]` | Creates `.rika/`; probes `git` + agent CLIs (default smoke timeout `room.smoke_timeout_sec = 90`). |
+| Initialize & check CLIs | `rika init`, `rika doctor [--smoke] [--smoke-timeout SEC] [--reset-health]` | Creates `.rika/`; probes `git` + agent CLIs (default smoke timeout `room.smoke_timeout_sec = 90`); `--reset-health` resets passing `ERROR`/stale rows to `READY` while preserving active `429` cooldowns. |
 | Inspect domain & cooldowns | `rika status [--clear-cooldown <agent\|all>]` | Read-only check of phase, quorum, `model`/`effort`, active Swarm summary, `RATE_LIMITED` + `cooldown_until`, worktrees. |
 | Round 1 Blind Council | `rika council ["<task>"] [--allow-partial]` | Runs read-only parallel proposals; emits `r1_delta.md`. |
 | Round 2+ Blind Critique | `rika critique [--fresh] [--allow-partial]` | Feeds unseen peer deltas only (`--fresh` forces cold re-read). |
@@ -48,12 +48,12 @@ Before running `rika lock`, `rika bakeoff`, or `rika swarm promote`: **STOP**, s
 | Lock canonical decision | `rika lock --title "..." --body "..." [--supersedes D-N]` | **Human sign-off required first.** Writes canonical SQLite + regenerates `DECISIONS.md`. |
 | Parallel build bake-off | `rika bakeoff ["<spec>"] [--allow-dirty]` | **Human sign-off required first.** Runs out-of-tree worktrees + `bootstrap_cmd`/`lint_cmd`/`test_cmd`. |
 | Clean bake-off worktrees | `rika clean [--all]` | Removes bake-off worktrees/`rika/*` branches + `>24h` logs (`--all` prunes all logs; preserves `rika/swarm/*`). |
-| Start autonomous swarm | `rika swarm start ["<goal>"] [--from-brief] [--orchestrator NAME] [--verifier NAME] [--max-workers N] [--review-plan] [--allow-dirty]` | Decomposes goal into a bounded Task DAG on `rika/swarm/<run_id>/integration`, runs parallel workers + Two-Tier verification (`--review-plan` pauses after Cycle 0 planning). |
+| Configure & start swarm | `rika swarm config [--orchestrator NAME] [--verifier NAME] [--max-workers N] [--max-concurrent-per-cli N] [--test-parallel\|--no-test-parallel] [--json]`, `rika swarm start ["<goal>"] [--from-brief] [--orchestrator NAME] [--verifier NAME] [--max-workers N] [--review-plan] [--allow-dirty]` | Reads/updates `[swarm]` concurrency (`1..6` workers, `1..4` per-CLI) + `[bakeoff].test_parallel`, or decomposes goal into a bounded Task DAG on `rika/swarm/<run_id>/integration` (`--review-plan` pauses after Cycle 0 planning). |
 | Inspect / control swarm | `rika swarm status [--json]`, `rika swarm pause [--immediate]`, `rika swarm resume`, `rika swarm cancel` | Read-only status/board inspection or graceful/immediate pause, resume, and cancel controls. |
 | Inject / override swarm task | `rika swarm inject --title "..." [--allowed-paths ...] [--depends-on ...] [--acceptance ...] [--preferred-agent ...] [--priority 100]`, `rika swarm override <id> --to <QUEUED\|INVALID\|CANCELLED\|UNFINISHED\|FINISHED> [--reason "..."] [--approve-external]` | Adds a new DAG task or manually overrides a non-active, non-`FINISHED` task status. |
 | Promote / clean swarm | `rika swarm promote [--branch NAME] [--merge] [--allow-partial]`, `rika swarm clean` | **Human sign-off required before `promote`.** Validates Tier 1 checks and merges `rika/swarm/<run_id>/integration` into target branch; `clean` removes swarm worktrees, `rika/swarm/*` branches, and `swarm_*` logs. |
 | Inspect / clear domain memory | `rika memory list [--kind convention\|invariant] [--json]`, `rika memory clear [memory_id]` | Lists or clears verification-gated empirical domain memories in SQLite and syncs `.rika/MEMORY.md` (`decisions` via `rika lock` remains canonical). |
-| Web UI / MCP / Skill | `rika ui`, `rika mcp [--print-config]`, `rika skill` | Localhost SSE Rika Domain 6-tab Option C Hybrid Split Cockpit with Chibi Mecha Workshop Bots (phase/swarm controls + `model`/`effort` overrides), stdio MCP server, or skill installer. |
+| Web UI / MCP / Skill | `rika ui`, `rika mcp [--print-config]`, `rika skill` | Localhost SSE Rika Domain 6-tab Option C Hybrid Split Cockpit with role-locked Chibi Mecha Workshop Bots, Fixed Slot Bay, Swarm config controls, zero-token `Check Health` / `Re-probe`, and `model`/`effort` overrides; stdio MCP server; or skill installer. |
 
 ## Rationalization Table
 
