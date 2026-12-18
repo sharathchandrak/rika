@@ -6947,11 +6947,31 @@ function collectByTag(root, tag) {
   dedupRetryCheck.tasks.push({ id: 8, task_key: "t-dedup-retry", title: "Retried Same Feedback", status: "REDO", allowed_paths: ["h.py"], last_feedback: "Repeated exact error" });
   dedupRetryCheck.attempts.push({ id: 22, task_id: 8, attempt_no: 1, worker_agent: "agy", verifier_agent: null, outcome: "ERROR", error_detail: "Repeated exact error" });
   dedupRetryCheck.attempts.push({ id: 23, task_id: 8, attempt_no: 2, worker_agent: "codex", verifier_agent: null, outcome: "RUNNING", error_detail: null });
+  // (a) Single ERROR attempt with error_detail: null reveals .swarm-attempt-trail with badge-err pill
+  dedupRetryCheck.tasks.push({ id: 9, task_key: "t-err-null", title: "Single ERROR Null Detail", status: "REDO", allowed_paths: ["i.py"], last_feedback: "" });
+  dedupRetryCheck.attempts.push({ id: 24, task_id: 9, attempt_no: 1, worker_agent: "agy", verifier_agent: null, outcome: "ERROR", error_detail: null });
+  // (b) Two OK/RUNNING-only attempts (even with stale non-empty error_detail) keep .swarm-attempt-trail hidden
+  dedupRetryCheck.tasks.push({ id: 10, task_key: "t-ok-running-stale", title: "Two OK Running Stale Error", status: "RUNNING", allowed_paths: ["j.py"], last_feedback: "" });
+  dedupRetryCheck.attempts.push({ id: 25, task_id: 10, attempt_no: 1, worker_agent: "agy", verifier_agent: "codex", outcome: "OK", error_detail: "Stale error on OK attempt" });
+  dedupRetryCheck.attempts.push({ id: 26, task_id: 10, attempt_no: 2, worker_agent: "codex", verifier_agent: null, outcome: "RUNNING", error_detail: "Stale error on RUNNING attempt" });
   latestEventSource.emit("swarm", { data: JSON.stringify(dedupRetryCheck) });
   const dedupRetryRow = collectByClass(elements["swarm-tasks-list"], "swarm-task-card").find((r) => r.dataset.taskId === "8");
   const dedupRetryErrs = collectByClass(findFirstByClass(dedupRetryRow, "swarm-attempt-trail"), "swarm-attempt-error");
   assert.strictEqual(dedupRetryErrs.length, 1, "Dedup must apply only when taskAttempts.length === 1");
   assert.strictEqual(dedupRetryErrs[0].textContent, "#1 (agy): Repeated exact error");
+
+  const errNullRow = collectByClass(elements["swarm-tasks-list"], "swarm-task-card").find((r) => r.dataset.taskId === "9");
+  const errNullTrail = findFirstByClass(errNullRow, "swarm-attempt-trail");
+  assert.ok(errNullTrail && !errNullTrail.classList.contains("hidden"), "Single ERROR with null error_detail must reveal .swarm-attempt-trail");
+  const errNullPills = collectByClass(findFirstByClass(errNullTrail, "swarm-attempt-pills"), "badge");
+  assert.strictEqual(errNullPills.length, 1);
+  assert.strictEqual(errNullPills[0].classList.contains("badge-err"), true);
+  assert.strictEqual(errNullPills[0].textContent, "#1 agy ERROR");
+  assert.strictEqual(collectByClass(errNullTrail, "swarm-attempt-error").length, 0);
+
+  const okRunStaleRow = collectByClass(elements["swarm-tasks-list"], "swarm-task-card").find((r) => r.dataset.taskId === "10");
+  const okRunStaleTrail = findFirstByClass(okRunStaleRow, "swarm-attempt-trail");
+  assert.ok(okRunStaleTrail && okRunStaleTrail.classList.contains("hidden"), "Strictly OK/RUNNING attempts must keep .swarm-attempt-trail hidden even with stale error_detail");
 
   // 5) Terminal FAILED & INTERRUPTED backup-orchestrator failover + primary tie-breaks
   const failoverFailed = {

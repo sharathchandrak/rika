@@ -5517,20 +5517,25 @@
       }
       return Number(a.id || 0) - Number(b.id || 0);
     });
+    let hasNonOk = false;
     const errorEntries = [];
     for (let i = 0; i < taskAttempts.length; i += 1) {
       const att = taskAttempts[i];
-      const fullNorm = normalizeAttemptError(att.error_detail);
-      if (fullNorm) {
-        errorEntries.push({
-          attemptNo: String(att.attempt_no || i + 1),
-          workerAgent: String(att.worker_agent || "-"),
-          rawDetail: att.error_detail,
-          fullNorm: fullNorm,
-        });
+      const attOutcome = String(att.outcome || "RUNNING").toUpperCase();
+      if (attOutcome !== "OK" && attOutcome !== "RUNNING") {
+        hasNonOk = true;
+        const fullNorm = normalizeAttemptError(att.error_detail);
+        if (fullNorm) {
+          errorEntries.push({
+            attemptNo: String(att.attempt_no || i + 1),
+            workerAgent: String(att.worker_agent || "-"),
+            rawDetail: att.error_detail,
+            fullNorm: fullNorm,
+          });
+        }
       }
     }
-    if (taskAttempts.length > 1 || errorEntries.length > 0) {
+    if (hasNonOk) {
       const pillsRow = document.createElement("div");
       pillsRow.className = "swarm-attempt-pills";
       for (let i = 0; i < taskAttempts.length; i += 1) {

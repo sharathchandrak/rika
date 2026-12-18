@@ -727,7 +727,11 @@ def _echo_swarm_status(state: dict[str, Any]) -> None:
         tid = att.get("task_id")
         if tid is None:
             continue
-        by_task.setdefault(int(tid), []).append(att)
+        try:
+            tid_int = int(tid)
+        except (TypeError, ValueError):
+            continue
+        by_task.setdefault(tid_int, []).append(att)
 
     typer.echo("Tasks:")
     for task in tasks:
@@ -746,7 +750,8 @@ def _echo_swarm_status(state: dict[str, Any]) -> None:
             max_errors=3,
         )
         if has_non_ok:
-            typer.echo(f"    attempts: {trail_str}")
+            if trail_str:
+                typer.echo(f"    attempts: {trail_str}")
             for att_no, worker_name, outcome, err_line in error_lines:
                 typer.echo(
                     f"    error #{att_no} ({worker_name}, {outcome}): {err_line}"
