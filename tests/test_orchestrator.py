@@ -1300,7 +1300,7 @@ def test_deadline_kill_attribution_and_mid_round_disabled_agent_completion(
     _update_room_config(
         repo,
         {
-            "round_timeout_sec = 300": "round_timeout_sec = 1",
+            "round_timeout_sec = 300": "round_timeout_sec = 3",
             "straggler_grace_sec = 45": "straggler_grace_sec = 30",
         },
     )
@@ -1341,7 +1341,7 @@ print(json.dumps({{"type": "result", "is_error": False, "result": {claude_reply!
         {"agy": fake_agy, "codex": fake_codex, "claude": fake_claude},
     )
 
-    # round_timeout_sec (1s) < straggler_grace_sec (30s) -> claude must be deadline_killed
+    # round_timeout_sec (3s) < straggler_grace_sec (30s) -> claude must be deadline_killed
     r1 = run_council(repo, task="Deadline attribution")
     assert r1.status == "PARTIAL_OK"
     db = Database(repo / ".rika" / "state.sqlite")
@@ -1360,7 +1360,7 @@ print(json.dumps({{"type": "result", "is_error": False, "result": {claude_reply!
         '[agents.codex]\nadapter = "codex"\nenabled = false',
     )
     cfg_path.write_text(cfg_text, encoding="utf-8", newline="\n")
-    _update_room_config(repo, {"round_timeout_sec = 1": "round_timeout_sec = 30"})
+    _update_room_config(repo, {"round_timeout_sec = 3": "round_timeout_sec = 30"})
     claude_mode.write_text("OK", encoding="utf-8")
 
     r1_retry = run_retry(repo)

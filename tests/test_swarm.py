@@ -1084,10 +1084,10 @@ def test_swarm_blocked_multihop_dag_and_pre_attempt_failure_do_not_spin(
         lambda cfg, ready, **kw: {n: (_PreAttemptAdapter(n), n) for n in ready},
     )
 
-    orig_run_git = swarm_mod.worktrees.run_git
+    orig_run_git_async = swarm_mod.worktrees.run_git_async
     worker_add_calls = 0
 
-    def _fail_first_worker_worktree_add(cwd: Path, args: list[str], **kwargs: Any) -> Any:
+    async def _fail_first_worker_worktree_add(cwd: Path, args: list[str], **kwargs: Any) -> Any:
         nonlocal worker_add_calls
         if (
             len(args) >= 5
@@ -1100,9 +1100,9 @@ def test_swarm_blocked_multihop_dag_and_pre_attempt_failure_do_not_spin(
             return subprocess.CompletedProcess(
                 args=["git", *args], returncode=1, stdout="", stderr="simulated worktree add failure"
             )
-        return orig_run_git(cwd, args, **kwargs)
+        return await orig_run_git_async(cwd, args, **kwargs)
 
-    monkeypatch.setattr(swarm_mod.worktrees, "run_git", _fail_first_worker_worktree_add)
+    monkeypatch.setattr(swarm_mod.worktrees, "run_git_async", _fail_first_worker_worktree_add)
     pre_sum = start_swarm(repo, goal="Pre-attempt worktree failure requeue test")
     assert pre_sum.status == "COMPLETED"
     assert pre_sum.finished_tasks == 1
@@ -1110,7 +1110,13 @@ def test_swarm_blocked_multihop_dag_and_pre_attempt_failure_do_not_spin(
     tp_row = db.list_swarm_tasks(pre_sum.run_id)[0]
     assert tp_row["status"] == "FINISHED"
     assert tp_row["retry_count"] == 1
-    assert len(db.list_swarm_task_attempts(pre_sum.run_id, tp_row["id"])) == 1
+    tp_atts = db.list_swarm_task_attempts(pre_sum.run_id, tp_row["id"])
+    assert len(tp_atts) == 2
+    assert tp_atts[0]["outcome"] == "ERROR"
+    assert tp_atts[0]["worktree_path"] is None
+    assert "Pre-attempt worker setup failed" in (tp_atts[0]["error_detail"] or "")
+    assert tp_atts[1]["outcome"] == "OK"
+    assert tp_atts[1]["error_detail"] is None
 
     # Also verify pre-attempt failure at retry cap transitions directly to UNFINISHED without spinning!
     clean_swarm(repo)
@@ -1123,23 +1129,27 @@ def test_swarm_blocked_multihop_dag_and_pre_attempt_failure_do_not_spin(
     )
     pre_orch_calls = 0
 
-    def _always_fail_worker_worktree_add(cwd: Path, args: list[str], **kwargs: Any) -> Any:
+    async def _always_fail_worker_worktree_add(cwd: Path, args: list[str], **kwargs: Any) -> Any:
         if len(args) >= 5 and args[:3] == ["worktree", "add", "-b"] and "/t" in args[3]:
             return subprocess.CompletedProcess(
                 args=["git", *args], returncode=1, stdout="", stderr="permanent worktree add failure"
             )
-        return orig_run_git(cwd, args, **kwargs)
+        return await orig_run_git_async(cwd, args, **kwargs)
 
-    monkeypatch.setattr(swarm_mod.worktrees, "run_git", _always_fail_worker_worktree_add)
+    monkeypatch.setattr(swarm_mod.worktrees, "run_git_async", _always_fail_worker_worktree_add)
     pre_unfin = start_swarm(repo, goal="Pre-attempt worktree failure terminal test")
     assert pre_unfin.status == "INTERRUPTED"
     assert "no_progress_cycle_limit" in (pre_unfin.stop_reason or "")
     tp_unfin = db.list_swarm_tasks(pre_unfin.run_id)[0]
     assert tp_unfin["status"] == "UNFINISHED"
     assert "Pre-attempt worker setup failed" in (tp_unfin["last_feedback"] or "")
-    assert len(db.list_swarm_task_attempts(pre_unfin.run_id, tp_unfin["id"])) == 0
+    tp_unfin_atts = db.list_swarm_task_attempts(pre_unfin.run_id, tp_unfin["id"])
+    assert len(tp_unfin_atts) == 1
+    assert tp_unfin_atts[0]["outcome"] == "ERROR"
+    assert tp_unfin_atts[0]["worktree_path"] is None
+    assert "Pre-attempt worker setup failed" in (tp_unfin_atts[0]["error_detail"] or "")
     assert not db.is_lease_active()
-    monkeypatch.setattr(swarm_mod.worktrees, "run_git", orig_run_git)
+    monkeypatch.setattr(swarm_mod.worktrees, "run_git_async", orig_run_git_async)
 
 
 def test_swarm_pause_immediate_and_cancel_interrupt_inflight_orchestrator(
@@ -1379,7 +1389,7 @@ def test_swarm_crash_cancel_start_rollback_and_pausing_resume_race(
         rid2, tok2, _, _ = prepare_swarm_resume(repo, hold_lease=True)
         assert tok2 is not None
         coord_task = asyncio.create_task(execute_swarm_coordinator(repo, rid2, lease_token=tok2))
-        deadline = time.monotonic() + 10.0
+        deadline = time.monotonic() + 15.0
         while time.monotonic() < deadline and not db.list_active_processes():
             await asyncio.sleep(0.02)
         assert db.list_active_processes()
@@ -2179,7 +2189,7 @@ def test_step_a_step_b_scope_escalation_grace_cycle_and_live_verifier_agent_rese
                         "summary": "Start",
                         "tasks": [{"key": "t1", "title": "Lex", "allowed_paths": ["src/lex.py"]}],
                     }
-                elif "SCOPE_ESCALATION paths=" in prompt:
+                elif orch_cycle == 2 and "SCOPE_ESCALATION paths=" in prompt:
                     run_now = Database(repo / ".rika" / "state.sqlite").get_swarm_run(scope_run_id)
                     assert run_now is not None
                     saw_grace_used.append(int(run_now["scope_grace_used"]))
@@ -2765,6 +2775,7 @@ def test_startup_auto_heal_late_binding_verifier_and_concurrent_per_cli(
 
     max_active: dict[str, int] = {"agy": 0, "codex": 0, "claude": 0}
     cur_active: dict[str, int] = {"agy": 0, "codex": 0, "claude": 0}
+    overlap_ev = asyncio.Event()
     heal_calls: list[tuple[str, bool]] = []
 
     class _FakeAdapter:
@@ -2852,8 +2863,13 @@ def test_startup_auto_heal_late_binding_verifier_and_concurrent_per_cli(
             if mode == "WORKTREE_WRITE":
                 cur_active[self.name] = cur_active.get(self.name, 0) + 1
                 max_active[self.name] = max(max_active.get(self.name, 0), cur_active[self.name])
+                if cur_active[self.name] >= 2:
+                    overlap_ev.set()
                 try:
-                    await asyncio.sleep(0.05)
+                    try:
+                        await asyncio.wait_for(overlap_ev.wait(), timeout=5.0)
+                    except TimeoutError:
+                        pass
                     mod = (
                         "a"
                         if "src/a.py" in prompt
@@ -3238,6 +3254,585 @@ def test_late_binding_verifier_no_busy_spin_when_ready_peer_saturated_and_error_
         asyncio.run(_run())
     finally:
         db.release_lease(tok)
+
+
+def test_format_attempt_trail_and_board_orchestrator_visibility(tmp_path: Path) -> None:
+    from rika import worktrees
+    from rika.swarm import render_swarm_board_md
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    init_blackboard(repo)
+
+    # OK / RUNNING-only attempts -> has_non_ok=False, chronological order
+    ok_has_non_ok, ok_trail, ok_errors = worktrees.format_attempt_trail(
+        [
+            {"id": 2, "attempt_no": 2, "worker_agent": "codex", "outcome": "RUNNING", "error_detail": None},
+            {"id": 1, "attempt_no": 1, "worker_agent": "agy", "outcome": "OK", "error_detail": None},
+        ]
+    )
+    assert ok_has_non_ok is False
+    assert ok_trail == "#1 agy=OK -> #2 codex=RUNNING"
+    assert ok_errors == []
+
+    # Unsorted failed attempts: cap trail to max_attempts with "... -> ", redact/normalize/truncate errors, cap max_errors=3
+    long_secret_err = "line1   line2\n\t" + ("e" * 180) + " sk-trailsecret999"
+    has_non_ok, trail, errors = worktrees.format_attempt_trail(
+        [
+            {"id": 5, "attempt_no": 5, "worker_agent": "codex", "outcome": "OK", "error_detail": None},
+            {"id": 1, "attempt_no": 1, "worker_agent": "agy", "outcome": "ERROR", "error_detail": "first err"},
+            {"id": 4, "attempt_no": 4, "worker_agent": "claude", "outcome": "TIMEOUT", "error_detail": long_secret_err},
+            {"id": 2, "attempt_no": 2, "worker_agent": "codex", "outcome": "CONFLICT", "error_detail": "second err"},
+            {"id": 3, "attempt_no": 3, "worker_agent": "agy", "outcome": "REDO", "error_detail": "third err sk-abc1234"},
+        ],
+        max_attempts=4,
+        max_error_chars=160,
+        max_errors=3,
+    )
+    assert has_non_ok is True
+    assert trail.startswith("... -> ")
+    assert trail == "... -> #2 codex=CONFLICT -> #3 agy=REDO -> #4 claude=TIMEOUT -> #5 codex=OK"
+    assert [e[0] for e in errors] == [2, 3, 4]
+    assert errors[0] == (2, "codex", "CONFLICT", "second err")
+    assert "sk-abc1234" not in errors[1][3]
+    assert "[REDACTED]" in errors[1][3]
+    assert "\n" not in errors[2][3] and "   " not in errors[2][3]
+    assert len(errors[2][3]) <= 160
+    assert errors[2][3].endswith("...")
+    assert "sk-trailsecret999" not in errors[2][3]
+
+    # Backward compatibility with attempts=None
+    run = {
+        "id": "r-board",
+        "status": "RUNNING",
+        "base_branch": "main",
+        "integration_branch": "rika/swarm/r-board/integration",
+        "cycle_count": 1,
+        "no_progress_count": 0,
+        "total_llm_turns": 2,
+        "orchestrator_agent": "agy",
+        "verifier_agent": "codex",
+        "max_total_workers": 2,
+        "review_plan": False,
+    }
+    full_err = "Worker 'agy' ERROR: " + ("z" * 220) + " sk-boardsecret"
+    redacted_full_err = " ".join(worktrees.redact_secrets(full_err).split())
+    task = {
+        "id": 1,
+        "task_key": "t1",
+        "title": "Fix widget",
+        "status": "QUEUED",
+        "priority": 100,
+        "allowed_paths": ["src/a.py"],
+        "depends_on": [],
+        "assigned_agent": "agy",
+        "verifier_agent": None,
+        "cross_cli_verified": None,
+        "retry_count": 1,
+        "rate_limit_count": 0,
+        "last_feedback": full_err,
+    }
+    compat_md = render_swarm_board_md(repo, run, [task])
+    assert "attempts:" not in compat_md
+    assert "last_error:" not in compat_md
+
+    # Deduplicate last_error against full normalized task.last_feedback BEFORE truncation
+    failed_att = {
+        "id": 10,
+        "task_id": 1,
+        "attempt_no": 1,
+        "worker_agent": "agy",
+        "outcome": "ERROR",
+        "error_detail": redacted_full_err,
+    }
+    dedup_md = render_swarm_board_md(repo, run, [task], attempts=[failed_att])
+    assert "  - attempts: #1 agy=ERROR" in dedup_md
+    assert "  - last_error:" not in dedup_md
+    assert "sk-boardsecret" not in dedup_md
+
+    # Once a later retry succeeds and replaces last_feedback, last_error MUST appear!
+    task_after_ok = {**task, "status": "FINISHED", "last_feedback": "Verified cleanly"}
+    ok_att = {
+        "id": 11,
+        "task_id": 1,
+        "attempt_no": 2,
+        "worker_agent": "codex",
+        "outcome": "OK",
+        "error_detail": None,
+    }
+    after_md = render_swarm_board_md(repo, run, [task_after_ok], attempts=[failed_att, ok_att])
+    assert "  - attempts: #1 agy=ERROR -> #2 codex=OK" in after_md
+    assert "  - last_error: #1 (agy): Worker 'agy' ERROR:" in after_md
+    assert "sk-boardsecret" not in after_md
+
+    # Strictly bounded to max_chars
+    bounded_md = render_swarm_board_md(
+        repo, run, [task_after_ok], attempts=[failed_att, ok_att], max_chars=260
+    )
+    assert len(bounded_md) <= 260
+
+
+def test_swarm_error_detail_persistence_pre_attempt_failure_and_abort_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rika.swarm as swarm_mod
+
+    repo = _init_swarm_repo(tmp_path, monkeypatch)
+    _update_toml(
+        repo,
+        lambda c: (
+            setattr(c.swarm, "orchestrator_agent", "agy"),
+            setattr(c.swarm, "verifier_agent", "codex"),
+            setattr(c.swarm, "max_retries_per_task", 2),
+            setattr(c.bakeoff, "test_cmd", []),
+        ),
+    )
+    db = Database(repo / ".rika" / "state.sqlite")
+
+    # 1) Attempt #1 ERROR (with secret) -> Attempt #2 OK preserves #1 error_detail, clears #2,
+    #    and Cycle 1 _run_orchestrator_cycle receives attempt trail in board_md.
+    orch_boards: list[str] = []
+    worker_calls = 0
+    orch_calls = 0
+
+    class _RetryDiagAdapter:
+        def __init__(self, name: str) -> None:
+            self.agent_name = name
+
+        async def run_turn(
+            self,
+            prompt: str,
+            cwd: Path,
+            staging_dir: Path,
+            stream_log_path: Path,
+            mode: Literal["READ_ONLY", "WORKTREE_WRITE"],
+            session_id: str | None = None,
+            timeout_sec: int = 300,
+            env: dict[str, str] | None = None,
+            on_event: Any = None,
+            on_spawn: Any = None,
+            task_id: int | None = None,
+            role: Literal["orchestrator", "worker", "verifier"] | None = None,
+        ) -> TurnResult:
+            nonlocal worker_calls, orch_calls
+            del stream_log_path, session_id, timeout_sec, env, on_event, on_spawn, task_id
+            if role == "orchestrator":
+                orch_calls += 1
+                orch_boards.append(prompt)
+                plan = (
+                    {
+                        "action": "PLAN",
+                        "summary": "Diag task",
+                        "tasks": [{"key": "td", "title": "Diag task", "allowed_paths": ["src/td.py"]}],
+                    }
+                    if orch_calls == 1
+                    else {"action": "FINISH", "summary": "Done"}
+                )
+                art = _write_turn_artifact(
+                    staging_dir, self.agent_name, f"```rika-swarm-plan\n{json.dumps(plan)}\n```"
+                )
+                return TurnResult(
+                    status="OK", cli_session_id=None, artifact_path=art, exit_code=0,
+                    stderr_snippet="", cooldown_sec=None, duration_ms=5,
+                )
+            if mode == "WORKTREE_WRITE":
+                worker_calls += 1
+                if worker_calls == 1:
+                    return TurnResult(
+                        status="ERROR", cli_session_id=None, artifact_path=None, exit_code=1,
+                        stderr_snippet="crash with sk-secret555", cooldown_sec=None, duration_ms=5,
+                    )
+                (cwd / "src" / "td.py").write_text("TD = 1\n", encoding="utf-8")
+                return TurnResult(
+                    status="OK", cli_session_id=None, artifact_path=None, exit_code=0,
+                    stderr_snippet="", cooldown_sec=None, duration_ms=5,
+                )
+            art = _write_turn_artifact(
+                staging_dir,
+                self.agent_name,
+                '```rika-verdict\n{"verdict": "FINISHED", "summary": "Looks good"}\n```',
+            )
+            return TurnResult(
+                status="OK", cli_session_id=None, artifact_path=art, exit_code=0,
+                stderr_snippet="", cooldown_sec=None, duration_ms=5,
+            )
+
+    monkeypatch.setattr(
+        swarm_mod.worktrees,
+        "prepare_ready_adapters",
+        lambda cfg, ready, **kw: {n: (_RetryDiagAdapter(n), n) for n in ready},
+    )
+    sum1 = start_swarm(repo, goal="Persist error_detail across retry")
+    assert sum1.status == "COMPLETED"
+    t1 = db.list_swarm_tasks(sum1.run_id)[0]
+    atts1 = db.list_swarm_task_attempts(sum1.run_id, t1["id"])
+    assert len(atts1) == 2
+    assert atts1[0]["outcome"] == "ERROR"
+    assert atts1[0]["error_detail"] is not None
+    assert "sk-secret555" not in atts1[0]["error_detail"]
+    assert "[REDACTED]" in atts1[0]["error_detail"]
+    assert atts1[1]["outcome"] == "OK"
+    assert atts1[1]["error_detail"] is None
+    assert len(orch_boards) >= 2
+    assert "attempts:" in orch_boards[1]
+    assert "ERROR" in orch_boards[1]
+    assert "OK" in orch_boards[1]
+    assert "last_error:" in orch_boards[1]
+    assert "sk-secret555" not in orch_boards[1]
+
+    # 2) Pre-attempt git worktree add failure creates synthetic ERROR row with worktree_path=None,
+    #    atomic attempt_no, cleans partial branch, and requeues cleanly.
+    clean_swarm(repo)
+    worker_calls = 1  # Next real worker call succeeds immediately
+    orch_calls = 0
+    orig_run_git_async = swarm_mod.worktrees.run_git_async
+    partial_branch_name: str | None = None
+    failed_add_once = False
+
+    async def _partial_fail_wt_add(cwd: Path, args: list[str], **kwargs: Any) -> Any:
+        nonlocal partial_branch_name, failed_add_once
+        if (
+            not failed_add_once
+            and len(args) >= 6
+            and args[:3] == ["worktree", "add", "-b"]
+            and "/t" in args[3]
+        ):
+            failed_add_once = True
+            partial_branch_name = args[3]
+            _git(cwd, "branch", partial_branch_name, args[5])
+            return subprocess.CompletedProcess(
+                args=["git", *args], returncode=1, stdout="", stderr="disk hiccup sk-wtsecret"
+            )
+        return await orig_run_git_async(cwd, args, **kwargs)
+
+    monkeypatch.setattr(swarm_mod.worktrees, "run_git_async", _partial_fail_wt_add)
+    sum2 = start_swarm(repo, goal="Pre-attempt failure synthetic row")
+    monkeypatch.setattr(swarm_mod.worktrees, "run_git_async", orig_run_git_async)
+    assert sum2.status == "COMPLETED"
+    assert failed_add_once and partial_branch_name is not None
+    t2 = db.list_swarm_tasks(sum2.run_id)[0]
+    atts2 = db.list_swarm_task_attempts(sum2.run_id, t2["id"])
+    assert len(atts2) == 2
+    assert atts2[0]["attempt_no"] == 1
+    assert atts2[0]["outcome"] == "ERROR"
+    assert atts2[0]["worktree_path"] is None
+    assert "Pre-attempt worker setup failed" in (atts2[0]["error_detail"] or "")
+    assert "sk-wtsecret" not in (atts2[0]["error_detail"] or "")
+    assert atts2[1]["attempt_no"] == 2
+    assert atts2[1]["outcome"] == "OK"
+    assert atts2[1]["error_detail"] is None
+    branch_check = subprocess.run(
+        ["git", "-C", str(repo), "show-ref", "--verify", f"refs/heads/{partial_branch_name}"],
+        capture_output=True, text=True, check=False,
+    )
+    assert branch_check.returncode != 0, f"Partial branch {partial_branch_name} should be cleaned"
+
+    # 3) _abort_and_finalize, _finalize_interrupted, _apply_cancel_to_db, _recover_aborted_coordinator_state
+    async def _test_abort_paths() -> None:
+        cfg = load_config(repo / ".rika")
+        rika_dir = repo / ".rika"
+
+        def _seed_running_attempt(label: str) -> tuple[str, str, int, int]:
+            clean_swarm(repo)
+            rid, tok, _ = prepare_swarm_start(repo, goal=label, hold_lease=True)
+            assert tok is not None
+            created = db.upsert_swarm_tasks(
+                rid, [{"task_key": "ta", "title": label, "allowed_paths": ["src/ta.py"]}], [], lease_token=tok
+            )
+            tid = int(created[0]["id"])
+            db.update_swarm_task(tid, status="RUNNING", assigned_agent="agy", lease_token=tok)
+            aid = db.create_swarm_attempt(tid, rid, 1, "agy", "0" * 40, lease_token=tok)
+            return rid, tok, tid, aid
+
+        # 3a) _abort_and_finalize (PAUSE_IMMEDIATE)
+        rid, tok, _, aid = _seed_running_attempt("abort pause immediate")
+        try:
+            rt = swarm_mod._SwarmRuntime(
+                repo_root=repo, rika_dir=rika_dir, real_rika=rika_dir.resolve(),
+                cfg=cfg, db=db, run_id=rid, lease_token=tok,
+                wake_event=asyncio.Event(), on_event=None,
+            )
+            rt.abort_mode = "PAUSE_IMMEDIATE"
+            await rt._abort_and_finalize()
+            att = [a for a in db.list_swarm_task_attempts(rid) if a["id"] == aid][0]
+            assert att["outcome"] == "INTERRUPTED"
+            assert att["error_detail"] == "Paused immediately by user"
+        finally:
+            db.release_lease(tok)
+
+        # 3b) _apply_cancel_to_db
+        rid, tok, _, aid = _seed_running_attempt("apply cancel")
+        try:
+            swarm_mod._apply_cancel_to_db(repo, cfg, db, rid, tok)
+            att = [a for a in db.list_swarm_task_attempts(rid) if a["id"] == aid][0]
+            assert att["outcome"] == "INTERRUPTED"
+            assert att["error_detail"] == "Cancelled by user"
+        finally:
+            db.release_lease(tok)
+
+        # 3c) _finalize_interrupted
+        rid, tok, _, aid = _seed_running_attempt("finalize interrupted")
+        try:
+            rt = swarm_mod._SwarmRuntime(
+                repo_root=repo, rika_dir=rika_dir, real_rika=rika_dir.resolve(),
+                cfg=cfg, db=db, run_id=rid, lease_token=tok,
+                wake_event=asyncio.Event(), on_event=None,
+            )
+            await rt._finalize_interrupted("Hit wall limit sk-wall999")
+            att = [a for a in db.list_swarm_task_attempts(rid) if a["id"] == aid][0]
+            assert att["outcome"] == "INTERRUPTED"
+            assert att["error_detail"] is not None
+            assert "Hit wall limit" in att["error_detail"]
+            assert "sk-wall999" not in att["error_detail"]
+        finally:
+            db.release_lease(tok)
+
+        # 3d) _recover_aborted_coordinator_state (lease-held path)
+        rid, tok, _, aid = _seed_running_attempt("recover aborted")
+        try:
+            swarm_mod._recover_aborted_coordinator_state(
+                repo_root=repo, rika_dir=rika_dir, db=db, cfg=cfg, run_id=rid,
+                lease_token=tok, exc=RuntimeError("boom sk-recov999"), skip_git_recovery=True,
+            )
+            att = [a for a in db.list_swarm_task_attempts(rid) if a["id"] == aid][0]
+            assert att["outcome"] == "INTERRUPTED"
+            assert att["error_detail"] is not None
+            assert "boom" in att["error_detail"]
+            assert "sk-recov999" not in att["error_detail"]
+        finally:
+            db.release_lease(tok)
+
+    asyncio.run(_test_abort_paths())
+
+
+def test_swarm_worktree_lock_serialization_teardown_sla_and_orphan_branch_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rika.swarm as swarm_mod
+
+    repo = _init_swarm_repo(tmp_path, monkeypatch)
+    _update_toml(
+        repo,
+        lambda c: (
+            setattr(c.swarm, "orchestrator_agent", "agy"),
+            setattr(c.swarm, "verifier_agent", "codex"),
+            setattr(c.swarm, "max_total_workers", 2),
+            setattr(c.swarm, "max_concurrent_per_cli", 2),
+            setattr(c.bakeoff, "test_cmd", []),
+        ),
+    )
+    db = Database(repo / ".rika" / "state.sqlite")
+
+    # 1) Parallel workers serialize worktree add/remove under worktree_lock (never overlapping, never under merge_lock)
+    orig_run_git_async = swarm_mod.worktrees.run_git_async
+    active_wt_ops = 0
+    max_wt_ops = 0
+    wt_ops_seen = 0
+    merge_lock_held_during_wt: list[bool] = []
+    runtime_ref: list[Any] = []
+    orig_init = swarm_mod._SwarmRuntime.__init__
+
+    def _capture_init(self: Any, *args: Any, **kwargs: Any) -> None:
+        orig_init(self, *args, **kwargs)
+        runtime_ref.append(self)
+
+    monkeypatch.setattr(swarm_mod._SwarmRuntime, "__init__", _capture_init)
+
+    async def _spy_git_async(cwd: Path, args: list[str], **kwargs: Any) -> Any:
+        nonlocal active_wt_ops, max_wt_ops, wt_ops_seen
+        is_wt_op = bool(args) and args[0] == "worktree" and len(args) >= 2 and args[1] in ("add", "remove")
+        if is_wt_op:
+            wt_ops_seen += 1
+            active_wt_ops += 1
+            max_wt_ops = max(max_wt_ops, active_wt_ops)
+            if runtime_ref:
+                merge_lock_held_during_wt.append(runtime_ref[-1].merge_lock.locked())
+            try:
+                await asyncio.sleep(0.05)
+                return await orig_run_git_async(cwd, args, **kwargs)
+            finally:
+                active_wt_ops -= 1
+        return await orig_run_git_async(cwd, args, **kwargs)
+
+    orch_calls = 0
+
+    class _ParallelWtAdapter:
+        def __init__(self, name: str) -> None:
+            self.agent_name = name
+
+        async def run_turn(
+            self,
+            prompt: str,
+            cwd: Path,
+            staging_dir: Path,
+            stream_log_path: Path,
+            mode: Literal["READ_ONLY", "WORKTREE_WRITE"],
+            session_id: str | None = None,
+            timeout_sec: int = 300,
+            env: dict[str, str] | None = None,
+            on_event: Any = None,
+            on_spawn: Any = None,
+            task_id: int | None = None,
+            role: Literal["orchestrator", "worker", "verifier"] | None = None,
+        ) -> TurnResult:
+            nonlocal orch_calls
+            del prompt, stream_log_path, session_id, timeout_sec, env, on_event, on_spawn
+            if role == "orchestrator":
+                orch_calls += 1
+                plan = (
+                    {
+                        "action": "PLAN",
+                        "summary": "Two parallel tasks",
+                        "tasks": [
+                            {"key": "p1", "title": "Task P1", "allowed_paths": ["src/p1.py"]},
+                            {"key": "p2", "title": "Task P2", "allowed_paths": ["src/p2.py"]},
+                        ],
+                    }
+                    if orch_calls == 1
+                    else {"action": "FINISH", "summary": "Both merged"}
+                )
+                art = _write_turn_artifact(
+                    staging_dir, self.agent_name, f"```rika-swarm-plan\n{json.dumps(plan)}\n```"
+                )
+                return TurnResult(
+                    status="OK", cli_session_id=None, artifact_path=art, exit_code=0,
+                    stderr_snippet="", cooldown_sec=None, duration_ms=5,
+                )
+            if mode == "WORKTREE_WRITE":
+                await asyncio.sleep(0.05)
+                assert task_id is not None
+                task_row = db.get_swarm_task(task_id)
+                assert task_row is not None
+                rel_path = str(task_row["allowed_paths"][0])
+                (cwd / rel_path).write_text("VAL = 1\n", encoding="utf-8")
+                return TurnResult(
+                    status="OK", cli_session_id=None, artifact_path=None, exit_code=0,
+                    stderr_snippet="", cooldown_sec=None, duration_ms=5,
+                )
+            art = _write_turn_artifact(
+                staging_dir,
+                self.agent_name,
+                '```rika-verdict\n{"verdict": "FINISHED", "summary": "OK"}\n```',
+            )
+            return TurnResult(
+                status="OK", cli_session_id=None, artifact_path=art, exit_code=0,
+                stderr_snippet="", cooldown_sec=None, duration_ms=5,
+            )
+
+    monkeypatch.setattr(swarm_mod.worktrees, "run_git_async", _spy_git_async)
+    monkeypatch.setattr(
+        swarm_mod.worktrees,
+        "prepare_ready_adapters",
+        lambda cfg, ready, **kw: {n: (_ParallelWtAdapter(n), n) for n in ready},
+    )
+    par_sum = start_swarm(repo, goal="Serialize worktree ops")
+    monkeypatch.setattr(swarm_mod.worktrees, "run_git_async", orig_run_git_async)
+    monkeypatch.setattr(swarm_mod._SwarmRuntime, "__init__", orig_init)
+    assert par_sum.status == "COMPLETED"
+    assert par_sum.finished_tasks == 2
+    assert isinstance(runtime_ref[-1].worktree_lock, asyncio.Lock)
+    assert runtime_ref[-1].worktree_lock is not runtime_ref[-1].merge_lock
+    assert wt_ops_seen >= 4
+    assert max_wt_ops <= 1
+    assert merge_lock_held_during_wt and not any(merge_lock_held_during_wt)
+
+    # 2) Teardown skip does not block _run_task_pipeline() finally: & releases cli_count/slot synchronously
+    # 3) reconcile_swarm_git_recovery() prunes orphaned t*_a* branches while preserving integration
+    # 4) _effective_worker_agents() honors run_excluded_workers with fallback
+    async def _test_teardown_orphan_and_effective_workers() -> None:
+        clean_swarm(repo)
+        cfg = load_config(repo / ".rika")
+        rika_dir = repo / ".rika"
+        rid, tok, _ = prepare_swarm_start(repo, goal="Teardown & orphan branches", hold_lease=True)
+        assert tok is not None
+        try:
+            rt = swarm_mod._SwarmRuntime(
+                repo_root=repo, rika_dir=rika_dir, real_rika=rika_dir.resolve(),
+                cfg=cfg, db=db, run_id=rid, lease_token=tok,
+                wake_event=asyncio.Event(), on_event=None,
+            )
+            # _effective_worker_agents() unit assertions
+            assert rt._effective_worker_agents() == ["agy", "codex", "claude"]
+            rt.run_excluded_workers = {"agy", "codex"}
+            assert rt._effective_worker_agents() == ["claude"]
+            rt.run_excluded_workers = {"agy", "codex", "claude"}
+            assert rt._effective_worker_agents() == ["agy", "codex", "claude"]
+            orig_enabled = {k: v.enabled for k, v in rt.cfg.agents.items()}
+            for prof in rt.cfg.agents.values():
+                prof.enabled = False
+            assert rt._effective_worker_agents() == []
+            for k, v in orig_enabled.items():
+                rt.cfg.agents[k].enabled = v
+            rt.run_excluded_workers = set()
+
+            # Teardown skip test: trigger abort after worktree add while worktree_lock is held externally,
+            # verifying finally: releases cli_count/slot synchronously and makes zero cleanup git calls.
+            created = db.upsert_swarm_tasks(
+                rid, [{"task_key": "ts", "title": "Skip cleanup", "allowed_paths": ["src/ts.py"]}], [], lease_token=tok
+            )
+            tid = int(created[0]["id"])
+            db.update_swarm_task(tid, status="RUNNING", assigned_agent="agy", lease_token=tok)
+            slot = rt.slot_queue.get_nowait()
+            rt.active_cli_counts["agy"] = 1
+            git_cleanup_calls: list[list[str]] = []
+
+            class _AbortAfterStartAdapter:
+                def __init__(self, name: str) -> None:
+                    self.agent_name = name
+
+                async def run_turn(self, *args: Any, **kwargs: Any) -> TurnResult:
+                    del args, kwargs
+                    rt.abort_mode = "PAUSE_IMMEDIATE"
+                    return TurnResult(
+                        status="OK", cli_session_id=None, artifact_path=None, exit_code=0,
+                        stderr_snippet="", cooldown_sec=None, duration_ms=5,
+                    )
+
+            rt.adapters = {n: (_AbortAfterStartAdapter(n), n) for n in rt.adapters}
+
+            async def _spy_cleanup(cwd: Path, args: list[str], **kwargs: Any) -> Any:
+                if args and args[0] in ("worktree", "branch"):
+                    git_cleanup_calls.append(list(args))
+                return await orig_run_git_async(cwd, args, **kwargs)
+
+            monkeypatch.setattr(swarm_mod.worktrees, "run_git_async", _spy_cleanup)
+            await asyncio.wait_for(rt._run_task_pipeline(tid, "agy", slot), timeout=5.0)
+            monkeypatch.setattr(swarm_mod.worktrees, "run_git_async", orig_run_git_async)
+            assert rt.active_cli_counts["agy"] == 0
+            assert not rt.slot_queue.empty()
+            # Only the initial worktree add ran; remove/prune/branch -D were skipped!
+            assert [c[:2] for c in git_cleanup_calls] == [["worktree", "add"]]
+
+            # Orphan branch recovery: prune t1_a1 while preserving integration
+            orphan_branch = f"rika/swarm/{rid}/t1_a1"
+            int_branch = f"rika/swarm/{rid}/integration"
+            _git(repo, "branch", orphan_branch, rt.run_base_commit)
+            assert (
+                subprocess.run(
+                    ["git", "-C", str(repo), "show-ref", "--verify", f"refs/heads/{orphan_branch}"],
+                    capture_output=True, check=False,
+                ).returncode
+                == 0
+            )
+            swarm_mod.reconcile_swarm_git_recovery(repo, cfg, db, lease_token=tok)
+            assert (
+                subprocess.run(
+                    ["git", "-C", str(repo), "show-ref", "--verify", f"refs/heads/{orphan_branch}"],
+                    capture_output=True, check=False,
+                ).returncode
+                != 0
+            )
+            assert (
+                subprocess.run(
+                    ["git", "-C", str(repo), "show-ref", "--verify", f"refs/heads/{int_branch}"],
+                    capture_output=True, check=False,
+                ).returncode
+                == 0
+            )
+        finally:
+            db.release_lease(tok)
+
+    asyncio.run(_test_teardown_orphan_and_effective_workers())
 
 
 

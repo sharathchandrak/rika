@@ -117,6 +117,67 @@ def format_cmd_failure(
     return redact_secrets(msg)
 
 
+def format_attempt_trail(
+    task_attempts: list[dict[str, Any]],
+    *,
+    max_attempts: int = 4,
+    max_error_chars: int = 160,
+    max_errors: int = 3,
+) -> tuple[bool, str, list[tuple[int, str, str, str]]]:
+    """Format chronological attempt trail and bounded secret-redacted error lines."""
+    ordered = sorted(
+        task_attempts,
+        key=lambda a: (int(a.get("attempt_no") or 0), int(a.get("id") or 0)),
+    )
+    has_non_ok = any(
+        str(a.get("outcome") or "").strip().upper() not in ("OK", "RUNNING")
+        for a in ordered
+    )
+    if not ordered:
+        return False, "", []
+
+    shown = ordered[-max_attempts:] if max_attempts > 0 else []
+    prefix = "... -> " if max_attempts > 0 and len(ordered) > max_attempts else ""
+    parts = [
+        f"#{int(a.get('attempt_no') or 0)} "
+        f"{str(a.get('worker_agent') or '?').strip() or '?'}="
+        f"{str(a.get('outcome') or '').strip().upper() or '?'}"
+        for a in shown
+    ]
+    trail_str = prefix + " -> ".join(parts) if parts else ""
+
+    errors: list[tuple[int, str, str, str]] = []
+    for a in ordered:
+        outcome = str(a.get("outcome") or "").strip().upper()
+        if outcome in ("OK", "RUNNING"):
+            continue
+        raw_err = a.get("error_detail")
+        if not isinstance(raw_err, str):
+            continue
+        norm = " ".join(redact_secrets(raw_err.strip()).split())
+        if not norm:
+            continue
+        if max_error_chars <= 0:
+            err_line = ""
+        elif len(norm) > max_error_chars:
+            err_line = (
+                norm[:max_error_chars]
+                if max_error_chars <= 3
+                else norm[: max_error_chars - 3] + "..."
+            )
+        else:
+            err_line = norm
+        att_no = int(a.get("attempt_no") or 0)
+        worker = str(a.get("worker_agent") or "?").strip() or "?"
+        errors.append((att_no, worker, outcome or "?", err_line))
+
+    if max_errors > 0 and len(errors) > max_errors:
+        errors = errors[-max_errors:]
+    elif max_errors <= 0:
+        errors = []
+    return has_non_ok, trail_str, errors
+
+
 def _git_argv(cwd: Path, args: list[str]) -> list[str]:
     """Build git subprocess argv, enabling `core.longpaths=true` on Windows."""
     prefix = ["-c", "core.longpaths=true"] if os.name == "nt" else []
