@@ -18,6 +18,8 @@ from rika.fs_safety import assert_contained_dir, assert_contained_file, atomic_w
 
 AGENT_NAME_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 MODEL_ID_RE = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9._:/@-]{0,127}\Z")
+MAX_CONCURRENT_PER_CLI_CAP = 4
+MAX_TOTAL_WORKERS_CAP = 6
 SUPPORTED_EFFORTS_BY_ADAPTER: dict[str, tuple[str, ...]] = {
     "agy": ("none", "low", "medium", "high", "xhigh", "max"),
     "codex": ("none", "minimal", "low", "medium", "high", "xhigh", "max"),

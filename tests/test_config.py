@@ -470,3 +470,28 @@ def test_memory_config_defaults_and_backward_compatible_toml(tmp_path: Path) -> 
     assert legacy.budgets.handoff_total_max_chars == 3000
 
 
+def test_legacy_swarm_caps_and_health_check_name_load_cleanly(tmp_path: Path) -> None:
+    from rika.config import (
+        MAX_CONCURRENT_PER_CLI_CAP,
+        MAX_TOTAL_WORKERS_CAP,
+        load_config,
+        write_default_config,
+    )
+
+    assert MAX_CONCURRENT_PER_CLI_CAP == 4
+    assert MAX_TOTAL_WORKERS_CAP == 6
+
+    rika_dir = tmp_path / ".rika"
+    rika_dir.mkdir()
+    write_default_config(rika_dir)
+    (rika_dir / "config.toml").write_text(
+        "[swarm]\nmax_concurrent_per_cli = 8\nmax_total_workers = 12\n\n"
+        '[agents.health-check]\nadapter = "codex"\nenabled = true\n',
+        encoding="utf-8",
+    )
+    loaded = load_config(rika_dir)
+    assert loaded.swarm.max_concurrent_per_cli == 8
+    assert loaded.swarm.max_total_workers == 12
+    assert "health-check" in loaded.agents
+
+

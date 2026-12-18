@@ -917,6 +917,15 @@ def read_swarm_state(repo_root: Path) -> dict[str, Any]:
         return _read_swarm_state_in_snapshot(ro_db, board_md=board_md)
 
 
+def read_swarm_config(repo_root: Path) -> dict[str, Any]:
+    """Read swarm configuration and `bakeoff.test_parallel` without writing to SQLite."""
+    _, _, _, _, cfg = prepare_domain_config(repo_root)
+    return {
+        **cfg.swarm.model_dump(),
+        "test_parallel": bool(cfg.bakeoff.test_parallel),
+    }
+
+
 def read_memory_state(repo_root: Path) -> dict[str, Any]:
     """Read empirical domain memories and memory configuration for `repo_root`."""
     _, rika_dir, real_rika, db_path = _prepare_db_access(repo_root)
@@ -1149,6 +1158,7 @@ __all__ = [
     "read_registered_artifact",
     "read_room_summary",
     "read_round_delta",
+    "read_swarm_config",
     "read_swarm_state",
     "read_swarm_task_diff",
     "read_worktree_diff",

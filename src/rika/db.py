@@ -1345,6 +1345,51 @@ class ReadOnlyDatabase(_ReadQueryMixin):
             rows = _sql_list_agent_health(conn, room_id)
         return [_project_health_row(row, now) for row in rows]
 
+    def list_dirty_agent_names(
+        self,
+        agent_names: list[str] | None = None,
+        *,
+        include_active_cooldown: bool = False,
+        now_utc: datetime | None = None,
+        room_id: str = "default",
+    ) -> set[str]:
+        """Return raw on-disk dirty agent names without clearing active cooldowns by default."""
+        target_names = set(agent_names) if agent_names is not None else None
+        if target_names is not None and not target_names:
+            return set()
+        if not self.db_path.is_file():
+            return set()
+        try:
+            if self.db_path.stat().st_size == 0:
+                return set()
+        except OSError:
+            return set()
+
+        now = _normalize_utc(now_utc)
+        with self._read_connection() as conn:
+            if not _table_exists(conn, "agent_health"):
+                return set()
+            rows = _sql_list_agent_health(conn, room_id)
+
+        dirty: set[str] = set()
+        for row in rows:
+            name = str(row["agent_name"])
+            if target_names is not None and name not in target_names:
+                continue
+            status = str(row["status"])
+            cooldown_until = row["cooldown_until"]
+            last_error = row["last_error"]
+            if status == "READY" and cooldown_until is None and last_error is None:
+                continue
+            if (
+                not include_active_cooldown
+                and cooldown_until is not None
+                and _parse_utc(str(cooldown_until)) > now
+            ):
+                continue
+            dirty.add(name)
+        return dirty
+
 
 class Database(_ReadQueryMixin):
     """SQLite WAL state engine for a Rika orchestration room."""

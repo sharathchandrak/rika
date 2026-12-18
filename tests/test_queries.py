@@ -1366,4 +1366,19 @@ def test_check_swarm_phase_compatibility_checks_running_rounds_without_swarm_run
         db2.release_lease(tok2)
 
 
+def test_read_swarm_config_and_preserved_contract_keys(tmp_path: Path) -> None:
+    from rika.blackboard import init_blackboard
+    from rika.queries import collect_room_state, read_swarm_config, read_swarm_state
+
+    init_blackboard(tmp_path)
+    cfg = read_swarm_config(tmp_path)
+    assert cfg["orchestrator_agent"] == "agy"
+    assert cfg["verifier_agent"] == "codex"
+    assert cfg["max_concurrent_per_cli"] == 1
+    assert cfg["max_total_workers"] == 3
+    assert cfg["test_parallel"] is False
+    assert len(collect_room_state(tmp_path)) == 12
+    assert len(read_swarm_state(tmp_path)) == 5
+
+
 

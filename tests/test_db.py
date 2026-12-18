@@ -1788,6 +1788,32 @@ def test_centralized_remediation_and_verifier_attribution_resets(tmp_path: Path)
         db.release_lease(token)
 
 
+def test_list_dirty_agent_names_raw_rows_and_active_cooldowns(tmp_path: Path) -> None:
+    import os
+    from datetime import datetime, timedelta, timezone
+    from rika.db import Database, ReadOnlyDatabase
+    from rika.proc import get_process_create_time
+
+    db_path = tmp_path / "state.sqlite"
+    db = Database(db_path)
+    db.init_schema()
+    db.ensure_default_room()
+    now = datetime(2026, 12, 18, 12, 0, 0, tzinfo=timezone.utc)
+    past = (now - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    future = (now + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with db.lease_session("test", os.getpid(), get_process_create_time(os.getpid())) as tok:
+        db.set_agent_health("agy", "ERROR", last_error="timeout", lease_token=tok)
+        db.set_agent_health("codex", "RATE_LIMITED", cooldown_until=past, last_error="429 old", lease_token=tok)
+        db.set_agent_health("claude", "RATE_LIMITED", cooldown_until=future, last_error="429 live", lease_token=tok)
+
+    ro = ReadOnlyDatabase(db_path)
+    # Expired RATE_LIMITED + ERROR are dirty; active unexpired 429 is excluded by default
+    assert ro.list_dirty_agent_names(now_utc=now) == {"agy", "codex"}
+    assert ro.list_dirty_agent_names(["codex", "claude"], now_utc=now) == {"codex"}
+    assert ro.list_dirty_agent_names(include_active_cooldown=True, now_utc=now) == {"agy", "codex", "claude"}
+    assert ReadOnlyDatabase(tmp_path / "missing.sqlite").list_dirty_agent_names() == set()
+
+
 
 
 
