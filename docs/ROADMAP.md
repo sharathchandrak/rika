@@ -50,14 +50,24 @@ Delivered in Wave 5 (`62c5a7a`) and released as `v0.3.0`:
 
 ---
 
-## 6. Deferred Future Advancements
+## 6. Wave 9 Candidate Backlog *(Surfaced from `v0.6.0` Live Testing)*
+Live 2-run Swarm + Chrome UI testing (`taskflow`) surfaced 5 UX and parallel-execution targets for Wave 9:
+1. **Duplicate Verifier Bot Rendering:** When a task enters `VERIFYING`, stop switching its center Worker Pool card into a duplicate verifier bot with identical tool tickers beside `VERIFIER & BRANCH`; keep the center card showing worker handoff state while the right-hand node owns active verification.
+2. **Stale `"Turn completed"` / `^ ^` Visor States During Live Swarm:** Prevent `VERIFYING` cards from displaying settled worker `Turn completed` / `^ ^` eyes and keep `ORCHESTRATOR` dynamically reflecting live cycle monitoring rather than remaining frozen on `Turn completed`.
+3. **Topbar `Status IDLE` During Live Swarm:** Reflect active Swarm execution (`swarm.run.status == "RUNNING"` / `"PAUSING"`) in the topbar `DOMAIN STATE` pill rather than showing `Status IDLE` above a lease-locked composer.
+4. **True Multi-Agent Parallel Concurrency & Health Recovery:** Expose `max_concurrent_per_cli` and `test_parallel` controls in Swarm UI/CLI, replace fixed config-index worker selection (`0=agy, 1=codex, 2=claude`) with least-used/round-robin scheduling across healthy CLIs, add a quick UI health re-probe/clear action for agents stuck in `ERROR (TIMEOUT)`, and guide Orchestrator prompts to prefer disjoint per-module test files (`tests/test_<module>.py`) so widened coupled-test `allowed_paths` do not serialize independent modules.
+5. **Expressive Role-Locked Bot Choreography & Human-Readable Tickers:** Prevent `thinking`/`reading` stream deltas from overwriting distinct `coding`/`verifying` bot poses, increase role silhouette/motion differentiation beyond subtle `3px` bobs, and map raw internal tool labels (`mcp_tool_call`, `read_file`) to concise human-readable captions (`Inspecting diff`, `Editing ...`, `Running pytest`).
+
+---
+
+## 7. Deferred Future Advancements
 - **Optional `rika[ui]` Extra / Split UI Wheel:** Separate Starlette/Uvicorn UI dependencies into an optional `rika[ui]` extra (or companion wheel) if UI dependencies ever grow beyond the current thin local server footprint.
 - **Optional BYOK Vendor Python SDK Adapters:** Add optional API-key (`GEMINI_API_KEY`, `ANTHROPIC_API_KEY`, `OPENAI_API_KEY`) adapters behind `BaseAdapter` for headless CI/automation without replacing Rika's core unmodified official CLI subprocess engine (preserving flat-rate subscription compatibility and ToS boundaries).
 - **Long-Term Rust Core Rewrite Evaluation:** Re-evaluate porting the CLI/state/daemon core to Rust only after Track A and Track B UX/orchestration settle (cloud LLM inference dominates 99%+ of runtime today, so Python ergonomics take priority while the protocol evolves).
 
 ---
 
-## 7. Maintenance & Verification Backlog
+## 8. Maintenance & Verification Backlog
 - **Resolved in `475d8c2` (`v0.2.0`):**
   - Reordered `run_bakeoff` to check `phase` before `rooms.status == "ERROR"` and removed duplicate `_validate_agent_name` ([src/rika/bakeoff.py](../src/rika/bakeoff.py)).
   - Materialized a filtered read-only `.rika/` subset (`BRIEF.md`, `DECISIONS.md`, filtered `MANIFEST.md`, redacted `< N` artifacts; excluding Round `>= N`, `state.sqlite*`, `config.toml`, `deltas/`, `archive/`) inside `_IsolatedRetryWorkspace` ([src/rika/orchestrator.py](../src/rika/orchestrator.py)).
