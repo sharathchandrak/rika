@@ -1786,9 +1786,16 @@ body {
 
 .swarm-tasks-list {
   max-height: 360px;
+  overflow-x: hidden;
   overflow-y: auto;
   scrollbar-gutter: stable;
   overscroll-behavior: contain;
+  min-width: 0;
+  padding-right: 4px;
+}
+
+.swarm-tasks-list .list-item {
+  overflow-wrap: anywhere;
 }
 
 .swarm-task-actions {
@@ -2029,6 +2036,12 @@ body.motion-paused .rika-anim {
   .stage-model-meta,
   .list-item-meta {
     font-size: 12px;
+  }
+
+  .swarm-tasks-list {
+    max-height: min(65vh, 520px);
+    scrollbar-gutter: auto;
+    padding-right: 0;
   }
 }
 

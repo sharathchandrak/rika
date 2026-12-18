@@ -28,7 +28,8 @@ Verified via `C:\Python314\python.exe` `ctypes` spike spawning `cmd.exe /c pytho
 ## 2. Verified CLI Matrix (`agy`, `codex`, `claude`)
 
 ### `agy` (`agy.exe` `1.5.32`, originally verified on `1.5.30` and `1.5.31`)
-- **Discovery:** Not on `$env:PATH`. Installed at `C:\Users\admin\.gemini\bin\agy.exe`. Discovery order: `config.toml` override -> `shutil.which("agy")` -> `%USERPROFILE%\.gemini\bin\agy.exe` (Windows) / `~/.local/bin/agy` (POSIX).
+- **Discovery:** Present at both `C:\Users\admin\AppData\Local\agy\bin\agy.EXE` (`1.5.32`, first on `$env:PATH` when present) and `C:\Users\admin\.gemini\bin\agy.exe` (`1.6.0`). Discovery order: `config.toml` override -> `shutil.which("agy")` -> `%USERPROFILE%\.gemini\bin\agy.exe` (Windows) / `~/.local/bin/agy` (POSIX).
+- **2026-12-18 `doctor --smoke` Verification:** Under `--smoke-timeout 60`, cold `agy` missed the 60s window; re-probing with `--smoke-timeout 90` (`agy 1.5.32`, `codex 0.177.4`, `claude 2.1.348`) completed cleanly in `67.3s` (`agy`: `auth=OK (usage check timed out; smoke=OK)`), confirming `room.smoke_timeout_sec = 90` as the appropriate default.
 - **Auth Check (0-token):** `agy.exe usage --json`
   - **Verified Live:** Exit `0`, JSON envelope `{"status":"SUCCESS", "command":{"name":"usage","data":{"groups":[...]}}}` with per-group `remaining_fraction` and `reset_time`.
 - **Headless `stdin` Invocation & Streaming (Verified Live):**
