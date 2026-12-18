@@ -375,7 +375,8 @@ Respond with a single top-level fenced JSON block (` ```rika-swarm-plan `):
 ## Planning Rules
 - Use `action: "PLAN"` only on Cycle 0 (or when zero active tasks exist); use `"CONTINUE"` to add follow-up tasks or update `QUEUED`/`REDO`/`UNFINISHED` tasks; use `"FINISH"` only when zero `QUEUED`, `RUNNING`, `VERIFYING`, `REDO`, or `UNFINISHED` tasks remain.
 - Set `allowed_paths` to non-empty repo-relative POSIX directory/file prefixes (no globs `*?[]`, no `..`, no `.git`/`.rika`), or singleton `["*"]` when exclusive access is required. Keep concurrent independent tasks on disjoint `allowed_paths` so workers execute safely in parallel.
-- For breaking changes that affect coupled existing tests, widen `allowed_paths` on the implementation task to include those coupled test files rather than splitting mutually breaking fixes across `depends_on` (reserve `depends_on` test tasks for additive tests).
+- Prefer disjoint per-module test files (e.g., `tests/test_<module>.py`) for independent or new feature tasks so unrelated modules never collide on `allowed_paths` locks and execute concurrently.
+- Only when a breaking change genuinely invalidates coupled existing tests in a shared test file, widen `allowed_paths` on the implementation task to include those coupled test files rather than splitting mutually breaking fixes across `depends_on` (reserve `depends_on` test tasks for additive tests, and never attach a single monolithic test file across unrelated parallel tasks).
 - When updating `REDO` or `UNFINISHED` tasks via `task_updates` (including `[SCOPE_ESCALATION]` tasks), always set `status` explicitly to `"QUEUED"`, `"INVALID"`, or `"CANCELLED"` and widen `allowed_paths` or adjust `depends_on` when required."""
 
 _SWARM_WORKER_PROTOCOL = f"""# Swarm Worker Isolation Rules

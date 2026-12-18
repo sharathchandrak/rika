@@ -2516,4 +2516,606 @@ def test_step_b_canonical_overlap_post_rebase_and_verifier_failover_reset(
     asyncio.run(_run())
 
 
+def test_update_swarm_config_extended_fields_and_caps(tmp_path: Path) -> None:
+    init_blackboard(tmp_path)
+    out = update_swarm_config(
+        tmp_path,
+        max_concurrent_per_cli=3,
+        max_total_workers=5,
+        test_parallel=True,
+    )
+    assert out["max_concurrent_per_cli"] == 3
+    assert out["max_total_workers"] == 5
+    assert out["test_parallel"] is True
+
+    reloaded = load_config(tmp_path / ".rika")
+    assert reloaded.swarm.max_concurrent_per_cli == 3
+    assert reloaded.swarm.max_total_workers == 5
+    assert reloaded.bakeoff.test_parallel is True
+
+    with pytest.raises(SwarmError, match="max_concurrent_per_cli"):
+        update_swarm_config(tmp_path, max_concurrent_per_cli=5)
+    with pytest.raises(SwarmError, match="max_concurrent_per_cli"):
+        update_swarm_config(tmp_path, max_concurrent_per_cli=0)
+    with pytest.raises(SwarmError, match="max_concurrent_per_cli"):
+        update_swarm_config(tmp_path, max_concurrent_per_cli=True)  # type: ignore[arg-type]
+    with pytest.raises(SwarmError, match="max_total_workers"):
+        update_swarm_config(tmp_path, max_total_workers=7)
+    with pytest.raises(SwarmError, match="max_total_workers"):
+        update_swarm_config(tmp_path, max_total_workers=0)
+    with pytest.raises(SwarmError, match="max_total_workers"):
+        update_swarm_config(tmp_path, max_total_workers=False)  # type: ignore[arg-type]
+    with pytest.raises(SwarmError, match="test_parallel"):
+        update_swarm_config(tmp_path, test_parallel="yes")  # type: ignore[arg-type]
+    with pytest.raises(SwarmError, match="reserved"):
+        update_swarm_config(tmp_path, orchestrator_agent="HEALTH-CHECK")
+    with pytest.raises(SwarmError, match="reserved"):
+        update_swarm_config(tmp_path, verifier_agent="health-check")
+
+
+def test_fair_worker_selection_and_seeded_resume_counts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rika import worktrees
+    from rika.swarm import _SwarmRuntime
+
+    repo = _init_swarm_repo(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        worktrees,
+        "prepare_ready_adapters",
+        lambda cfg, names, error_cls=RuntimeError: {n: (object(), n) for n in names},
+    )
+    run_id, tok, _ = prepare_swarm_start(repo, goal="Goal", hold_lease=True)
+    assert tok is not None
+    rika_dir = repo / ".rika"
+    db = Database(rika_dir / "state.sqlite")
+    cfg = load_config(rika_dir)
+    try:
+        tasks = db.upsert_swarm_tasks(
+            run_id,
+            [
+                {"task_key": "t1", "title": "T1", "allowed_paths": ["a"]},
+                {"task_key": "t2", "title": "T2", "allowed_paths": ["b"]},
+                {"task_key": "t3", "title": "T3", "allowed_paths": ["c"]},
+            ],
+            [],
+            lease_token=tok,
+        )
+        att = db.create_swarm_attempt(
+            task_id=tasks[0]["id"],
+            run_id=run_id,
+            attempt_no=1,
+            worker_agent="agy",
+            start_commit="HEAD",
+            worktree_path=".",
+            lease_token=tok,
+        )
+        db.finish_swarm_attempt(att, lease_token=tok, outcome="RATE_LIMITED")
+        # Also test historical non-RATE_LIMITED attempt from removed/non-active agent + active attempt from agy
+        att2 = db.create_swarm_attempt(
+            task_id=tasks[0]["id"],
+            run_id=run_id,
+            attempt_no=2,
+            worker_agent="removed-cli",
+            start_commit="HEAD",
+            worktree_path=".",
+            lease_token=tok,
+        )
+        db.finish_swarm_attempt(att2, lease_token=tok, outcome="OK")
+        db.set_agent_health("codex", "ERROR", last_error="boom", lease_token=tok)
+        rt = _SwarmRuntime(
+            repo_root=repo,
+            rika_dir=rika_dir,
+            real_rika=rika_dir.resolve(),
+            cfg=cfg,
+            db=db,
+            run_id=run_id,
+            lease_token=tok,
+            wake_event=asyncio.Event(),
+            on_event=None,
+        )
+        assert rt.cli_dispatch_counts["agy"] == 0  # RATE_LIMITED skipped
+        assert rt.cli_dispatch_counts["removed-cli"] == 1
+        assert rt._select_worker_agent({**tasks[1], "preferred_agent": "codex"}) in ("agy", "claude")
+        rt._record_worker_dispatch("agy")
+        assert rt._select_worker_agent(tasks[2]) == "claude"
+    finally:
+        db.release_lease(tok)
+
+
+def test_runtime_clamps_legacy_caps_symmetrically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rika import worktrees
+    from rika.config import MAX_CONCURRENT_PER_CLI_CAP, MAX_TOTAL_WORKERS_CAP
+    from rika.swarm import _resolve_swarm_roles_and_workers, _SwarmRuntime
+
+    repo = _init_swarm_repo(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        worktrees,
+        "prepare_ready_adapters",
+        lambda cfg, names, error_cls=RuntimeError: {n: (object(), n) for n in names},
+    )
+    run_id, tok, _ = prepare_swarm_start(repo, goal="G", hold_lease=True)
+    assert tok is not None
+    rika_dir = repo / ".rika"
+    db = Database(rika_dir / "state.sqlite")
+    try:
+        (rika_dir / "config.toml").write_text(
+            "[swarm]\nmax_concurrent_per_cli = 8\nmax_total_workers = 12\n",
+            encoding="utf-8",
+        )
+        cfg = load_config(rika_dir)
+        _, _, clamped = _resolve_swarm_roles_and_workers(
+            cfg, orchestrator_agent=None, verifier_agent=None, max_workers=None
+        )
+        assert clamped == MAX_TOTAL_WORKERS_CAP
+        with pytest.raises(SwarmError, match="max_workers"):
+            _resolve_swarm_roles_and_workers(
+                cfg, orchestrator_agent=None, verifier_agent=None, max_workers=7
+            )
+
+        db.update_swarm_run(run_id, max_total_workers=12, lease_token=tok)
+        rt = _SwarmRuntime(
+            repo_root=repo,
+            rika_dir=rika_dir,
+            real_rika=rika_dir.resolve(),
+            cfg=cfg,
+            db=db,
+            run_id=run_id,
+            lease_token=tok,
+            wake_event=asyncio.Event(),
+            on_event=None,
+        )
+        assert rt.effective_per_cli_cap == MAX_CONCURRENT_PER_CLI_CAP
+        assert rt.slot_queue.qsize() == MAX_TOTAL_WORKERS_CAP
+    finally:
+        db.release_lease(tok)
+
+
+def test_worker_circuit_breaker_no_busy_spin_and_2cli_verifier_isolation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    from rika import worktrees
+    from rika.swarm import _SwarmRuntime, select_verifier_agent
+
+    repo = _init_swarm_repo(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        worktrees,
+        "prepare_ready_adapters",
+        lambda cfg, names, error_cls=RuntimeError: {n: (object(), n) for n in names},
+    )
+    run_id, tok, _ = prepare_swarm_start(repo, goal="G", hold_lease=True)
+    assert tok is not None
+    rika_dir = repo / ".rika"
+    db = Database(rika_dir / "state.sqlite")
+    cfg = load_config(rika_dir)
+    cfg.agents["claude"].enabled = False  # 2-CLI room: agy, codex
+    future = (datetime.now(timezone.utc) + timedelta(seconds=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        db.upsert_swarm_tasks(
+            run_id, [{"task_key": "t1", "title": "T1", "allowed_paths": ["a"]}], [], lease_token=tok
+        )
+        db.set_agent_health("codex", "RATE_LIMITED", cooldown_until=future, lease_token=tok)
+        rt = _SwarmRuntime(
+            repo_root=repo,
+            rika_dir=rika_dir,
+            real_rika=rika_dir.resolve(),
+            cfg=cfg,
+            db=db,
+            run_id=run_id,
+            lease_token=tok,
+            wake_event=asyncio.Event(),
+            on_event=None,
+        )
+        rt.run_excluded_workers.add("agy")
+        dispatched, all_cooled = rt._dispatch_ready_tasks()
+        assert dispatched == 0 and all_cooled is True
+        db.clear_cooldown("codex", lease_token=tok)
+        ver, is_cross = select_verifier_agent(
+            cfg,
+            db,
+            worker_agent="codex",
+            active_cli_counts={"agy": 0, "codex": 1},
+            max_concurrent_per_cli=1,
+        )
+        assert (ver, is_cross) == ("agy", True)
+        cfg.agents["claude"].enabled = True
+        ver2, is_cross2 = select_verifier_agent(
+            cfg,
+            db,
+            worker_agent="agy",
+            active_cli_counts={"codex": 1, "claude": 0},
+            max_concurrent_per_cli=1,
+        )
+        assert (ver2, is_cross2) == ("claude", True)
+
+        # Role-scoped circuit breakers: 2 errors exclude only if another enabled CLI remains; success resets to 0
+        rt.run_excluded_workers.clear()
+        rt._record_role_turn_error("worker", "agy")
+        assert "agy" not in rt.run_excluded_workers
+        rt._record_role_turn_success("worker", "agy")
+        assert rt.cli_consecutive_worker_errors["agy"] == 0
+        rt._record_role_turn_error("verifier", "codex")
+        rt._record_role_turn_error("verifier", "codex")
+        assert "codex" in rt.run_excluded_verifiers and "codex" not in rt.run_excluded_workers
+    finally:
+        db.release_lease(tok)
+
+
+def test_startup_auto_heal_late_binding_verifier_and_concurrent_per_cli(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rika.swarm as swarm_mod
+    from rika.adapters import AdapterHealth
+
+    repo = _init_swarm_repo(tmp_path, monkeypatch)
+    update_swarm_config(
+        repo,
+        orchestrator_agent="agy",
+        verifier_agent="codex",
+        max_concurrent_per_cli=2,
+        max_total_workers=4,
+    )
+
+    db = Database(repo / ".rika" / "state.sqlite")
+    with db.lease_session("seed", os.getpid(), get_process_create_time(os.getpid())) as tok:
+        db.set_agent_health("claude", "ERROR", last_error="stale timeout", lease_token=tok)
+
+    max_active: dict[str, int] = {"agy": 0, "codex": 0, "claude": 0}
+    cur_active: dict[str, int] = {"agy": 0, "codex": 0, "claude": 0}
+    heal_calls: list[tuple[str, bool]] = []
+
+    class _FakeAdapter:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        async def check_health(self, smoke: bool = False, smoke_timeout_sec: int = 90) -> AdapterHealth:
+            heal_calls.append((self.name, smoke))
+            if self.name == "claude":
+                return AdapterHealth(
+                    agent_name="claude",
+                    found=True,
+                    binary_path="/bin/claude",
+                    version="1",
+                    authenticated=True,
+                    detail="ok",
+                )
+            raise OSError("probe failed")
+
+        async def run_turn(
+            self, *, prompt: str, cwd: Path, staging_dir: Path, mode: str, **kwargs: Any
+        ) -> TurnResult:
+            del kwargs
+            if mode == "READ_ONLY" and "Swarm Orchestrator" in prompt:
+                cycle = 0 if "## Cycle 0 Instructions" in prompt else 1
+                plan = (
+                    {
+                        "action": "PLAN",
+                        "summary": "4 parallel tasks",
+                        "tasks": [
+                            {
+                                "key": "a",
+                                "title": "A",
+                                "description": "A",
+                                "acceptance_criteria": ["ok"],
+                                "allowed_paths": ["src/a.py"],
+                                "depends_on": [],
+                                "priority": 1,
+                            },
+                            {
+                                "key": "b",
+                                "title": "B",
+                                "description": "B",
+                                "acceptance_criteria": ["ok"],
+                                "allowed_paths": ["src/b.py"],
+                                "depends_on": [],
+                                "priority": 2,
+                            },
+                            {
+                                "key": "c",
+                                "title": "C",
+                                "description": "C",
+                                "acceptance_criteria": ["ok"],
+                                "allowed_paths": ["src/c.py"],
+                                "depends_on": [],
+                                "priority": 3,
+                            },
+                            {
+                                "key": "d",
+                                "title": "D",
+                                "description": "D",
+                                "acceptance_criteria": ["ok"],
+                                "allowed_paths": ["src/d.py"],
+                                "depends_on": [],
+                                "priority": 4,
+                            },
+                        ],
+                        "task_updates": [],
+                    }
+                    if cycle == 0
+                    else {"action": "FINISH", "summary": "Done", "tasks": [], "task_updates": []}
+                )
+                p = _write_turn_artifact(
+                    staging_dir, self.name, f"```rika-swarm-plan\n{json.dumps(plan)}\n```"
+                )
+                return TurnResult(
+                    status="OK",
+                    cli_session_id=None,
+                    artifact_path=p,
+                    exit_code=0,
+                    stderr_snippet="",
+                    cooldown_sec=None,
+                    duration_ms=5,
+                )
+            if mode == "WORKTREE_WRITE":
+                cur_active[self.name] = cur_active.get(self.name, 0) + 1
+                max_active[self.name] = max(max_active.get(self.name, 0), cur_active[self.name])
+                try:
+                    await asyncio.sleep(0.05)
+                    mod = (
+                        "a"
+                        if "src/a.py" in prompt
+                        else ("b" if "src/b.py" in prompt else ("c" if "src/c.py" in prompt else "d"))
+                    )
+                    target = cwd / f"src/{mod}.py"
+                    target.parent.mkdir(parents=True, exist_ok=True)
+                    target.write_text("X = 1\n", encoding="utf-8")
+                finally:
+                    cur_active[self.name] -= 1
+                return TurnResult(
+                    status="OK",
+                    cli_session_id=None,
+                    artifact_path=None,
+                    exit_code=0,
+                    stderr_snippet="",
+                    cooldown_sec=None,
+                    duration_ms=5,
+                )
+            p = _write_turn_artifact(
+                staging_dir,
+                self.name,
+                '```rika-verdict\n{"verdict":"FINISHED","summary":"ok","fix_instructions":""}\n```',
+            )
+            return TurnResult(
+                status="OK",
+                cli_session_id=None,
+                artifact_path=p,
+                exit_code=0,
+                stderr_snippet="",
+                cooldown_sec=None,
+                duration_ms=5,
+            )
+
+    monkeypatch.setattr(
+        swarm_mod.worktrees,
+        "prepare_ready_adapters",
+        lambda cfg, names, error_cls=RuntimeError: {n: (_FakeAdapter(n), n) for n in names},
+    )
+    summary = start_swarm(repo, goal="Parallel A, B, C, D")
+    assert summary.status == "COMPLETED" and summary.finished_tasks == 4
+    assert ("claude", False) in heal_calls
+    assert db.get_agent_health("claude")["status"] == "READY"
+    assert max(max_active.values()) == 2  # 4 concurrent tasks across 3 CLIs proves max_concurrent_per_cli=2
+
+
+def test_late_binding_verifier_waits_on_cli_avail_event(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rika.swarm as swarm_mod
+    from rika.swarm import _SwarmRuntime
+
+    repo = _init_swarm_repo(tmp_path, monkeypatch)
+    captured_verifiers: list[str] = []
+
+    class _VerAdapter:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        async def run_turn(self, *, staging_dir: Path, **kwargs: Any) -> TurnResult:
+            del kwargs
+            captured_verifiers.append(self.name)
+            p = _write_turn_artifact(
+                staging_dir,
+                self.name,
+                '```rika-verdict\n{"verdict":"FINISHED","summary":"ok","fix_instructions":""}\n```',
+            )
+            return TurnResult(
+                status="OK",
+                cli_session_id=None,
+                artifact_path=p,
+                exit_code=0,
+                stderr_snippet="",
+                cooldown_sec=None,
+                duration_ms=5,
+            )
+
+    monkeypatch.setattr(
+        swarm_mod.worktrees,
+        "prepare_ready_adapters",
+        lambda cfg, names, error_cls=RuntimeError: {n: (_VerAdapter(n), n) for n in names},
+    )
+    run_id, tok, _ = prepare_swarm_start(repo, goal="G", hold_lease=True)
+    assert tok is not None
+    rika_dir = repo / ".rika"
+    db = Database(rika_dir / "state.sqlite")
+    cfg = load_config(rika_dir)
+
+    async def _run() -> None:
+        rt = _SwarmRuntime(
+            repo_root=repo,
+            rika_dir=rika_dir,
+            real_rika=rika_dir.resolve(),
+            cfg=cfg,
+            db=db,
+            run_id=run_id,
+            lease_token=tok,
+            wake_event=asyncio.Event(),
+            on_event=None,
+        )
+        task = db.upsert_swarm_tasks(
+            run_id, [{"task_key": "t1", "title": "T1", "allowed_paths": ["src/"]}], [], lease_token=tok
+        )[0]
+        att_id = db.create_swarm_attempt(
+            task_id=task["id"],
+            run_id=run_id,
+            attempt_no=1,
+            worker_agent="agy",
+            start_commit="HEAD",
+            worktree_path=str(rt.integration_wt),
+            lease_token=tok,
+        )
+        # Saturate both cross-CLI peers (codex and claude) while agy was the worker
+        rt.active_cli_counts["codex"] = 1
+        rt.active_cli_counts["claude"] = 1
+
+        async def _free_claude() -> None:
+            await asyncio.sleep(0.03)
+            rt.active_cli_counts["claude"] = 0
+            rt.cli_avail_event.set()
+
+        waker = asyncio.create_task(_free_claude())
+        res = await rt._run_tier2_verifier_loop(
+            task=task,
+            attempt_id=att_id,
+            attempt_no=1,
+            worker_agent="agy",
+            worker_wt=rt.integration_wt,
+            tier1_summary="Tier 1: PASSED",
+            diff_text="diff",
+        )
+        await waker
+        assert res is not None and res[0] == "claude" and captured_verifiers == ["claude"]
+
+    try:
+        asyncio.run(_run())
+    finally:
+        db.release_lease(tok)
+
+
+def test_runtime_run_sleeps_instead_of_busy_spin_when_excluded_and_cooled(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from rika import worktrees
+    from rika.swarm import _SwarmRuntime
+
+    repo = _init_swarm_repo(tmp_path, monkeypatch)
+    monkeypatch.setattr(
+        worktrees,
+        "prepare_ready_adapters",
+        lambda cfg, names, error_cls=RuntimeError: {n: (object(), n) for n in names},
+    )
+    run_id, tok, _ = prepare_swarm_start(repo, goal="G", hold_lease=True)
+    assert tok is not None
+    rika_dir = repo / ".rika"
+    db = Database(rika_dir / "state.sqlite")
+    cfg = load_config(rika_dir)
+    sleep_calls: list[float] = []
+
+    async def _run() -> None:
+        rt = _SwarmRuntime(
+            repo_root=repo,
+            rika_dir=rika_dir,
+            real_rika=rika_dir.resolve(),
+            cfg=cfg,
+            db=db,
+            run_id=run_id,
+            lease_token=tok,
+            wake_event=asyncio.Event(),
+            on_event=None,
+        )
+        db.upsert_swarm_tasks(
+            run_id, [{"task_key": "t1", "title": "T1", "allowed_paths": ["a"]}], [], lease_token=tok
+        )
+        rt.cycle_count = 1
+        # Simulate ready task + no active_worker_tasks + dispatched=0, all_cooled=False (saturated/unavailable slots)
+        rt.active_cli_counts.update({"agy": 1, "codex": 1, "claude": 1})
+        orig_sleep = rt._sleep_interruptibly
+
+        async def _spy_sleep(delay: float) -> None:
+            sleep_calls.append(delay)
+            rt.abort_mode = "CANCEL"
+            await orig_sleep(0.01)
+
+        monkeypatch.setattr(rt, "_sleep_interruptibly", _spy_sleep)
+        summary = await rt.run()
+        assert summary.status == "CANCELLED"
+        assert sleep_calls and sleep_calls[0] == 0.5
+
+    try:
+        asyncio.run(_run())
+    finally:
+        db.release_lease(tok)
+
+
+def test_auto_heal_skips_unauthenticated_failed_or_cooled_agents(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from datetime import datetime, timedelta, timezone
+    from rika import worktrees
+    from rika.adapters import AdapterHealth
+    from rika.swarm import _SwarmRuntime
+
+    repo = _init_swarm_repo(tmp_path, monkeypatch)
+    probed: list[str] = []
+
+    class _ProbeAdapter:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        async def check_health(
+            self, smoke: bool = False, smoke_timeout_sec: int = 90
+        ) -> AdapterHealth:
+            del smoke, smoke_timeout_sec
+            probed.append(self.name)
+            if self.name == "agy":
+                return AdapterHealth(
+                    agent_name="agy",
+                    found=True,
+                    binary_path="/bin/agy",
+                    version="1",
+                    authenticated=False,
+                    detail="login required",
+                )
+            raise ValueError("bad config")
+
+    monkeypatch.setattr(
+        worktrees,
+        "prepare_ready_adapters",
+        lambda cfg, names, error_cls=RuntimeError: {n: (_ProbeAdapter(n), n) for n in names},
+    )
+    run_id, tok, _ = prepare_swarm_start(repo, goal="G", hold_lease=True)
+    assert tok is not None
+    rika_dir = repo / ".rika"
+    db = Database(rika_dir / "state.sqlite")
+    cfg = load_config(rika_dir)
+    future = (datetime.now(timezone.utc) + timedelta(seconds=60)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    try:
+        db.set_agent_health("agy", "ERROR", last_error="auth lost", lease_token=tok)
+        db.set_agent_health("codex", "ERROR", last_error="broken", lease_token=tok)
+        db.set_agent_health(
+            "claude", "RATE_LIMITED", cooldown_until=future, last_error="429", lease_token=tok
+        )
+        rt = _SwarmRuntime(
+            repo_root=repo,
+            rika_dir=rika_dir,
+            real_rika=rika_dir.resolve(),
+            cfg=cfg,
+            db=db,
+            run_id=run_id,
+            lease_token=tok,
+            wake_event=asyncio.Event(),
+            on_event=None,
+        )
+        asyncio.run(rt._auto_heal_stale_error_agents())
+        assert sorted(probed) == ["agy", "codex"]
+        assert db.get_agent_health("agy")["status"] == "ERROR"
+        assert db.get_agent_health("codex")["status"] == "ERROR"
+        assert db.get_agent_health("claude")["status"] == "RATE_LIMITED"
+        assert db.get_agent_health("claude")["cooldown_until"] is not None
+    finally:
+        db.release_lease(tok)
+
+
 

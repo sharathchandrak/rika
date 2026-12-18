@@ -36,7 +36,12 @@ from rika.cleanliness import (
     verify_cleanliness_unchanged,
 )
 from rika.compiler import _truncate_unicode_safe
-from rika.config import RikaConfig, save_config
+from rika.config import (
+    MAX_CONCURRENT_PER_CLI_CAP,
+    MAX_TOTAL_WORKERS_CAP,
+    RikaConfig,
+    save_config,
+)
 from rika.db import UTC_FORMAT, Database, LeaseError, ReadOnlyDatabase
 from rika.fs_safety import (
     assert_contained_dir,
@@ -1262,32 +1267,48 @@ def select_verifier_agent(
     preferred_verifier: str | None = None,
     exclude_agents: set[str] | None = None,
     allow_self_on_single_healthy: bool = True,
+    active_cli_counts: dict[str, int] | None = None,
+    max_concurrent_per_cli: int = 1,
     now_utc: datetime | None = None,
 ) -> tuple[str | None, bool]:
-    """Pick `(verifier_agent, is_cross_cli_verified)` respecting cooldowns and peer exclusions."""
+    """Pick `(verifier_agent, is_cross_cli_verified)` respecting cooldowns, load, and peer exclusions."""
     now = now_utc or _utc_now()
     excluded = exclude_agents or set()
     enabled_agents = [name for name, prof in cfg.agents.items() if prof.enabled]
     if not enabled_agents:
         return None, False
 
+    health_by_agent = {
+        name: db.get_agent_health(name, now_utc=now) for name in enabled_agents
+    }
     healthy_set = {
         name
-        for name in enabled_agents
-        if db.get_agent_health(name, now_utc=now).get("cooldown_until") is None
+        for name, health in health_by_agent.items()
+        if health.get("cooldown_until") is None
     }
     preferred = preferred_verifier or cfg.swarm.verifier_agent
+    counts = active_cli_counts or {}
+    per_cli_cap = max(1, int(max_concurrent_per_cli))
 
-    peer_order: list[str] = []
-    if preferred in enabled_agents and preferred != worker_agent:
-        peer_order.append(preferred)
-    for name in enabled_agents:
-        if name != worker_agent and name not in peer_order:
-            peer_order.append(name)
+    cross_candidates: list[tuple[int, int, int, int, int, str]] = []
+    for idx, peer in enumerate(enabled_agents):
+        if peer == worker_agent or peer not in healthy_set or peer in excluded:
+            continue
+        health_rank = (
+            1
+            if str(health_by_agent[peer].get("status") or "").upper() == "ERROR"
+            else 0
+        )
+        active_count = counts.get(peer, 0)
+        tier_busy = 0 if active_count < per_cli_cap else 1
+        pref_rank = 0 if preferred and peer == preferred else 1
+        cross_candidates.append(
+            (health_rank, tier_busy, active_count, pref_rank, idx, peer)
+        )
 
-    for peer in peer_order:
-        if peer in healthy_set and peer not in excluded:
-            return peer, True
+    if cross_candidates:
+        cross_candidates.sort()
+        return cross_candidates[0][5], True
 
     # Single-CLI SELF_VERIFIED fallback when only one CLI is enabled or globally healthy (pre-failover)
     is_single_cli_room = len(enabled_agents) == 1
@@ -1374,11 +1395,21 @@ def _resolve_swarm_roles_and_workers(
         raise SwarmError(f"Verifier agent '{ver}' is disabled.", status_code=400)
 
     if max_workers is not None:
-        if isinstance(max_workers, bool) or max_workers < 1:
-            raise SwarmError("max_workers must be an integer >= 1.", status_code=400)
+        if (
+            isinstance(max_workers, bool)
+            or not isinstance(max_workers, int)
+            or max_workers < 1
+            or max_workers > MAX_TOTAL_WORKERS_CAP
+        ):
+            raise SwarmError(
+                f"max_workers must be an integer between 1 and {MAX_TOTAL_WORKERS_CAP}.",
+                status_code=400,
+            )
         resolved_workers = int(max_workers)
     else:
-        resolved_workers = int(cfg.swarm.max_total_workers)
+        resolved_workers = max(
+            1, min(int(cfg.swarm.max_total_workers), MAX_TOTAL_WORKERS_CAP)
+        )
 
     return orch, ver, resolved_workers
 
@@ -2244,19 +2275,53 @@ def update_swarm_config(
     orchestrator_agent: str | None = None,
     verifier_agent: str | None = None,
     max_concurrent_per_cli: int | None = None,
+    max_total_workers: int | None = None,
+    test_parallel: bool | None = None,
 ) -> dict[str, Any]:
-    """Update `[swarm]` role/concurrency settings in `.rika/config.toml` when swarm is not live."""
+    """Update `[swarm]` / `[bakeoff].test_parallel` settings in `.rika/config.toml` when not live."""
     if (
         orchestrator_agent is None
         and verifier_agent is None
         and max_concurrent_per_cli is None
+        and max_total_workers is None
+        and test_parallel is None
     ):
         raise SwarmError("At least one swarm config field must be provided.", status_code=400)
 
-    if max_concurrent_per_cli is not None and (
-        isinstance(max_concurrent_per_cli, bool) or max_concurrent_per_cli < 1
+    for role_label, candidate in (
+        ("orchestrator_agent", orchestrator_agent),
+        ("verifier_agent", verifier_agent),
     ):
-        raise SwarmError("max_concurrent_per_cli must be an integer >= 1.", status_code=400)
+        if candidate is not None:
+            if not isinstance(candidate, str):
+                raise SwarmError(f"Invalid {role_label}: {candidate!r}", status_code=400)
+            if candidate.lower() in ("health-check", "rika"):
+                raise SwarmError(f"Agent name '{candidate}' is reserved.", status_code=400)
+
+    if max_concurrent_per_cli is not None and (
+        isinstance(max_concurrent_per_cli, bool)
+        or not isinstance(max_concurrent_per_cli, int)
+        or max_concurrent_per_cli < 1
+        or max_concurrent_per_cli > MAX_CONCURRENT_PER_CLI_CAP
+    ):
+        raise SwarmError(
+            f"max_concurrent_per_cli must be an integer between 1 and {MAX_CONCURRENT_PER_CLI_CAP}.",
+            status_code=400,
+        )
+
+    if max_total_workers is not None and (
+        isinstance(max_total_workers, bool)
+        or not isinstance(max_total_workers, int)
+        or max_total_workers < 1
+        or max_total_workers > MAX_TOTAL_WORKERS_CAP
+    ):
+        raise SwarmError(
+            f"max_total_workers must be an integer between 1 and {MAX_TOTAL_WORKERS_CAP}.",
+            status_code=400,
+        )
+
+    if test_parallel is not None and not isinstance(test_parallel, bool):
+        raise SwarmError("test_parallel must be a boolean.", status_code=400)
 
     _, rika_dir, _, db = _recover_and_open_domain(repo_root)
     latest = db.get_latest_swarm_run()
@@ -2280,7 +2345,7 @@ def update_swarm_config(
                     status_code=409,
                 )
             cfg = worktrees.load_config_or_raise(rika_dir, error_cls=SwarmError)
-            updates: dict[str, Any] = {}
+            swarm_updates: dict[str, Any] = {}
             if orchestrator_agent is not None:
                 if orchestrator_agent not in cfg.agents:
                     raise SwarmError(
@@ -2292,7 +2357,7 @@ def update_swarm_config(
                         f"Orchestrator agent '{orchestrator_agent}' is disabled.",
                         status_code=400,
                     )
-                updates["orchestrator_agent"] = orchestrator_agent
+                swarm_updates["orchestrator_agent"] = orchestrator_agent
             if verifier_agent is not None:
                 if verifier_agent not in cfg.agents:
                     raise SwarmError(
@@ -2304,14 +2369,28 @@ def update_swarm_config(
                         f"Verifier agent '{verifier_agent}' is disabled.",
                         status_code=400,
                     )
-                updates["verifier_agent"] = verifier_agent
+                swarm_updates["verifier_agent"] = verifier_agent
             if max_concurrent_per_cli is not None:
-                updates["max_concurrent_per_cli"] = int(max_concurrent_per_cli)
+                swarm_updates["max_concurrent_per_cli"] = int(max_concurrent_per_cli)
+            if max_total_workers is not None:
+                swarm_updates["max_total_workers"] = int(max_total_workers)
 
-            updated_swarm = cfg.swarm.model_copy(update=updates)
-            updated_cfg = cfg.model_copy(update={"swarm": updated_swarm})
+            updated_swarm = (
+                cfg.swarm.model_copy(update=swarm_updates) if swarm_updates else cfg.swarm
+            )
+            updated_bakeoff = (
+                cfg.bakeoff.model_copy(update={"test_parallel": bool(test_parallel)})
+                if test_parallel is not None
+                else cfg.bakeoff
+            )
+            updated_cfg = cfg.model_copy(
+                update={"swarm": updated_swarm, "bakeoff": updated_bakeoff}
+            )
             save_config(rika_dir, updated_cfg)
-            return updated_swarm.model_dump()
+            return {
+                **updated_swarm.model_dump(),
+                "test_parallel": bool(updated_bakeoff.test_parallel),
+            }
     except LeaseError as exc:
         raise SwarmError(f"Could not acquire control lease: {exc}", status_code=409) from exc
 
@@ -2931,13 +3010,33 @@ class _SwarmRuntime:
         self.adapters = worktrees.prepare_ready_adapters(
             cfg, enabled_agents, error_cls=SwarmError
         )
+        self.effective_per_cli_cap: int = max(
+            1, min(int(self.cfg.swarm.max_concurrent_per_cli), MAX_CONCURRENT_PER_CLI_CAP)
+        )
         self.cli_semaphores: dict[str, asyncio.Semaphore] = {
-            name: asyncio.Semaphore(cfg.swarm.max_concurrent_per_cli)
+            name: asyncio.Semaphore(self.effective_per_cli_cap)
             for name in cfg.agents
         }
         self.active_cli_counts: dict[str, int] = {name: 0 for name in cfg.agents}
+        self.cli_dispatch_counts: dict[str, int] = {name: 0 for name in cfg.agents}
+        for att in self.db.list_swarm_task_attempts(self.run_id):
+            worker = str(att.get("worker_agent") or "").strip()
+            if not worker or str(att.get("outcome") or "").upper() == "RATE_LIMITED":
+                continue
+            self.cli_dispatch_counts[worker] = self.cli_dispatch_counts.get(worker, 0) + 1
 
-        max_workers = max(1, int(run["max_total_workers"]))
+        self.cli_consecutive_worker_errors: dict[str, int] = {
+            name: 0 for name in cfg.agents
+        }
+        self.run_excluded_workers: set[str] = set()
+        self.cli_consecutive_verifier_errors: dict[str, int] = {
+            name: 0 for name in cfg.agents
+        }
+        self.run_excluded_verifiers: set[str] = set()
+        self._last_dispatch_saw_ready: bool = False
+        self.cli_avail_event: asyncio.Event = asyncio.Event()
+
+        max_workers = max(1, min(int(run["max_total_workers"]), MAX_TOTAL_WORKERS_CAP))
         self.slot_queue: asyncio.Queue[int] = asyncio.Queue()
         for slot in range(max_workers):
             self.slot_queue.put_nowait(slot)
@@ -2966,6 +3065,74 @@ class _SwarmRuntime:
         self.teardown_start: float | None = None
         self.worker_drain_timed_out: bool = False
         self.teardown_cancelled: bool = False
+
+    def _latch_aborted_cleanup(self) -> None:
+        self._aborted_cleanup = True
+        self.cli_avail_event.set()
+
+    def _decrement_active_cli_count(self, agent_name: str) -> None:
+        self.active_cli_counts[agent_name] = max(
+            0, self.active_cli_counts.get(agent_name, 1) - 1
+        )
+        self.cli_avail_event.set()
+
+    def _record_worker_dispatch(self, worker_agent: str) -> None:
+        self.cli_dispatch_counts[worker_agent] = (
+            self.cli_dispatch_counts.get(worker_agent, 0) + 1
+        )
+
+    def _record_role_turn_success(
+        self, role: Literal["worker", "verifier"], agent_name: str
+    ) -> None:
+        if role == "worker":
+            self.cli_consecutive_worker_errors[agent_name] = 0
+        else:
+            self.cli_consecutive_verifier_errors[agent_name] = 0
+
+    def _record_role_turn_error(
+        self, role: Literal["worker", "verifier"], agent_name: str
+    ) -> None:
+        enabled = [name for name, prof in self.cfg.agents.items() if prof.enabled]
+        if role == "worker":
+            err_map = self.cli_consecutive_worker_errors
+            excluded_set = self.run_excluded_workers
+        else:
+            err_map = self.cli_consecutive_verifier_errors
+            excluded_set = self.run_excluded_verifiers
+
+        err_map[agent_name] = err_map.get(agent_name, 0) + 1
+        if err_map[agent_name] >= 2:
+            if any(name != agent_name and name not in excluded_set for name in enabled):
+                excluded_set.add(agent_name)
+
+    async def _auto_heal_stale_error_agents(self) -> None:
+        """Probe enabled `ERROR` agents (zero-token `smoke=False`) and reset healthy ones."""
+        enabled = [name for name, prof in self.cfg.agents.items() if prof.enabled]
+        stale_targets: list[str] = []
+        for name in enabled:
+            health = self.db.get_agent_health(name)
+            if (
+                str(health.get("status") or "").upper() == "ERROR"
+                and health.get("cooldown_until") is None
+            ):
+                stale_targets.append(name)
+        if not stale_targets:
+            return
+
+        async def _heal_one(agent_name: str) -> None:
+            try:
+                adapter, _ = self._get_adapter_tuple(agent_name)
+                res = await adapter.check_health(smoke=False)
+            except (ValueError, OSError, SwarmError):
+                return
+            if (
+                not self._is_teardown_active()
+                and res.found is True
+                and res.authenticated is True
+            ):
+                self.db.clear_cooldown(agent_name, lease_token=self.lease_token)
+
+        await asyncio.gather(*(_heal_one(name) for name in stale_targets))
 
     def _is_teardown_active(self) -> bool:
         return (
@@ -3281,7 +3448,7 @@ class _SwarmRuntime:
                 if self.abort_mode != "CANCEL":
                     self.abort_mode = "PAUSE_IMMEDIATE"
                     self.abort_ctrl_id = ctrl_id
-                    self._aborted_cleanup = True
+                    self._latch_aborted_cleanup()
                 else:
                     self.db.resolve_swarm_control(
                         ctrl_id,
@@ -3292,7 +3459,7 @@ class _SwarmRuntime:
             elif cmd == "CANCEL":
                 self.abort_mode = "CANCEL"
                 self.abort_ctrl_id = ctrl_id
-                self._aborted_cleanup = True
+                self._latch_aborted_cleanup()
             elif cmd == "INJECT":
                 self._apply_pending_inject(ctrl)
             elif cmd == "EDIT":
@@ -3310,7 +3477,7 @@ class _SwarmRuntime:
     async def _abort_and_finalize(self) -> SwarmRunSummary:
         """Cancel active tasks, reap PIDs boundedly, persist DB first, then best-effort git recovery."""
         mode = self.abort_mode or "PAUSE_IMMEDIATE"
-        self._aborted_cleanup = True
+        self._latch_aborted_cleanup()
 
         # 1. Cancel remaining worker/verifier asyncio tasks (bounded drain)
         _, drain_cancelled = await self._cancel_and_drain_workers(timeout=0.25)
@@ -3385,7 +3552,7 @@ class _SwarmRuntime:
 
     async def _finalize_interrupted(self, reason: str) -> SwarmRunSummary:
         """Mark active tasks/attempts `INTERRUPTED` first, then best-effort git recovery."""
-        self._aborted_cleanup = True
+        self._latch_aborted_cleanup()
         _, drain_cancelled = await self._cancel_and_drain_workers(timeout=0.25)
         if drain_cancelled:
             raise asyncio.CancelledError()
@@ -3481,7 +3648,7 @@ class _SwarmRuntime:
         deadline = time.monotonic() + max(0.0, seconds)
         while time.monotonic() < deadline:
             if self.heartbeat_task is not None and self.heartbeat_task.done():
-                self._aborted_cleanup = True
+                self._latch_aborted_cleanup()
                 me = asyncio.current_task()
                 await worktrees.abort_on_heartbeat_done(
                     self.heartbeat_task,
@@ -3508,7 +3675,7 @@ class _SwarmRuntime:
             if self.heartbeat_task is not None and (
                 self.heartbeat_task in done or self.heartbeat_task.done()
             ):
-                self._aborted_cleanup = True
+                self._latch_aborted_cleanup()
                 me = asyncio.current_task()
                 await worktrees.abort_on_heartbeat_done(
                     self.heartbeat_task,
@@ -3656,7 +3823,7 @@ class _SwarmRuntime:
                     try:
                         while not orch_task.done():
                             if self.heartbeat_task is not None and self.heartbeat_task.done():
-                                self._aborted_cleanup = True
+                                self._latch_aborted_cleanup()
                                 await worktrees.abort_on_heartbeat_done(
                                     self.heartbeat_task,
                                     {orch_task},
@@ -3688,7 +3855,7 @@ class _SwarmRuntime:
                                 await asyncio.gather(wake_wait, return_exceptions=True)
 
                             if self.heartbeat_task is not None and self.heartbeat_task in done:
-                                self._aborted_cleanup = True
+                                self._latch_aborted_cleanup()
                                 await worktrees.abort_on_heartbeat_done(
                                     self.heartbeat_task,
                                     {orch_task},
@@ -3734,9 +3901,7 @@ class _SwarmRuntime:
                         self.orch_failure_context = f"Previous orchestrator mutated integration worktree: {drift_msg}"
                         continue
             finally:
-                self.active_cli_counts[orch_agent] = max(
-                    0, self.active_cli_counts.get(orch_agent, 1) - 1
-                )
+                self._decrement_active_cli_count(orch_agent)
 
             turn_err = worktrees.record_turn_outcome(
                 db=self.db,
@@ -3888,23 +4053,33 @@ class _SwarmRuntime:
     def _select_worker_agent(self, task: dict[str, Any]) -> str | None:
         now = _utc_now()
         enabled = [name for name, prof in self.cfg.agents.items() if prof.enabled]
-        cap = self.cfg.swarm.max_concurrent_per_cli
+        if not enabled:
+            return None
+        effective_workers = [
+            name for name in enabled if name not in self.run_excluded_workers
+        ] or enabled
+        cap = self.effective_per_cli_cap
         preferred = task.get("preferred_agent")
 
-        eligible: list[tuple[int, int, int, str]] = []
-        for idx, name in enumerate(enabled):
-            if self.active_cli_counts.get(name, 0) >= cap:
-                continue
-            if self.db.get_agent_health(name, now_utc=now).get("cooldown_until") is not None:
-                continue
+        eligible: list[tuple[int, int, int, int, int, str]] = []
+        for idx, name in enumerate(effective_workers):
             busy = self.active_cli_counts.get(name, 0)
+            if busy >= cap:
+                continue
+            health = self.db.get_agent_health(name, now_utc=now)
+            if health.get("cooldown_until") is not None:
+                continue
+            health_rank = (
+                1 if str(health.get("status") or "").upper() == "ERROR" else 0
+            )
             pref_rank = 0 if preferred and name == preferred else 1
-            eligible.append((busy, pref_rank, idx, name))
+            dispatches = self.cli_dispatch_counts.get(name, 0)
+            eligible.append((health_rank, busy, pref_rank, dispatches, idx, name))
 
         if not eligible:
             return None
         eligible.sort()
-        return eligible[0][3]
+        return eligible[0][5]
 
     def _requeue_or_unfinished_task(
         self,
@@ -4140,26 +4315,40 @@ class _SwarmRuntime:
         )
 
         while True:
-            if self.abort_mode is not None:
+            if self._is_teardown_active():
                 return None
+
+            combined_exclude = excluded | self.run_excluded_verifiers
+            verifier_exclude = (
+                combined_exclude
+                if any(p not in combined_exclude for p in peer_pool)
+                else excluded
+            )
 
             verifier_agent, is_cross_cli = select_verifier_agent(
                 self.cfg,
                 self.db,
                 worker_agent=worker_agent,
-                exclude_agents=excluded,
+                exclude_agents=verifier_exclude,
                 allow_self_on_single_healthy=(is_single_cli_room or not excluded),
+                active_cli_counts=self.active_cli_counts,
+                max_concurrent_per_cli=self.effective_per_cli_cap,
             )
             if verifier_agent is None:
+                cooldown_candidates = (
+                    [n for n in peer_pool if n not in self.run_excluded_verifiers]
+                    if verifier_exclude != excluded
+                    else peer_pool
+                )
                 cooled_peers = [
-                    n for n in peer_pool
+                    n for n in cooldown_candidates
                     if self.db.get_agent_health(n).get("cooldown_until") is not None
                 ]
                 if cooled_peers:
                     can_wait, shortest = self._compute_cooldown_wait(cooled_peers)
                     if can_wait and shortest is not None:
                         await self._sleep_interruptibly(shortest + 0.05)
-                        if self.abort_mode is not None:
+                        if self._is_teardown_active():
                             return None
                         excluded -= set(cooled_peers)
                         continue
@@ -4167,6 +4356,34 @@ class _SwarmRuntime:
                     "All Tier 2 verifier CLIs failed, timed out, or exceeded cooldown budget"
                 )
                 return None
+
+            if (
+                is_cross_cli
+                and self.active_cli_counts.get(verifier_agent, 0) >= self.effective_per_cli_cap
+            ):
+                self.cli_avail_event.clear()
+                still_saturated = (
+                    self.active_cli_counts.get(verifier_agent, 0) >= self.effective_per_cli_cap
+                    and all(
+                        self.active_cli_counts.get(p, 0) >= self.effective_per_cli_cap
+                        for p in peer_pool
+                        if p not in verifier_exclude
+                        and self.db.get_agent_health(p).get("cooldown_until") is None
+                    )
+                )
+                if still_saturated:
+                    if self._is_teardown_active():
+                        return None
+                    try:
+                        await asyncio.wait_for(
+                            self.cli_avail_event.wait(),
+                            timeout=_MAX_COOLDOWN_POLL_SLICE_SEC,
+                        )
+                    except TimeoutError:
+                        pass
+                    if self._is_teardown_active():
+                        return None
+                continue
 
             if self._is_teardown_active():
                 return None
@@ -4182,7 +4399,7 @@ class _SwarmRuntime:
                 )
                 self._write_board()
                 while not failed_to_next_peer:
-                    if self.abort_mode is not None:
+                    if self._is_teardown_active():
                         return None
 
                     prof = self.cfg.agents[verifier_agent]
@@ -4205,7 +4422,7 @@ class _SwarmRuntime:
                     self.active_cli_counts[verifier_agent] = self.active_cli_counts.get(verifier_agent, 0) + 1
                     try:
                         async with self.cli_semaphores[verifier_agent]:
-                            if self.abort_mode is not None:
+                            if self._is_teardown_active():
                                 return None
                             # Re-check cooldown after acquiring semaphore in case another role hit 429
                             if self.db.get_agent_health(verifier_agent).get("cooldown_until") is not None:
@@ -4266,13 +4483,12 @@ class _SwarmRuntime:
                                     configured_effort=prof.effort,
                                     clear_on_provenance_mismatch=True,
                                 )
+                                self._record_role_turn_error("verifier", verifier_agent)
                                 excluded.add(verifier_agent)
                                 failed_to_next_peer = True
                                 break
                     finally:
-                        self.active_cli_counts[verifier_agent] = max(
-                            0, self.active_cli_counts.get(verifier_agent, 1) - 1
-                        )
+                        self._decrement_active_cli_count(verifier_agent)
 
                     turn_err = worktrees.record_turn_outcome(
                         db=self.db,
@@ -4284,6 +4500,8 @@ class _SwarmRuntime:
                         error_cls=SwarmError,
                     )
                     if turn_err is not None:
+                        if turn_res.status != "RATE_LIMITED":
+                            self._record_role_turn_error("verifier", verifier_agent)
                         excluded.add(verifier_agent)
                         failed_to_next_peer = True
                         break
@@ -4296,6 +4514,7 @@ class _SwarmRuntime:
 
                     try:
                         verdict = extract_swarm_verdict(raw_md)
+                        self._record_role_turn_success("verifier", verifier_agent)
                         verdict_obtained = True
                         return verifier_agent, is_cross_cli, verdict
                     except SwarmSchemaError:
@@ -4606,9 +4825,7 @@ class _SwarmRuntime:
         task = self.db.get_swarm_task(task_id, self.run_id)
         if task is None:
             self.slot_queue.put_nowait(slot)
-            self.active_cli_counts[worker_agent] = max(
-                0, self.active_cli_counts.get(worker_agent, 1) - 1
-            )
+            self._decrement_active_cli_count(worker_agent)
             return
 
         retry_count = int(task["retry_count"])
@@ -4625,9 +4842,7 @@ class _SwarmRuntime:
             nonlocal cli_count_held
             if cli_count_held:
                 cli_count_held = False
-                self.active_cli_counts[worker_agent] = max(
-                    0, self.active_cli_counts.get(worker_agent, 1) - 1
-                )
+                self._decrement_active_cli_count(worker_agent)
 
         def _release_slot() -> None:
             nonlocal slot_released
@@ -4782,6 +4997,7 @@ class _SwarmRuntime:
                         )
                         self._write_board()
                         return
+                    self._record_worker_dispatch(worker_agent)
                     self._emit_event(
                         stream_log_path=worker_stream_log,
                         agent_name=worker_agent,
@@ -4852,6 +5068,7 @@ class _SwarmRuntime:
                 return
 
             if turn_err is not None:
+                self._record_role_turn_error("worker", worker_agent)
                 outcome = "TIMEOUT" if turn_res.status == "TIMEOUT" else "ERROR"
                 self._finish_attempt_and_requeue_or_unfinished(
                     task_id=task_id,
@@ -4862,6 +5079,8 @@ class _SwarmRuntime:
                     tier1_status="SKIPPED",
                 )
                 return
+
+            self._record_role_turn_success("worker", worker_agent)
 
             # Step A: Pre-test diff validation and branch commit BEFORE Tier 1
             prior_oos = self._collect_prior_oos_failures(task, task_id)
@@ -5227,6 +5446,7 @@ class _SwarmRuntime:
         """Dispatch dependency- & scope-ready `QUEUED` tasks; return `(dispatched, all_cooled_down)`."""
         run = self.db.get_swarm_run(self.run_id)
         if run is None or run["status"] == "PAUSING":
+            self._last_dispatch_saw_ready = False
             return 0, False
 
         tasks = self.db.list_swarm_tasks(self.run_id)
@@ -5283,15 +5503,19 @@ class _SwarmRuntime:
             dispatched += 1
             self.cycle_dispatched = True
 
+        self._last_dispatch_saw_ready = saw_ready_task
         if dispatched > 0:
             self._write_board()
 
         if dispatched == 0 and saw_ready_task and not self.active_worker_tasks:
             now = _utc_now()
             enabled = [name for name, prof in self.cfg.agents.items() if prof.enabled]
-            all_cooled = all(
+            effective_workers = [
+                name for name in enabled if name not in self.run_excluded_workers
+            ] or enabled
+            all_cooled = bool(effective_workers) and all(
                 self.db.get_agent_health(name, now_utc=now).get("cooldown_until") is not None
-                for name in enabled
+                for name in effective_workers
             )
             return 0, all_cooled
         return dispatched, False
@@ -5349,7 +5573,7 @@ class _SwarmRuntime:
             await asyncio.gather(wake_wait, return_exceptions=True)
 
         if self.heartbeat_task is not None and self.heartbeat_task in done:
-            self._aborted_cleanup = True
+            self._latch_aborted_cleanup()
             await worktrees.abort_on_heartbeat_done(
                 self.heartbeat_task,
                 set(self.active_worker_tasks),
@@ -5385,6 +5609,11 @@ class _SwarmRuntime:
             if self.abort_mode is not None:
                 return await self._abort_and_finalize()
 
+            await self._auto_heal_stale_error_agents()
+            self._process_pending_controls()
+            if self.abort_mode is not None:
+                return await self._abort_and_finalize()
+
             # Cycle 0 planning ONLY when cycle_count == 0 and len(existing_tasks) == 0
             existing_tasks = self.db.list_swarm_tasks(self.run_id)
             if self.cycle_count == 0 and len(existing_tasks) == 0:
@@ -5404,7 +5633,7 @@ class _SwarmRuntime:
 
             while True:
                 if self.heartbeat_task.done():
-                    self._aborted_cleanup = True
+                    self._latch_aborted_cleanup()
                     await worktrees.abort_on_heartbeat_done(
                         self.heartbeat_task,
                         set(self.active_worker_tasks),
@@ -5427,10 +5656,13 @@ class _SwarmRuntime:
                 run_status = str(run_row["status"])
 
                 if run_status != "PAUSING" and self.limit_interrupted_reason is None:
-                    _, all_cooled = self._dispatch_ready_tasks()
+                    dispatched, all_cooled = self._dispatch_ready_tasks()
                     if all_cooled:
                         enabled = [n for n, p in self.cfg.agents.items() if p.enabled]
-                        can_wait, shortest = self._compute_cooldown_wait(enabled)
+                        effective_workers = [
+                            n for n in enabled if n not in self.run_excluded_workers
+                        ] or enabled
+                        can_wait, shortest = self._compute_cooldown_wait(effective_workers)
                         if can_wait and shortest is not None:
                             await self._sleep_interruptibly(shortest + 0.05)
                             continue
@@ -5439,6 +5671,14 @@ class _SwarmRuntime:
                             if shortest is not None
                             else "All enabled CLIs in cooldown"
                         )
+                    if (
+                        dispatched == 0
+                        and self._last_dispatch_saw_ready
+                        and not self.active_worker_tasks
+                        and self.limit_interrupted_reason is None
+                    ):
+                        await self._sleep_interruptibly(0.5)
+                        continue
 
                 if self.limit_interrupted_reason is not None and not self.active_worker_tasks:
                     return await self._finalize_interrupted(self.limit_interrupted_reason)
@@ -5537,7 +5777,7 @@ class _SwarmRuntime:
                         )
         finally:
             self.teardown_start = time.monotonic()
-            self._aborted_cleanup = True
+            self._latch_aborted_cleanup()
             if self.heartbeat_task is not None:
                 try:
                     if not self.heartbeat_task.done():

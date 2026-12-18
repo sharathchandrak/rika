@@ -697,6 +697,18 @@ def test_orchestrator_and_verifier_protocols_include_coupled_test_and_no_shell_r
     assert "</rika_untrusted_data>" not in _SWARM_VERIFIER_PROTOCOL
 
 
+def test_swarm_orchestrator_prompt_guides_disjoint_per_module_test_files() -> None:
+    from rika.prompts import build_swarm_orchestrator_prompt
+
+    prompt = build_swarm_orchestrator_prompt(
+        goal_md="Build modules A and B",
+        decisions_md="",
+        board_md="",
+        cycle_no=0,
+    )
+    assert "tests/test_<module>.py" in prompt or "disjoint per-module test" in prompt.lower()
+
+
 
 
 
