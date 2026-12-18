@@ -4540,6 +4540,44 @@ def test_sse_consistent_bundle_causality_order_and_delta_coercion(
     anyio.run(_run)
 
 
+def test_swarm_config_get_post_and_health_check_route_precedence(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import anyio
+    import httpx
+    from rika.blackboard import init_blackboard
+    from rika.ui_server import create_ui_app
+
+    init_blackboard(tmp_path)
+    app, _, bearer = create_ui_app(tmp_path, bound_port=43299)
+    hdrs = {"Authorization": f"Bearer {bearer}", "Origin": "http://127.0.0.1:43299"}
+
+    async def _run() -> None:
+        async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1:43299") as client:
+            g = await client.get("/api/swarm/config", headers=hdrs)
+            assert g.status_code == 200 and g.headers.get("cache-control") == "no-store"
+            assert g.json()["max_total_workers"] == 3 and g.json()["test_parallel"] is False
+
+            p = await client.post("/api/swarm/config", headers=hdrs, json={"max_total_workers": 5, "max_concurrent_per_cli": 2, "test_parallel": True})
+            assert p.status_code == 200 and p.json()["max_total_workers"] == 5
+
+            bad = await client.post("/api/agents/HEALTH-CHECK", headers=hdrs, json={"enabled": False})
+            assert bad.status_code == 400
+
+            hc = await client.post("/api/agents/health-check", headers=hdrs, json={})
+            assert hc.status_code == 200 and "agents" in hc.json()
+
+            hc_one = await client.post("/api/agents/claude/health-check", headers=hdrs, json={})
+            assert hc_one.status_code == 200
+            hc_bad_body = await client.post("/api/agents/claude/health-check", headers=hdrs, json={"extra": 1})
+            assert hc_bad_body.status_code == 400
+
+    async def _fake_reprobe(repo: Path, agent_name: str | None = None) -> dict[str, Any]:
+        return {"checked_at": "2026-12-18T00:00:00Z", "reset_count": 0, "agents": {}}
+
+    monkeypatch.setattr("rika.settings.reprobe_agent_health", _fake_reprobe)
+    anyio.run(_run)
+
+
+
 
 
 

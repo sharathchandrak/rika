@@ -1389,4 +1389,54 @@ def test_cli_handled_error_specs_cover_query_error_and_sqlite_error(
     assert "Traceback" not in s_res.output
 
 
+def test_cli_swarm_config_and_doctor_reset_health(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    import json as _json
+    import os
+    from typer.testing import CliRunner
+    from rika.adapters import AdapterHealth
+    from rika.blackboard import init_blackboard
+    from rika.cli import app as cli_app
+    from rika.db import Database
+    from rika.proc import get_process_create_time
+
+    init_blackboard(tmp_path)
+    sub = tmp_path / "pkg"
+    sub.mkdir()
+    runner = CliRunner()
+
+    # CWD == repo_root required for mutating/reset CLI commands (consistent with status --clear-cooldown)
+    monkeypatch.chdir(sub)
+    r_sub = runner.invoke(cli_app, ["doctor", "--reset-health"])
+    assert r_sub.exit_code == 1
+
+    monkeypatch.chdir(tmp_path)
+    r1 = runner.invoke(cli_app, ["swarm", "config", "--max-workers", "4", "--max-concurrent-per-cli", "2", "--test-parallel", "--json"])
+    assert r1.exit_code == 0, r1.output
+    data = _json.loads(r1.output)
+    assert data["max_total_workers"] == 4 and data["max_concurrent_per_cli"] == 2 and data["test_parallel"] is True
+
+    r_bad_workers = runner.invoke(cli_app, ["swarm", "start", "Goal", "--max-workers", "7"])
+    assert r_bad_workers.exit_code != 0
+
+    db = Database(tmp_path / ".rika" / "state.sqlite")
+    with db.lease_session("t", os.getpid(), get_process_create_time(os.getpid())) as tok:
+        db.set_agent_health("claude", "ERROR", last_error="timeout", lease_token=tok)
+        db.set_agent_health("codex", "ERROR", last_error="auth err", lease_token=tok)
+
+    async def _fake_probes(cfg: Any, smoke: bool, smoke_timeout_sec: int = 90) -> dict[str, tuple[AdapterHealth | None, str | None]]:
+        return {
+            "agy": (AdapterHealth(agent_name="agy", found=True, binary_path="/bin/agy", version="1", authenticated=True, detail="ok"), None),
+            "claude": (AdapterHealth(agent_name="claude", found=True, binary_path="/bin/claude", version="1", authenticated=True, detail="ok"), None),
+            "codex": (AdapterHealth(agent_name="codex", found=True, binary_path="/bin/codex", version="1", authenticated=False, detail="unauth"), None),
+        }
+
+    monkeypatch.setattr("rika.cli._probe_enabled_adapters", _fake_probes)
+    r2 = runner.invoke(cli_app, ["doctor", "--reset-health"])
+    assert r2.exit_code == 0, r2.output
+    assert "Reset health to READY" in r2.output
+    assert db.get_agent_health("claude")["status"] == "READY"
+    assert db.get_agent_health("codex")["status"] == "ERROR"  # auth=False not cleared
+
+
+
 

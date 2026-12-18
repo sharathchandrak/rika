@@ -44,7 +44,12 @@ from rika import queries, settings
 from rika.bakeoff import BakeoffError, run_bakeoff, run_clean
 from rika.blackboard import get_staging_root, redact_secrets
 from rika.cleanliness import CleanlinessError
-from rika.config import AGENT_NAME_RE, load_config
+from rika.config import (
+    AGENT_NAME_RE,
+    MAX_CONCURRENT_PER_CLI_CAP,
+    MAX_TOTAL_WORKERS_CAP,
+    load_config,
+)
 from rika.db import Database, LeaseError, PhaseTransitionError, ReadOnlyDatabase
 from rika.fs_safety import SymlinkEscapeError, is_link_or_junction
 from rika.lock import LockError, run_lock
@@ -801,7 +806,7 @@ class _SwarmStartPayload(BaseModel):
     from_brief: bool = False
     orchestrator_agent: str | None = None
     verifier_agent: str | None = None
-    max_workers: int | None = Field(default=None, ge=1)
+    max_workers: int | None = Field(default=None, ge=1, le=MAX_TOTAL_WORKERS_CAP)
     review_plan: bool = False
     allow_dirty: bool = False
 
@@ -821,14 +826,21 @@ class _SwarmConfigPayload(BaseModel):
 
     orchestrator_agent: str | None = None
     verifier_agent: str | None = None
-    max_concurrent_per_cli: int | None = Field(default=None, ge=1)
+    max_concurrent_per_cli: int | None = Field(
+        default=None, ge=1, le=MAX_CONCURRENT_PER_CLI_CAP
+    )
+    max_total_workers: int | None = Field(
+        default=None, ge=1, le=MAX_TOTAL_WORKERS_CAP
+    )
+    test_parallel: bool | None = None
 
     @model_validator(mode="after")
     def _validate_fields(self) -> _SwarmConfigPayload:
         if not self.model_fields_set:
             raise ValueError(
-                "At least one of 'orchestrator_agent', 'verifier_agent', or "
-                "'max_concurrent_per_cli' must be provided."
+                "At least one of 'orchestrator_agent', 'verifier_agent', "
+                "'max_concurrent_per_cli', 'max_total_workers', or 'test_parallel' "
+                "must be provided."
             )
         for field_name in self.model_fields_set:
             if getattr(self, field_name) is None:
@@ -1219,6 +1231,8 @@ def create_ui_app(
                 raise ValueError(
                     "Path parameter 'agent_name' must match ^[A-Za-z0-9_-]+$."
                 )
+            if agent_name.lower() in ("health-check", "rika"):
+                raise ValueError(f"Agent name '{agent_name}' is reserved.")
             parsed = _AgentUpdatePayload.model_validate(payload)
             kwargs: dict[str, Any] = {}
             if "enabled" in parsed.model_fields_set:
@@ -1234,6 +1248,31 @@ def create_ui_app(
             )
 
         return await _run_post_action(request, _exec)
+
+    async def reprobe_all_agents_endpoint(request: Request) -> Response:
+        try:
+            _EmptyPayload.model_validate(await _parse_json_object(request))
+            result = await settings.reprobe_agent_health(
+                resolved_repo, agent_name=None
+            )
+        except _POST_ERRORS as exc:
+            return _error_response_for_exception(exc)
+        return JSONResponse(_redact_json_value(result), status_code=200)
+
+    async def reprobe_agent_endpoint(request: Request) -> Response:
+        agent_name = str(request.path_params.get("agent_name", ""))
+        try:
+            _EmptyPayload.model_validate(await _parse_json_object(request))
+            if not agent_name or AGENT_NAME_RE.fullmatch(agent_name) is None:
+                raise ValueError(
+                    "Path parameter 'agent_name' must match ^[A-Za-z0-9_-]+$."
+                )
+            result = await settings.reprobe_agent_health(
+                resolved_repo, agent_name=agent_name
+            )
+        except _POST_ERRORS as exc:
+            return _error_response_for_exception(exc)
+        return JSONResponse(_redact_json_value(result), status_code=200)
 
     def _promote_disk_cache(
         fp_disk: settings.DiscoveryFingerprint,
@@ -1646,6 +1685,16 @@ def create_ui_app(
         )
 
     async def swarm_config_endpoint(request: Request) -> Response:
+        if request.method == "GET":
+            try:
+                cfg_payload = await anyio.to_thread.run_sync(
+                    queries.read_swarm_config, resolved_repo
+                )
+            except _STATE_QUERY_ERRORS as exc:
+                return _error_response_for_exception(exc)
+            return JSONResponse(
+                cfg_payload, status_code=200, headers={"Cache-Control": "no-store"}
+            )
         return await _run_swarm_control(
             request,
             _SwarmConfigPayload,
@@ -1654,6 +1703,8 @@ def create_ui_app(
                 orchestrator_agent=parsed.orchestrator_agent,
                 verifier_agent=parsed.verifier_agent,
                 max_concurrent_per_cli=parsed.max_concurrent_per_cli,
+                max_total_workers=parsed.max_total_workers,
+                test_parallel=parsed.test_parallel,
             ),
             wake=False,
         )
@@ -1831,7 +1882,7 @@ def create_ui_app(
         Route("/api/swarm/pause", swarm_pause_endpoint, methods=["POST"]),
         Route("/api/swarm/resume", swarm_resume_endpoint, methods=["POST"]),
         Route("/api/swarm/cancel", swarm_cancel_endpoint, methods=["POST"]),
-        Route("/api/swarm/config", swarm_config_endpoint, methods=["POST"]),
+        Route("/api/swarm/config", swarm_config_endpoint, methods=["GET", "POST"]),
         Route("/api/swarm/tasks", swarm_inject_endpoint, methods=["POST"]),
         Route("/api/swarm/tasks/{task_id:int}", swarm_edit_endpoint, methods=["PATCH"]),
         Route(
@@ -1863,7 +1914,17 @@ def create_ui_app(
         Route("/api/retry", retry_endpoint, methods=["POST"]),
         Route("/api/bakeoff", bakeoff_endpoint, methods=["POST"]),
         Route("/api/clean", clean_endpoint, methods=["POST"]),
+        Route(
+            "/api/agents/health-check",
+            reprobe_all_agents_endpoint,
+            methods=["POST"],
+        ),
         Route("/api/agents/{agent_name}", update_agent_endpoint, methods=["POST"]),
+        Route(
+            "/api/agents/{agent_name}/health-check",
+            reprobe_agent_endpoint,
+            methods=["POST"],
+        ),
         Route("/api/models/discover", discover_models_endpoint, methods=["POST"]),
         Mount(
             "/static",

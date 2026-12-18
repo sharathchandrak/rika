@@ -673,3 +673,70 @@ def test_discover_domain_models_offloads_config_and_cache_writes_from_event_loop
     assert payload["agents"]["agy"]["default_model"] == "gemini-4-neon"
 
 
+def test_reprobe_agent_health_preserves_active_cooldown_and_zero_write_fast_path(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import anyio
+    import os
+    from datetime import datetime, timedelta, timezone
+    from rika.adapters import AdapterHealth
+    from rika.blackboard import init_blackboard
+    from rika.db import Database, LeaseError
+    from rika.proc import get_process_create_time
+    from rika.settings import reprobe_agent_health
+
+    init_blackboard(tmp_path)
+    db = Database(tmp_path / ".rika" / "state.sqlite")
+    pid = os.getpid()
+    ctime = get_process_create_time(pid)
+    now = datetime.now(timezone.utc)
+    past = (now - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    future = (now + timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with db.lease_session("t", pid, ctime) as tok:
+        db.set_agent_health("agy", "ERROR", last_error="timeout", reported_model="m1", lease_token=tok)
+        db.set_agent_health("codex", "RATE_LIMITED", cooldown_until=past, last_error="old 429", lease_token=tok)
+        db.set_agent_health("claude", "RATE_LIMITED", cooldown_until=future, last_error="live 429", lease_token=tok)
+
+    class _FakeAdapter:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        async def check_health(self, *, smoke: bool = False, smoke_timeout_sec: int = 90) -> AdapterHealth:
+            assert smoke is False
+            return AdapterHealth(agent_name=self.name, found=True, binary_path=f"/bin/{self.name}", version="1.0", authenticated=True, detail="authenticated")
+
+    monkeypatch.setattr("rika.settings.get_adapter", lambda name, prof, default_cooldown_sec=300: _FakeAdapter(name))
+    res = anyio.run(reprobe_agent_health, tmp_path, None)
+    assert res["reset_count"] == 2
+    assert res["agents"]["agy"]["reset"] is True
+    assert res["agents"]["codex"]["reset"] is True
+    assert res["agents"]["claude"]["reset"] is False
+    assert db.get_agent_health("agy")["reported_model"] == "m1"
+    assert db.get_agent_health("claude")["status"] == "RATE_LIMITED"  # active cooldown preserved
+
+    # Clean DB rows -> zero-write fast path (succeeds even while another live-PID lease is active!)
+    with db.lease_session("other", pid, ctime):
+        res_clean = anyio.run(reprobe_agent_health, tmp_path, "agy")
+        assert res_clean["reset_count"] == 0 and res_clean["agents"]["agy"]["ok"] is True
+
+    # Pre-probe 409 when live-PID lease active + clearable dirty row; auth=False never resets
+    with db.lease_session("other", pid, ctime) as tok2:
+        db.set_agent_health("agy", "ERROR", last_error="err", lease_token=tok2)
+        with pytest.raises(LeaseError):
+            anyio.run(reprobe_agent_health, tmp_path, "agy")
+
+    class _UnauthAdapter:
+        async def check_health(self, *, smoke: bool = False, smoke_timeout_sec: int = 90) -> AdapterHealth:
+            return AdapterHealth(agent_name="agy", found=True, binary_path="/bin/agy", version="1.0", authenticated=False, detail="auth expired")
+
+    monkeypatch.setattr("rika.settings.get_adapter", lambda name, prof, default_cooldown_sec=300: _UnauthAdapter())
+    res_fail = anyio.run(reprobe_agent_health, tmp_path, "agy")
+    assert res_fail["reset_count"] == 0 and res_fail["agents"]["agy"]["ok"] is False and db.get_agent_health("agy")["status"] == "ERROR"
+
+    with pytest.raises(ValueError, match="reserved"):
+        anyio.run(reprobe_agent_health, tmp_path, "HEALTH-CHECK")
+    with pytest.raises(KeyError):
+        anyio.run(reprobe_agent_health, tmp_path, "missing_agent")
+
+
+

@@ -30,7 +30,7 @@ from rika.config import (
     get_supported_efforts,
     save_config,
 )
-from rika.db import Database
+from rika.db import Database, LeaseError, ReadOnlyDatabase
 from rika.fs_safety import (
     SymlinkEscapeError,
     assert_contained_dir,
@@ -481,6 +481,8 @@ def _validate_agent_update_args(
         raise ValueError(
             "Parameter 'agent_name' must match ^[A-Za-z0-9_-]+$."
         )
+    if agent_name.lower() in ("health-check", "rika"):
+        raise ValueError(f"Agent name '{agent_name}' is reserved.")
     if enabled is _UNSET and model is _UNSET and effort is _UNSET:
         raise ValueError("At least one of 'enabled', 'model', or 'effort' must be provided.")
     if enabled is not _UNSET and not isinstance(enabled, bool):
@@ -738,12 +740,210 @@ async def discover_domain_models(
     return fingerprint, payload
 
 
+def clear_agent_health_rows(
+    repo_root: Path,
+    targets: list[str] | str,
+    *,
+    lease_command: str = "health_check",
+    reconcile_recovery: bool = False,
+    preserve_active_cooldown: bool = True,
+) -> dict[str, Any]:
+    """Clear dirty `agent_health` rows under a domain lease, with optional zero-write fast path."""
+    is_all = isinstance(targets, str) and targets == "all"
+    if isinstance(targets, str):
+        target_list = [] if is_all else [targets]
+    else:
+        target_list = list(dict.fromkeys(targets))
+
+    _, _, _, db_path, _ = queries.prepare_domain_config(repo_root)
+
+    if not reconcile_recovery:
+        if not is_all and not target_list:
+            return {"cleared_count": 0, "cleared_agents": []}
+        ro_db = ReadOnlyDatabase(db_path)
+        dirty_before = ro_db.list_dirty_agent_names(
+            None if is_all else target_list,
+            include_active_cooldown=not preserve_active_cooldown,
+        )
+        if not dirty_before:
+            return {"cleared_count": 0, "cleared_agents": []}
+
+    db = Database(db_path)
+    if reconcile_recovery:
+        db.reconcile_startup_recovery(reap_process_tree)
+
+    cleared_count = 0
+    cleared_agents: list[str] = []
+    with db.lease_session(
+        lease_command,
+        os.getpid(),
+        get_process_create_time(os.getpid()),
+        ttl_sec=30,
+    ) as lease_token:
+        ro_db = ReadOnlyDatabase(db_path)
+        now_utc = datetime.now(timezone.utc)
+        live_dirty = ro_db.list_dirty_agent_names(
+            None if is_all else target_list,
+            include_active_cooldown=not preserve_active_cooldown,
+            now_utc=now_utc,
+        )
+        if is_all:
+            if not preserve_active_cooldown:
+                cleared_count = db.clear_cooldown("all", lease_token=lease_token)
+                cleared_agents = sorted(live_dirty) if cleared_count > 0 else []
+            else:
+                for agent_name in sorted(live_dirty):
+                    updated = db.clear_cooldown(agent_name, lease_token=lease_token)
+                    if updated > 0:
+                        cleared_count += updated
+                        cleared_agents.append(agent_name)
+        else:
+            for agent_name in target_list:
+                if agent_name not in live_dirty:
+                    continue
+                updated = db.clear_cooldown(agent_name, lease_token=lease_token)
+                if updated > 0:
+                    cleared_count += updated
+                    cleared_agents.append(agent_name)
+
+    return {
+        "cleared_count": cleared_count,
+        "cleared_agents": cleared_agents,
+    }
+
+
+async def reprobe_agent_health(
+    repo_root: Path,
+    agent_name: str | None = None,
+) -> dict[str, Any]:
+    """Run zero-token health probes (`smoke=False`) and reset clearable dirty rows when healthy."""
+    if agent_name is not None:
+        if (
+            not isinstance(agent_name, str)
+            or not agent_name
+            or AGENT_NAME_RE.fullmatch(agent_name) is None
+        ):
+            raise ValueError("Parameter 'agent_name' must match ^[A-Za-z0-9_-]+$.")
+        if agent_name.lower() in ("health-check", "rika"):
+            raise ValueError(f"Agent name '{agent_name}' is reserved.")
+
+    _, _, _, db_path, cfg = await asyncio.to_thread(queries.prepare_domain_config, repo_root)
+
+    if agent_name is not None:
+        if agent_name not in cfg.agents:
+            raise KeyError(f"Unknown agent '{agent_name}'.")
+        target_names = [agent_name]
+    else:
+        target_names = list(cfg.agents.keys())
+
+    enabled_targets = [name for name in target_names if cfg.agents[name].enabled]
+
+    def _pre_probe_guard() -> set[str]:
+        ro_db = ReadOnlyDatabase(db_path)
+        dirty = ro_db.list_dirty_agent_names(
+            enabled_targets,
+            include_active_cooldown=False,
+        )
+        if dirty and ro_db.is_lease_active():
+            raise LeaseError(
+                "Cannot reset agent health while another command holds the domain lease."
+            )
+        return dirty
+
+    clearable_dirty = await asyncio.to_thread(_pre_probe_guard)
+
+    async def _probe_target(name: str, profile: AgentProfileConfig) -> dict[str, Any]:
+        if not profile.enabled:
+            return {
+                "agent_name": name,
+                "adapter": profile.adapter,
+                "enabled": False,
+                "found": False,
+                "authenticated": None,
+                "version": None,
+                "ok": False,
+                "reset": False,
+                "detail": "Disabled in config.toml",
+            }
+        try:
+            adapter = get_adapter(
+                name,
+                profile,
+                default_cooldown_sec=cfg.room.default_cooldown_sec,
+            )
+            health = await adapter.check_health(smoke=False)
+        except (ValueError, OSError) as exc:
+            return {
+                "agent_name": name,
+                "adapter": profile.adapter,
+                "enabled": True,
+                "found": False,
+                "authenticated": None,
+                "version": None,
+                "ok": False,
+                "reset": False,
+                "detail": redact_secrets(str(exc)),
+            }
+
+        ok = health.found is True and health.authenticated is True
+        return {
+            "agent_name": name,
+            "adapter": profile.adapter,
+            "enabled": True,
+            "found": bool(health.found),
+            "authenticated": health.authenticated,
+            "version": health.version,
+            "ok": ok,
+            "reset": False,
+            "detail": redact_secrets(health.detail) if health.detail else "",
+        }
+
+    probe_results = await asyncio.gather(
+        *(_probe_target(name, cfg.agents[name]) for name in target_names)
+    )
+
+    passed_dirty = [
+        entry["agent_name"]
+        for entry in probe_results
+        if entry["ok"] and entry["agent_name"] in clearable_dirty
+    ]
+    reset_agents: set[str] = set()
+    if passed_dirty:
+        clear_res = await asyncio.to_thread(
+            clear_agent_health_rows,
+            repo_root,
+            passed_dirty,
+            lease_command="health_check",
+            reconcile_recovery=False,
+            preserve_active_cooldown=True,
+        )
+        reset_agents = set(clear_res["cleared_agents"])
+
+    agents_by_name: dict[str, dict[str, Any]] = {}
+    for entry in probe_results:
+        name = entry["agent_name"]
+        if name in reset_agents:
+            entry["reset"] = True
+        agents_by_name[name] = entry
+
+    ordered_agents = {
+        name: agents_by_name[name] for name in target_names if name in agents_by_name
+    }
+    return {
+        "checked_at": utc_now_iso(),
+        "reset_count": len(reset_agents),
+        "agents": ordered_agents,
+    }
+
+
 __all__ = [
     "_UNSET",
     "DiscoveryFingerprint",
+    "clear_agent_health_rows",
     "compute_binary_cache_key",
     "compute_discovery_fingerprint",
     "discover_domain_models",
     "read_cached_domain_models",
+    "reprobe_agent_health",
     "update_agent_settings",
 ]

@@ -85,6 +85,9 @@ _LAZY_EXPORTS: dict[str, tuple[str, str | None]] = {
     "promote_swarm": ("rika.swarm", "promote_swarm"),
     "resume_swarm": ("rika.swarm", "resume_swarm"),
     "start_swarm": ("rika.swarm", "start_swarm"),
+    "update_swarm_config": ("rika.swarm", "update_swarm_config"),
+    "settings": ("rika.settings", None),
+    "SymlinkEscapeError": ("rika.fs_safety", "SymlinkEscapeError"),
     "get_process_create_time": ("rika.proc", "get_process_create_time"),
     "reap_process_tree": ("rika.proc", "reap_process_tree"),
     "UiServerError": ("rika.ui_server", "UiServerError"),
@@ -280,12 +283,28 @@ def doctor(
             help="Per-adapter smoke turn timeout in seconds (defaults to room.smoke_timeout_sec).",
         ),
     ] = None,
+    reset_health: bool = typer.Option(
+        False,
+        "--reset-health",
+        help="Reset agent_health rows to READY for enabled adapters that pass probes (preserves active 429 cooldowns).",
+    ),
 ) -> None:
-    """Verify git and configured agent CLI binaries without mutating domain state."""
+    """Verify git and configured agent CLI binaries (and optionally reset healthy agents to READY)."""
     _reject_if_nested("doctor")
-    rika_dir = Path.cwd() / ".rika"
     queries_mod = _lazy("queries")
     query_error_cls = queries_mod.QueryError
+    repo_root = Path.cwd()
+    if reset_health:
+        room_not_init_cls = queries_mod.RoomNotInitializedError
+        try:
+            repo_root = queries_mod.resolve_repo_root(pinned_repo=repo_root)
+        except room_not_init_cls as exc:
+            typer.echo(str(exc), err=True)
+            raise typer.Exit(code=1) from exc
+        except query_error_cls as exc:
+            typer.echo(f"Domain state error: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+    rika_dir = repo_root / ".rika"
     try:
         cfg = queries_mod.load_optional_config(rika_dir)
     except (query_error_cls, OSError, ValueError, tomllib.TOMLDecodeError) as exc:
@@ -305,6 +324,7 @@ def doctor(
     )
 
     any_smoke_failed = False
+    passed_agents: list[str] = []
     typer.echo("agents:")
     for name, profile in cfg.agents.items():
         cfg_suffix = _format_profile_model_effort_suffix(
@@ -334,8 +354,37 @@ def doctor(
             f"  {name}: FOUND path={health.binary_path} version={version_str} "
             f"{auth_str}{model_effort_suffix}{detail_suffix}"
         )
-        if smoke and _smoke_failed(health, probe_error):
+        smoke_err = _smoke_failed(health, probe_error) if smoke else False
+        if smoke and smoke_err:
             any_smoke_failed = True
+        if health.authenticated is True and not smoke_err:
+            passed_agents.append(name)
+
+    if reset_health:
+        settings_mod = _lazy("settings")
+        lease_error_cls = _lazy("LeaseError")
+        symlink_escape_cls = _lazy("SymlinkEscapeError")
+        try:
+            clear_res = settings_mod.clear_agent_health_rows(
+                repo_root,
+                passed_agents,
+                lease_command="doctor",
+                reconcile_recovery=True,
+                preserve_active_cooldown=True,
+            )
+        except (
+            lease_error_cls,
+            query_error_cls,
+            symlink_escape_cls,
+            sqlite3.Error,
+            OSError,
+        ) as exc:
+            typer.echo(f"Failed to reset agent health: {exc}", err=True)
+            raise typer.Exit(code=1) from exc
+        cleared_agents = clear_res["cleared_agents"]
+        cleared_count = int(clear_res["cleared_count"])
+        targets_str = ", ".join(cleared_agents) if cleared_agents else "none"
+        typer.echo(f"Reset health to READY for {cleared_count} agent(s): {targets_str}")
 
     if smoke and any_smoke_failed:
         raise typer.Exit(code=1)
@@ -376,10 +425,9 @@ def status(
             raise typer.Exit(code=1) from exc
 
         ro_db_cls = _lazy("ReadOnlyDatabase")
-        db_cls = _lazy("Database")
         lease_error_cls = _lazy("LeaseError")
-        reap_fn = _lazy("reap_process_tree")
-        create_time_fn = _lazy("get_process_create_time")
+        symlink_escape_cls = _lazy("SymlinkEscapeError")
+        settings_mod = _lazy("settings")
 
         ro_db = ro_db_cls(db_path)
         try:
@@ -401,19 +449,13 @@ def status(
             )
             raise typer.Exit(code=1)
 
-        db = db_cls(db_path)
         try:
-            db.reconcile_startup_recovery(reap_fn)
-        except (sqlite3.Error, OSError) as exc:
-            typer.echo(f"Domain state error: {exc}", err=True)
-            raise typer.Exit(code=1) from exc
-
-        try:
-            lease_token = db.acquire_lease(
-                "status",
-                os.getpid(),
-                create_time_fn(os.getpid()),
-                ttl_sec=30,
+            clear_res = settings_mod.clear_agent_health_rows(
+                resolved_root,
+                clear_cooldown,
+                lease_command="status",
+                reconcile_recovery=True,
+                preserve_active_cooldown=False,
             )
         except lease_error_cls as exc:
             typer.echo(
@@ -421,18 +463,11 @@ def status(
                 err=True,
             )
             raise typer.Exit(code=1) from exc
-
-        try:
-            cleared_count = db.clear_cooldown(clear_cooldown, lease_token=lease_token)
-        except lease_error_cls as exc:
-            typer.echo(f"Failed to clear cooldown: {exc}", err=True)
+        except (query_error_cls, symlink_escape_cls, sqlite3.Error, OSError) as exc:
+            typer.echo(f"Domain state error: {exc}", err=True)
             raise typer.Exit(code=1) from exc
-        finally:
-            try:
-                db.release_lease(lease_token)
-            except lease_error_cls:
-                pass
 
+        cleared_count = int(clear_res["cleared_count"])
         typer.echo(
             f"Cleared cooldown for '{clear_cooldown}' ({cleared_count} record(s) updated)."
         )
@@ -898,7 +933,8 @@ def swarm_start(
         typer.Option(
             "--max-workers",
             min=1,
-            help="Override maximum concurrent worker slots.",
+            max=6,
+            help="Override maximum concurrent worker slots (1-6).",
         ),
     ] = None,
     review_plan: Annotated[
@@ -1177,6 +1213,90 @@ def swarm_clean() -> None:
     _reject_if_nested("swarm clean")
     summary = _run_cli_action(lambda: _lazy("clean_swarm")(Path.cwd()))
     _echo_swarm_clean_summary(summary)
+
+
+@swarm_app.command("config")
+def swarm_config(
+    orchestrator: Annotated[
+        str | None,
+        typer.Option(
+            "--orchestrator",
+            help="Set configured orchestrator agent name.",
+        ),
+    ] = None,
+    verifier: Annotated[
+        str | None,
+        typer.Option(
+            "--verifier",
+            help="Set configured default verifier agent name.",
+        ),
+    ] = None,
+    max_workers: Annotated[
+        int | None,
+        typer.Option(
+            "--max-workers",
+            min=1,
+            max=6,
+            help="Set maximum concurrent worker slots (1-6).",
+        ),
+    ] = None,
+    max_concurrent_per_cli: Annotated[
+        int | None,
+        typer.Option(
+            "--max-concurrent-per-cli",
+            min=1,
+            max=4,
+            help="Set maximum concurrent turns per CLI (1-4).",
+        ),
+    ] = None,
+    test_parallel: Annotated[
+        bool | None,
+        typer.Option(
+            "--test-parallel/--no-test-parallel",
+            help="Enable or disable parallel Tier-1 checks across worktrees.",
+        ),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option(
+            "--json",
+            help="Emit machine-readable swarm config JSON.",
+        ),
+    ] = False,
+) -> None:
+    """Read or update `[swarm]` and `[bakeoff].test_parallel` configuration."""
+    _reject_if_nested("swarm config")
+    if (
+        orchestrator is None
+        and verifier is None
+        and max_workers is None
+        and max_concurrent_per_cli is None
+        and test_parallel is None
+    ):
+        cfg_dict = _run_cli_action(
+            lambda: _lazy("queries").read_swarm_config(Path.cwd())
+        )
+    else:
+        cfg_dict = _run_cli_action(
+            lambda: _lazy("update_swarm_config")(
+                Path.cwd(),
+                orchestrator_agent=orchestrator,
+                verifier_agent=verifier,
+                max_concurrent_per_cli=max_concurrent_per_cli,
+                max_total_workers=max_workers,
+                test_parallel=test_parallel,
+            )
+        )
+    if json_output:
+        typer.echo(json.dumps(cfg_dict, indent=2))
+        return
+    typer.echo(
+        f"Swarm config: orchestrator={cfg_dict['orchestrator_agent']} "
+        f"verifier={cfg_dict['verifier_agent']} "
+        f"max_total_workers={cfg_dict['max_total_workers']} "
+        f"max_concurrent_per_cli={cfg_dict['max_concurrent_per_cli']} "
+        f"test_parallel={bool(cfg_dict['test_parallel'])}"
+    )
 
 
 @memory_app.command("list")
