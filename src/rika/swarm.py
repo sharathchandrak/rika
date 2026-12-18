@@ -1259,6 +1259,11 @@ def reconcile_swarm_git_recovery(
             pass
 
 
+def _agent_health_rank(health: dict[str, Any]) -> int:
+    """Rank healthy agents (`0`) strictly ahead of `ERROR` agents (`1`)."""
+    return 1 if str(health.get("status") or "").upper() == "ERROR" else 0
+
+
 def select_verifier_agent(
     cfg: RikaConfig,
     db: Database,
@@ -1294,11 +1299,7 @@ def select_verifier_agent(
     for idx, peer in enumerate(enabled_agents):
         if peer == worker_agent or peer not in healthy_set or peer in excluded:
             continue
-        health_rank = (
-            1
-            if str(health_by_agent[peer].get("status") or "").upper() == "ERROR"
-            else 0
-        )
+        health_rank = _agent_health_rank(health_by_agent[peer])
         active_count = counts.get(peer, 0)
         tier_busy = 0 if active_count < per_cli_cap else 1
         pref_rank = 0 if preferred and peer == preferred else 1
@@ -4069,9 +4070,7 @@ class _SwarmRuntime:
             health = self.db.get_agent_health(name, now_utc=now)
             if health.get("cooldown_until") is not None:
                 continue
-            health_rank = (
-                1 if str(health.get("status") or "").upper() == "ERROR" else 0
-            )
+            health_rank = _agent_health_rank(health)
             pref_rank = 0 if preferred and name == preferred else 1
             dispatches = self.cli_dispatch_counts.get(name, 0)
             eligible.append((health_rank, busy, pref_rank, dispatches, idx, name))
@@ -4314,6 +4313,7 @@ class _SwarmRuntime:
             else [n for n in enabled_agents if n != worker_agent]
         )
 
+        sat_rechecks = 0
         while True:
             if self._is_teardown_active():
                 return None
@@ -4325,6 +4325,7 @@ class _SwarmRuntime:
                 else excluded
             )
 
+            now_utc = _utc_now()
             verifier_agent, is_cross_cli = select_verifier_agent(
                 self.cfg,
                 self.db,
@@ -4333,8 +4334,10 @@ class _SwarmRuntime:
                 allow_self_on_single_healthy=(is_single_cli_room or not excluded),
                 active_cli_counts=self.active_cli_counts,
                 max_concurrent_per_cli=self.effective_per_cli_cap,
+                now_utc=now_utc,
             )
             if verifier_agent is None:
+                sat_rechecks = 0
                 cooldown_candidates = (
                     [n for n in peer_pool if n not in self.run_excluded_verifiers]
                     if verifier_exclude != excluded
@@ -4361,6 +4364,8 @@ class _SwarmRuntime:
                 is_cross_cli
                 and self.active_cli_counts.get(verifier_agent, 0) >= self.effective_per_cli_cap
             ):
+                chosen_health = self.db.get_agent_health(verifier_agent, now_utc=now_utc)
+                chosen_health_rank = _agent_health_rank(chosen_health)
                 self.cli_avail_event.clear()
                 still_saturated = (
                     self.active_cli_counts.get(verifier_agent, 0) >= self.effective_per_cli_cap
@@ -4368,10 +4373,12 @@ class _SwarmRuntime:
                         self.active_cli_counts.get(p, 0) >= self.effective_per_cli_cap
                         for p in peer_pool
                         if p not in verifier_exclude
-                        and self.db.get_agent_health(p).get("cooldown_until") is None
+                        and (peer_health := self.db.get_agent_health(p, now_utc=now_utc)).get("cooldown_until") is None
+                        and _agent_health_rank(peer_health) <= chosen_health_rank
                     )
                 )
-                if still_saturated:
+                if still_saturated or sat_rechecks >= 1:
+                    sat_rechecks = 0
                     if self._is_teardown_active():
                         return None
                     try:
@@ -4383,7 +4390,12 @@ class _SwarmRuntime:
                         pass
                     if self._is_teardown_active():
                         return None
+                else:
+                    sat_rechecks += 1
+                    await asyncio.sleep(0)
                 continue
+
+            sat_rechecks = 0
 
             if self._is_teardown_active():
                 return None

@@ -3118,4 +3118,126 @@ def test_auto_heal_skips_unauthenticated_failed_or_cooled_agents(
         db.release_lease(tok)
 
 
+def test_late_binding_verifier_no_busy_spin_when_ready_peer_saturated_and_error_peer_idle(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import rika.swarm as swarm_mod
+    from rika.swarm import _SwarmRuntime
+
+    repo = _init_swarm_repo(tmp_path, monkeypatch)
+    captured_verifiers: list[str] = []
+
+    class _VerAdapter:
+        def __init__(self, name: str) -> None:
+            self.name = name
+
+        async def run_turn(self, *, staging_dir: Path, **kwargs: Any) -> TurnResult:
+            del kwargs
+            captured_verifiers.append(self.name)
+            p = _write_turn_artifact(
+                staging_dir,
+                self.name,
+                '```rika-verdict\n{"verdict":"FINISHED","summary":"ok","fix_instructions":""}\n```',
+            )
+            return TurnResult(
+                status="OK",
+                cli_session_id=None,
+                artifact_path=p,
+                exit_code=0,
+                stderr_snippet="",
+                cooldown_sec=None,
+                duration_ms=5,
+            )
+
+    monkeypatch.setattr(
+        swarm_mod.worktrees,
+        "prepare_ready_adapters",
+        lambda cfg, names, error_cls=RuntimeError: {n: (_VerAdapter(n), n) for n in names},
+    )
+    run_id, tok, _ = prepare_swarm_start(repo, goal="G", hold_lease=True)
+    assert tok is not None
+    rika_dir = repo / ".rika"
+    db = Database(rika_dir / "state.sqlite")
+    cfg = load_config(rika_dir)
+
+    async def _run() -> None:
+        db.set_agent_health("claude", "ERROR", last_error="stale failure", lease_token=tok)
+        rt = _SwarmRuntime(
+            repo_root=repo,
+            rika_dir=rika_dir,
+            real_rika=rika_dir.resolve(),
+            cfg=cfg,
+            db=db,
+            run_id=run_id,
+            lease_token=tok,
+            wake_event=asyncio.Event(),
+            on_event=None,
+        )
+        task = db.upsert_swarm_tasks(
+            run_id, [{"task_key": "t1", "title": "T1", "allowed_paths": ["src/"]}], [], lease_token=tok
+        )[0]
+        att_id = db.create_swarm_attempt(
+            task_id=task["id"],
+            run_id=run_id,
+            attempt_no=1,
+            worker_agent="agy",
+            start_commit="HEAD",
+            worktree_path=str(rt.integration_wt),
+            lease_token=tok,
+        )
+        # 3-CLI room: worker=agy, READY peer codex saturated, ERROR peer claude idle (cooldown_until=None)
+        rt.active_cli_counts["codex"] = 1
+        rt.active_cli_counts["claude"] = 0
+
+        orig_select = swarm_mod.select_verifier_agent
+        select_calls = 0
+
+        def _guarded_select(*args: Any, **kwargs: Any) -> tuple[str | None, bool]:
+            nonlocal select_calls
+            select_calls += 1
+            if select_calls > 20:
+                raise AssertionError("Busy-spin detected in _run_tier2_verifier_loop")
+            return orig_select(*args, **kwargs)
+
+        monkeypatch.setattr(swarm_mod, "select_verifier_agent", _guarded_select)
+
+        orig_wait = rt.cli_avail_event.wait
+        wait_calls = 0
+
+        async def _spy_wait() -> bool:
+            nonlocal wait_calls
+            wait_calls += 1
+            return await orig_wait()
+
+        monkeypatch.setattr(rt.cli_avail_event, "wait", _spy_wait)
+
+        async def _free_codex() -> None:
+            await asyncio.sleep(0.03)
+            rt.active_cli_counts["codex"] = 0
+            rt.cli_avail_event.set()
+
+        waker = asyncio.create_task(_free_codex())
+        res = await asyncio.wait_for(
+            rt._run_tier2_verifier_loop(
+                task=task,
+                attempt_id=att_id,
+                attempt_no=1,
+                worker_agent="agy",
+                worker_wt=rt.integration_wt,
+                tier1_summary="Tier 1: PASSED",
+                diff_text="diff",
+            ),
+            timeout=2.0,
+        )
+        await waker
+        assert res is not None and res[0] == "codex" and captured_verifiers == ["codex"]
+        assert wait_calls >= 1
+        assert select_calls <= 3
+
+    try:
+        asyncio.run(_run())
+    finally:
+        db.release_lease(tok)
+
+
 
